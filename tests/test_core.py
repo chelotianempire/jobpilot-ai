@@ -1095,10 +1095,13 @@ _orig_send, _orig_ready = _agent_mod.mailer.send_email, _agent_mod.mailer.smtp_r
 _agent_mod.mailer.smtp_ready = lambda s: True
 _agent_mod.mailer.send_email = lambda settings, profile, application, attachments: (_sent_cap.update(application), "smtp:test")[1]
 try:
+    _osmod.environ["JOBPILOT_CLOUD"] = "1"  # the daily cloud report is generated in cloud mode
     _rep = _agent_mod.send_report({**db.get_settings(), "report_email": "me@probe.co.ke"}, since_iso="2000-01-01T00:00:00+00:00")
 finally:
     _agent_mod.mailer.send_email = _orig_send; _agent_mod.mailer.smtp_ready = _orig_ready
-assert _rep["sent"] is True and _sent_cap.get("recipient") == "me@probe.co.ke" and "JobPilot AI cloud report" in _rep["report"], _rep.get("detail")
+    if _cloud_prev is None: _osmod.environ.pop("JOBPILOT_CLOUD", None)
+    else: _osmod.environ["JOBPILOT_CLOUD"] = _cloud_prev
+assert _rep["sent"] is True and _sent_cap.get("recipient") == "me@probe.co.ke" and "JobPilot AI cloud-run report" in _rep["report"] and "scheduled cloud runs only" in _rep["report"], _rep.get("detail")
 assert Path(_rep["path"]).exists()
 
 # Cloud requirements gate: senior titles and under-covered skill sets never auto-send
@@ -1117,5 +1120,36 @@ _okjob_row = db.row("SELECT * FROM jobs WHERE company='CloudEmailCo'")
 assert _okjob_row
 _met_ok, _reasons_ok = _agent_mod._cloud_requirements_met(_okjob_row, score_job(db.get_profile(), _okjob_row), db.get_profile())
 assert _met_ok, _reasons_ok
+
+# Cloud report scope + listed-email-only sending
+assert _capp_row.get("origin") == "cloud", _capp_row  # prepared during the cloud scan above
+_ljid, _lnew = db.upsert_job({"title": "Accountant", "company": "LocalOnlyCo", "url": "https://probe.example/local-only",
+                              "description": _cloud_desc, "location": "Nairobi, Kenya", "apply_email": "hr@localonly.co.ke",
+                              "source": "ProbeLocal", "published_at": ""})
+_now = db.now_iso()
+db.execute("INSERT INTO applications(id,job_id,status,method,recipient,prepared_at,submitted_at,origin,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+           ("localprobeapp", _ljid, "Submitted", "email", "hr@localonly.co.ke", _now, _now, "local", _now, _now))
+db.execute("INSERT INTO agent_runs(id,started_at,status,mode,detail,jobs_found) VALUES(?,?,?,?,?,?)",
+           ("localproberun", _now, "done", "local", "local-probe-run detail", 7))
+_rep_cloud = _agent_mod.build_report(since_iso="2000-01-01T00:00:00+00:00", cloud_only=True)
+_rep_local = _agent_mod.build_report(since_iso="2000-01-01T00:00:00+00:00", cloud_only=False)
+assert "LocalOnlyCo" not in _rep_cloud and "local-probe-run" not in _rep_cloud, _rep_cloud  # local work never in cloud report
+assert "LocalOnlyCo" in _rep_local and "local-probe-run" in _rep_local, _rep_local
+# A board service address in the listing excerpt is NOT the employer's listed
+# email: prepare must ignore it and use the address listed on the posting.
+_bjid, _bnew = db.upsert_job({"title": "Accountant", "company": "BoardAddrCo", "url": "https://probe.example/board-addr",
+                              "description": _cloud_desc, "location": "Nairobi, Kenya", "apply_email": "services@myjobmag.co.ke",
+                              "source": "ProbeBoard", "published_at": ""})
+_orig_detail3 = _agent_mod.discovery._fetch_html_browser
+_agent_mod.discovery._fetch_html_browser = lambda url, timeout=15: "<html><body><p>Method of application: send your application to hr@boardaddr.co.ke quoting Accountant.</p></body></html>"
+try:
+    _bapp = _agent_mod.prepare_application(_bjid, db.get_profile(), auto_approve=False)
+finally:
+    _agent_mod.discovery._fetch_html_browser = _orig_detail3
+assert _bapp and _bapp["recipient"] == "hr@boardaddr.co.ke", _bapp
+# ...and submit refuses to send to a board service address outright
+db.execute("UPDATE applications SET recipient='services@myjobmag.co.ke', status='Prepared' WHERE id=?", (_bapp["id"],))
+_okb, _detb = _agent_mod.submit_application(_bapp["id"])
+assert _okb is False and _detb == "board-service-address", (_okb, _detb)
 
 print("ALL CORE TESTS PASSED")

@@ -730,10 +730,12 @@ class Handler(BaseHTTPRequestHandler):
                 ai_cat = llm.classify(db.get_settings(), subj, excerpt)
                 if ai_cat: cat = ai_cat
             aid = (body or {}).get("application_id","")
-            db.execute("""INSERT INTO messages(id,application_id,sender,subject,excerpt,category,received_at,deadline,created_at)
-              VALUES(?,?,?,?,?,?,?,?,?)""",
+            db.execute("""INSERT INTO messages(id,application_id,sender,subject,excerpt,category,received_at,deadline,origin,created_at)
+              VALUES(?,?,?,?,?,?,?,?,?,?)""",
               (db.new_id(), aid, (body or {}).get("sender","You (manual log)"), subj, excerpt[:2000], cat,
-               (body or {}).get("received_at",""), (body or {}).get("deadline",""), db.now_iso()))
+               (body or {}).get("received_at",""), (body or {}).get("deadline",""),
+               "cloud" if os.environ.get("JOBPILOT_CLOUD","").strip().lower() in ("1","true","yes") else "local",
+               db.now_iso()))
             if aid and cat in ("Interview","Assessment","Offer","Rejected","Acknowledgement"):
                 st = {"Interview":"Interview","Assessment":"Assessment requested","Offer":"Offer received",
                       "Rejected":"Rejected","Acknowledgement":"Acknowledged"}[cat]

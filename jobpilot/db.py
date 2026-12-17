@@ -75,7 +75,7 @@ def init_schema(c):
       body TEXT DEFAULT '', cover_letter TEXT DEFAULT '', attachments TEXT DEFAULT '[]',
       provider_ref TEXT DEFAULT '', artifact_path TEXT DEFAULT '',
       prepared_at TEXT DEFAULT '', submitted_at TEXT DEFAULT '', followup_notified TEXT DEFAULT '',
-      created_at TEXT, updated_at TEXT);
+      origin TEXT DEFAULT '', created_at TEXT, updated_at TEXT);
     CREATE TABLE IF NOT EXISTS app_events(id TEXT PRIMARY KEY, application_id TEXT,
       event TEXT, detail TEXT DEFAULT '', created_at TEXT);
     CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY, job_id TEXT, application_id TEXT,
@@ -84,11 +84,12 @@ def init_schema(c):
     CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY, application_id TEXT DEFAULT '',
       external_id TEXT UNIQUE, sender TEXT DEFAULT '', subject TEXT DEFAULT '',
       excerpt TEXT DEFAULT '', category TEXT DEFAULT 'Other', received_at TEXT DEFAULT '',
-      deadline TEXT DEFAULT '', created_at TEXT);
+      deadline TEXT DEFAULT '', origin TEXT DEFAULT '', created_at TEXT);
     CREATE TABLE IF NOT EXISTS activity(id TEXT PRIMARY KEY, kind TEXT, title TEXT,
       detail TEXT DEFAULT '', is_read INTEGER DEFAULT 0, created_at TEXT);
     CREATE TABLE IF NOT EXISTS agent_runs(id TEXT PRIMARY KEY, started_at TEXT, finished_at TEXT DEFAULT '',
-      status TEXT, detail TEXT DEFAULT '', jobs_found INTEGER DEFAULT 0, jobs_new INTEGER DEFAULT 0);
+      status TEXT, detail TEXT DEFAULT '', jobs_found INTEGER DEFAULT 0, jobs_new INTEGER DEFAULT 0,
+      mode TEXT DEFAULT '');
     """)
     c.execute("INSERT OR IGNORE INTO profile(id,updated_at) VALUES(1,?)", (now_iso(),))
     # migrations for DBs created before these columns existed
@@ -97,7 +98,13 @@ def init_schema(c):
                  "ALTER TABLE profile ADD COLUMN apply_scope TEXT DEFAULT 'all'",
                  "ALTER TABLE profile ADD COLUMN max_years_exp TEXT DEFAULT ''",
                  "ALTER TABLE matches ADD COLUMN scope TEXT DEFAULT 'unknown'",
-                 "ALTER TABLE jobs ADD COLUMN fingerprint TEXT DEFAULT ''"):
+                 "ALTER TABLE jobs ADD COLUMN fingerprint TEXT DEFAULT ''",
+                 # Provenance: 'cloud' (scheduled/headless cloud run) vs 'local'
+                 # (this PC's interactive runs) — the cloud report counts only
+                 # cloud-tagged work, never local history synced into the bundle.
+                 "ALTER TABLE applications ADD COLUMN origin TEXT DEFAULT ''",
+                 "ALTER TABLE messages ADD COLUMN origin TEXT DEFAULT ''",
+                 "ALTER TABLE agent_runs ADD COLUMN mode TEXT DEFAULT ''"):
         try: c.execute(stmt)
         except sqlite3.OperationalError: pass
     _migrate_secrets(c)

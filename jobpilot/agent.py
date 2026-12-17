@@ -317,7 +317,8 @@ class Agent:
         with self._pipe_lock:
             self.pipeline = self._fresh_pipeline(); self.pipeline["active"] = True
         run_id = db.new_id(); started = db.now_iso()
-        db.execute("INSERT INTO agent_runs(id,started_at,status) VALUES(?,?,?)", (run_id, started, "running"))
+        db.execute("INSERT INTO agent_runs(id,started_at,status,mode) VALUES(?,?,?,?)",
+                   (run_id, started, "running", "cloud" if _cloud_mode() else "local"))
         job_q = queue.Queue()
         try:
             if places.cache_stale(): places.refresh_async()
@@ -462,7 +463,9 @@ class Agent:
                     return res
                 # Email-only cloud pipeline: enrich the posting for an
                 # employer email first; no email -> skip entirely (no handoff).
-                if not (job.get("apply_email") or "").strip():
+                # A board service address stored from the listing excerpt is
+                # NOT the employer's listed email — treat it as missing.
+                if not _usable_board_email((job.get("apply_email") or "").strip()):
                     _em, _closing, _quote = _enrich_job_listing(job)
                     if not _em:
                         self._pipe_inc("cloud_skipped_no_email")
@@ -541,9 +544,10 @@ class Agent:
             if cat == "Other":  # Inbox Agent: AI classification when configured
                 ai_cat = llm.classify(settings, m.get("subject",""), m.get("excerpt",""))
                 if ai_cat: cat = ai_cat
-            db.execute("""INSERT INTO messages(id,application_id,external_id,sender,subject,excerpt,category,received_at,created_at)
-              VALUES(?,?,?,?,?,?,?,?,?)""",
-              (db.new_id(), app_id, m["external_id"], m["sender"], m["subject"], m["excerpt"], cat, m["received_at"], db.now_iso()))
+            db.execute("""INSERT INTO messages(id,application_id,external_id,sender,subject,excerpt,category,received_at,origin,created_at)
+              VALUES(?,?,?,?,?,?,?,?,?,?)""",
+              (db.new_id(), app_id, m["external_id"], m["sender"], m["subject"], m["excerpt"], cat, m["received_at"],
+               "cloud" if _cloud_mode() else "local", db.now_iso()))
             added += 1
             if cat in ("Interview", "Offer", "Assessment"):
                 db.log_activity("inbox", f"{cat} detected", m["subject"])
@@ -646,7 +650,12 @@ def _prepare_application_impl(job_id, profile, auto_approve=False):
     if existing: return existing  # idempotent: no duplicate drafts/handoffs/events
     settings = db.get_settings()
     att_bytes, att_names = _cv_attachments()
-    email = (job.get("apply_email") or "").strip()
+    # Only the employer's LISTED email may be a recipient: a board service
+    # address picked up from a listing excerpt (services@myjobmag…) is not
+    # it — discard and fall through to detail-page enrichment / handoff.
+    email = _usable_board_email((job.get("apply_email") or "").strip())
+    if email: job = dict(job, apply_email=email)
+    _origin = "cloud" if _cloud_mode() else "local"
     has_url = bool((job.get("url") or "").strip())
     subject_quote = ""
     closing = (job.get("closing_at") or "")[:10]
@@ -666,9 +675,9 @@ def _prepare_application_impl(job_id, profile, auto_approve=False):
         if subject_quote: gen = {**gen, "subject": subject_quote[:200]}
         aid = db.new_id(); ts = db.now_iso()
         db.execute("""INSERT OR IGNORE INTO applications(id,job_id,status,method,recipient,subject,body,
-          cover_letter,attachments,prepared_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+          cover_letter,attachments,prepared_at,origin,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
           (aid, job_id, "Prepared" if auto_approve else "Awaiting approval", "email", email, gen["subject"], gen["body"],
-           gen["cover_letter"], json.dumps(att_names), ts, ts, ts))
+           gen["cover_letter"], json.dumps(att_names), ts, _origin, ts, ts))
         app = db.row("SELECT * FROM applications WHERE job_id=?", (job_id,))
         db.add_event(app["id"], "Prepared",
                      f"Draft prepared for {email} · attachments: {', '.join(att_names) or 'none'}"
@@ -684,9 +693,9 @@ def _prepare_application_impl(job_id, profile, auto_approve=False):
     gen = _generate_smart(settings, profile, job, [])
     if subject_quote: gen = {**gen, "subject": subject_quote[:200]}
     db.execute("""INSERT OR IGNORE INTO applications(id,job_id,status,method,recipient,subject,body,
-      cover_letter,attachments,prepared_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+      cover_letter,attachments,prepared_at,origin,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
       (aid, job_id, "Manual action required", "manual", "", gen["subject"], gen["body"],
-       gen["cover_letter"], json.dumps(att_names), ts, ts, ts))
+       gen["cover_letter"], json.dumps(att_names), ts, _origin, ts, ts))
     app = db.row("SELECT * FROM applications WHERE job_id=?", (job_id,))
     if not app: return None
     if db.row("SELECT id FROM handoffs WHERE job_id=? LIMIT 1", (job_id,)):
@@ -718,6 +727,15 @@ def submit_application(app_id, settings=None, profile=None):
         return False, "already submitted — duplicate send blocked"
     if app.get("method") != "email" or not app.get("recipient"):
         return False, "no verified email recipient — this application needs the manual handoff flow"
+    # Last line of defence: applications go ONLY to the employer's listed
+    # email — never to a job-board service address (even if an older draft
+    # was prepared with one before this guard existed).
+    if not _usable_board_email(app.get("recipient") or ""):
+        db.add_event(app_id, "Send blocked — board service address",
+                     f"Recipient {app['recipient']} is a job-board service address, not the employer's listed application email — not sent.")
+        db.log_activity("email", "Send blocked: board service address",
+                        f"{app.get('subject','')} → {app['recipient']} (not the employer's listed email)")
+        return False, "board-service-address"
     # Approval gate: nothing sends before approval (manual or auto-approved).
     if app["status"] == "Awaiting approval":
         db.add_event(app_id, "Send blocked — approval required", "Approve this draft first (or let the agent auto-approve in Hybrid/Auto mode).")
@@ -748,21 +766,32 @@ def submit_application(app_id, settings=None, profile=None):
     return True, "sent"
 
 # -- cloud scheduled report ---------------------------------------------------
-def build_report(since_iso=""):
+def build_report(since_iso="", cloud_only=None):
     """Plain-text activity report for the window since `since_iso` (default 24h):
-    scans, sent/prepared/failed applications, employer replies."""
+    scans, sent/prepared/failed applications, employer replies.
+
+    In cloud mode the report covers ONLY scheduled cloud-run work
+    (agent_runs.mode='cloud', applications/messages.origin='cloud') — the
+    synced database also holds this PC's local history, which must never be
+    reported as cloud work. Local interactive reports keep the full picture."""
+    if cloud_only is None: cloud_only = _cloud_mode()
+    _run_f = " AND mode='cloud'" if cloud_only else ""
+    _app_f = " AND a.origin='cloud'" if cloud_only else ""
+    _prep_f = " AND origin='cloud'" if cloud_only else ""
+    _msg_f = " AND origin='cloud'" if cloud_only else ""
     since = since_iso or (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
-    runs = db.rows("SELECT started_at, detail FROM agent_runs WHERE started_at>=? ORDER BY started_at", (since,))
+    runs = db.rows(f"SELECT started_at, detail FROM agent_runs WHERE started_at>=?{_run_f} ORDER BY started_at", (since,))
     fetched = sum(r.get("jobs_found") or 0 for r in runs)
-    sent_rows = db.rows("""SELECT a.recipient, a.provider_ref, a.submitted_at, j.title, j.company
+    sent_rows = db.rows(f"""SELECT a.recipient, a.provider_ref, a.submitted_at, j.title, j.company
                            FROM applications a JOIN jobs j ON j.id=a.job_id
-                           WHERE a.submitted_at>=? ORDER BY a.submitted_at""", (since,))
-    prepared = db.row("SELECT COUNT(*) c FROM applications WHERE prepared_at>=?", (since,))["c"]
-    failed = db.rows("""SELECT e.detail, j.title, j.company FROM app_events e
+                           WHERE a.submitted_at>=?{_app_f} ORDER BY a.submitted_at""", (since,))
+    prepared = db.row(f"SELECT COUNT(*) c FROM applications WHERE prepared_at>=?{_prep_f}", (since,))["c"]
+    failed = db.rows(f"""SELECT e.detail, j.title, j.company FROM app_events e
                          JOIN applications a ON a.id=e.application_id JOIN jobs j ON j.id=a.job_id
-                         WHERE e.event='Send failed' AND e.created_at>=? ORDER BY e.created_at""", (since,))
-    replies = db.rows("SELECT category, COUNT(*) c FROM messages WHERE created_at>=? GROUP BY category ORDER BY c DESC", (since,))
-    lines = [f"JobPilot AI cloud report",
+                         WHERE e.event='Send failed' AND e.created_at>=?{_app_f} ORDER BY e.created_at""", (since,))
+    replies = db.rows(f"SELECT category, COUNT(*) c FROM messages WHERE created_at>=?{_msg_f} GROUP BY category ORDER BY c DESC", (since,))
+    lines = [f"JobPilot AI {'cloud-run' if cloud_only else 'local'} report",
+             f"Scope: {'scheduled cloud runs only (local PC work excluded)' if cloud_only else 'local/interactive runs on this PC'}",
              f"Window: since {since}",
              f"Scans run: {len(runs)} · jobs fetched: {fetched}",
              f"Applications prepared: {prepared} · sent: {len(sent_rows)} · failed sends: {len(failed)}", ""]
@@ -802,7 +831,7 @@ def send_report(settings=None, since_iso=""):
         try:
             mailer.send_email(settings, db.get_profile(),
                               {"recipient": recipient,
-                               "subject": f"JobPilot cloud report — {datetime.now(timezone.utc).date().isoformat()}",
+                               "subject": f"JobPilot {'cloud-run' if _cloud_mode() else 'local'} report — {datetime.now(timezone.utc).date().isoformat()}",
                                "body": text}, [])
             sent = True
         except Exception as e:

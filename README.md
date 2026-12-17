@@ -199,7 +199,13 @@ sent with no human queue**; everything else is counted as skipped
 so that time is Nairobi time there too) it
 emails a report (scans, sent/failed applications, employer replies) to
 *Cloud report email* (default: your sending address) and saves it under
-`data\reports\`. Local interactive runs are unaffected.
+`data\reports\`. Local interactive runs are unaffected. The cloud report
+covers **scheduled cloud-run work only** (runs/applications/replies are
+tagged `cloud` vs `local` at creation — local history synced in the same
+database is excluded), and cloud sending goes **only to the employer's
+listed application email**: a job-board service address (e.g.
+`services@myjobmag.co.ke`) picked up from a listing excerpt is rejected at
+prepare, cloud-gate and submit time — never sent to.
 
 Ways to run it away from this machine:
 

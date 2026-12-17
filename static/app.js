@@ -823,6 +823,8 @@ async function loadCloudHub(){
   if(rd) rd.innerHTML = `<span class="hint">AI configured: <b>${h.ai_configured ? "yes" : "no (local rules agents run instead)"}</b> · App version: ${esc(h.version || "—")} · Auto-updates: ${esc(h.auto_update_mode || "notify")}${h.manifest_url ? ` · manifest ${esc(h.manifest_url)}` : ""}</span>`;
   const pb = $("#cloudPauseBtn");
   if(pb) pb.textContent = a.enabled ? "Pause agent" : "Resume agent";
+  const rb = $("#cloudReportBtn");
+  if(rb) rb.textContent = h.cloud_mode ? "Send cloud-run report now" : "Send local report now";
   const out = msg => { const el = $("#cloudCmdOut"); if(el) el.textContent = msg; };
   const bind = (id, fn) => { const b = $(id); if(b && !b.dataset.bound){ b.dataset.bound = "1"; b.onclick = fn; } };
   bind("#cloudScanBtn", async () => { try{ await api("/api/agent/scan-now",{method:"POST",body:"{}"}); toast("Scanning live job sources and matching against your CV…"); out("Scan started on this server — results appear in Job Discovery and here when it finishes."); setTimeout(loadCloudHub, 4000); }catch(e){ toast(e.message, true); } });

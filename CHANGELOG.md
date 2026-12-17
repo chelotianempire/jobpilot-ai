@@ -13,6 +13,15 @@
   via `gh`, pushes the bundle, dispatches a run). Previously the cloud ran on
   an empty cache-seeded database (354 fetched, 0 converted). A decrypt
   failure aborts the save-back so an empty DB can never overwrite the bundle.
+- **Cloud report = cloud-run work only:** agent runs, applications and inbox
+  messages are tagged `cloud`/`local` at creation (`mode`/`origin` columns);
+  the cloud-mode report counts only cloud-tagged rows, so local history in
+  the synced database is never reported as cloud work (the report header now
+  says `cloud-run` vs `local` accordingly).
+- **Applications only to listed employer emails:** job-board service
+  addresses found in listing excerpts are rejected when preparing, in the
+  cloud email-only gate, and again at submit time — sending requires the
+  employer's own published application address.
 
 ## v1.1.14 — Cloud run mode: email-only, auto-send, daily report
 

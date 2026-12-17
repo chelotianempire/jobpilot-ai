@@ -1037,4 +1037,21 @@ assert db.row("SELECT status FROM jobs WHERE id=?", (_bj2,))["status"] == "disca
 _h._get("/api/agent", {})
 assert "next_scan_at" in _captured, _captured.keys()
 
+# Upsert refetch never wipes an enriched email / longer cached description
+_uid, _ = db.upsert_job({"title": "Upsert Keep Probe", "company": "KeepCo2", "url": "https://probe.example/upsert-keep",
+                         "description": "x" * 5000, "apply_email": "hr@keepco.co.ke", "location": "Nairobi", "source": "Probe"})
+_uid2, _ = db.upsert_job({"title": "Upsert Keep Probe", "company": "KeepCo2", "url": "https://probe.example/upsert-keep",
+                          "description": "short", "apply_email": "", "location": "Nairobi", "source": "Probe"})
+assert _uid == _uid2
+_urow = db.row("SELECT apply_email, length(description) AS dl FROM jobs WHERE id=?", (_uid,))
+assert _urow["apply_email"] == "hr@keepco.co.ke" and _urow["dl"] >= 5000, _urow
+
+# Skills scoring blends profile coverage with job-skill coverage (broad lists don't dilute)
+_broad = dict(profile, skills="Excel, QuickBooks, Accounting, " + ", ".join(f"Skill{i}" for i in range(17)))
+assert score_job(_broad, job)["components"]["skills"] >= 12
+
+# Dashboard live-feed counts are present and bounded by all-time totals
+_dash = _api_mod.dashboard()
+assert "jobs_live" in _dash and "matches_live" in _dash and _dash["jobs_live"] <= _dash["jobs_total"], _dash.get("jobs_live")
+
 print("ALL CORE TESTS PASSED")

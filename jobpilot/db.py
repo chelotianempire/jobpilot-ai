@@ -280,12 +280,18 @@ def _upsert_job_impl(job):
     ex = row("SELECT id FROM jobs WHERE dedupe_key=?", (key,))
     ts = now_iso()
     if ex:
-        execute("""UPDATE jobs SET title=?,company=?,description=?,requirements=?,location=?,
-          arrangement=?,salary=?,apply_email=?,source=?,published_at=?,last_verified=? WHERE id=?""",
-          (job.get("title",""), job.get("company",""), job.get("description","")[:12000],
+        # Never let a later excerpt-only refetch overwrite an enriched detail
+        # page: keep the longer description and any already-known apply email.
+        execute("""UPDATE jobs SET title=?,company=?,
+          description=CASE WHEN length(?)>length(description) THEN ? ELSE description END,
+          requirements=?,location=?,arrangement=?,salary=?,
+          apply_email=CASE WHEN ?<>'' THEN ? ELSE apply_email END,
+          source=?,published_at=?,last_verified=? WHERE id=?""",
+          (job.get("title",""), job.get("company",""),
+           job.get("description","")[:12000], job.get("description","")[:12000],
            job.get("requirements","")[:4000], job.get("location",""), job.get("arrangement",""),
-           job.get("salary",""), job.get("apply_email",""), job.get("source",""),
-           job.get("published_at",""), ts, ex["id"]))
+           job.get("salary",""), job.get("apply_email",""), job.get("apply_email",""),
+           job.get("source",""), job.get("published_at",""), ts, ex["id"]))
         return ex["id"], False
     # Cross-site duplicate check (same listing, different board/URL).
     # Light first pass (no descriptions); fetch text only for real candidates.

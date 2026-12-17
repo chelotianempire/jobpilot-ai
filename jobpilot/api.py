@@ -110,8 +110,34 @@ def agent_status():
             "last_run": last_run,
             "runs": db.rows("SELECT * FROM agent_runs ORDER BY started_at DESC LIMIT 8")}
 
+def _live_since():
+    """Started-at of the latest scan run (ignoring any future-dated rows) —
+    'currently on the live feed' means verified at/after that scan began."""
+    try:
+        from datetime import datetime, timedelta, timezone
+        cutoff = datetime.now(timezone.utc) + timedelta(days=1)
+        for r in db.rows("SELECT started_at FROM agent_runs ORDER BY started_at DESC LIMIT 5"):
+            try:
+                if datetime.fromisoformat((r.get("started_at") or "").replace("Z", "+00:00")) <= cutoff:
+                    return r.get("started_at") or ""
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return ""
+
+def _live_clause(since):
+    """SQL fragment (jobs aliased `j`) for jobs available on the live feed now:
+    not discarded/expired, deadline not past, and verified in the latest scan
+    (or discovered in the last day when no scan has run yet)."""
+    base = "COALESCE(j.status,'') NOT IN ('discarded','expired') AND (j.closing_at='' OR j.closing_at>=date('now'))"
+    if since:
+        return base + " AND j.last_verified>=?", (since,)
+    return base + " AND j.discovered_at>=datetime('now','-1 day')", ()
+
 def dashboard():
     prof = db.get_profile()
+    _since = _live_since(); _lfrag, _largs = _live_clause(_since)
     recent_order = ("COALESCE(m.score,-1) DESC, j.discovered_at DESC"
                     if (prof.get("skills") or prof.get("full_name")) else "j.discovered_at DESC")
     def n(q, a=()):
@@ -124,9 +150,11 @@ def dashboard():
         "cloud_ready": __import__("os").environ.get("JOBPILOT_HOST", "") == "0.0.0.0",
         "last_scan_at": AGENT.last_scan_at, "last_result": AGENT.last_result, "next_scan_at": AGENT.next_scan_at,
         "jobs_total": n("SELECT COUNT(*) FROM jobs"),
+        "jobs_live": n(f"SELECT COUNT(*) FROM jobs j WHERE {_lfrag}", _largs),
+        "matches_live": n(f"SELECT COUNT(*) FROM matches m JOIN jobs j ON j.id=m.job_id WHERE m.score>=55 AND {_lfrag}", _largs),
         "jobs_today": n("SELECT COUNT(*) FROM jobs WHERE date(discovered_at)=date('now')"),
-        "strong_matches": n("SELECT COUNT(*) FROM matches WHERE score>=85"),
-        "good_matches": n("SELECT COUNT(*) FROM matches WHERE score>=70 AND score<85"),
+        "strong_matches": n(f"SELECT COUNT(*) FROM matches m JOIN jobs j ON j.id=m.job_id WHERE m.score>=85 AND {_lfrag}", _largs),
+        "good_matches": n(f"SELECT COUNT(*) FROM matches m JOIN jobs j ON j.id=m.job_id WHERE m.score>=70 AND m.score<85 AND {_lfrag}", _largs),
         "apps_total": n("SELECT COUNT(*) FROM applications"),
         "apps_submitted": n("SELECT COUNT(*) FROM applications WHERE submitted_at<>''"),
         "awaiting_approval": n("SELECT COUNT(*) FROM applications WHERE status='Awaiting approval'"),
@@ -140,7 +168,7 @@ def dashboard():
         "settings": _pub_settings(db.get_settings()),
         "activity": db.rows("SELECT * FROM activity ORDER BY created_at DESC LIMIT 12"),
         "unread": n("SELECT COUNT(*) FROM activity WHERE is_read=0"),
-        "recent_jobs": db.rows(f"SELECT j.*, m.score, m.band, m.recommendation FROM jobs j LEFT JOIN matches m ON m.job_id=j.id ORDER BY {recent_order} LIMIT 6"),
+        "recent_jobs": db.rows(f"SELECT j.*, m.score, m.band, m.recommendation FROM jobs j LEFT JOIN matches m ON m.job_id=j.id WHERE COALESCE(j.status,'') NOT IN ('discarded','expired') ORDER BY {recent_order} LIMIT 6"),
         "closing_soon": db.rows("SELECT * FROM jobs WHERE closing_at<>'' AND closing_at>=date('now') ORDER BY closing_at LIMIT 5"),
     }
 
@@ -148,8 +176,11 @@ def analytics():
     def n(q, a=()):
         r = db.row(q, a); return list(r.values())[0] if r else 0
     submitted = n("SELECT COUNT(*) FROM applications WHERE submitted_at<>''")
+    _since = _live_since(); _lfrag, _largs = _live_clause(_since)
     return {
         "jobs_discovered": n("SELECT COUNT(*) FROM jobs"),
+        "jobs_live": n(f"SELECT COUNT(*) FROM jobs j WHERE {_lfrag}", _largs),
+        "matches_live": n(f"SELECT COUNT(*) FROM matches m JOIN jobs j ON j.id=m.job_id WHERE m.score>=55 AND {_lfrag}", _largs),
         "strong_matches": n("SELECT COUNT(*) FROM matches WHERE score>=85"),
         "prepared": n("SELECT COUNT(*) FROM applications"),
         "submitted": submitted,
@@ -161,7 +192,7 @@ def analytics():
         "offers": n("SELECT COUNT(*) FROM applications WHERE status='Offer received'"),
         "rejected": n("SELECT COUNT(*) FROM applications WHERE status='Rejected'"),
         "by_status": db.rows("SELECT status, COUNT(*) c FROM applications GROUP BY status ORDER BY c DESC"),
-        "by_source": db.rows("SELECT source, COUNT(*) c FROM jobs GROUP BY source ORDER BY c DESC"),
+        "by_source": db.rows(f"SELECT source, COUNT(*) c FROM jobs j WHERE {_lfrag} GROUP BY source ORDER BY c DESC", _largs),
         "by_method": db.rows("SELECT method, COUNT(*) c FROM applications GROUP BY method"),
         "conversion": round(100 * submitted / max(1, n("SELECT COUNT(*) FROM applications")), 1),
     }
@@ -189,6 +220,13 @@ def _jobs_query(q):
     else:
         sql += " AND COALESCE(j.status,'') <> 'discarded'"
         if band: sql += " AND m.band=?"; args.append(band)
+        # Currently-available only: verified in the latest scan (or manually
+        # added / already applied to) — stale rows from older scans and
+        # rotated-out feeds don't show as if they were live listings.
+        sql += " AND COALESCE(j.status,'') <> 'expired'"
+        _lfrag, _largs = _live_clause(_live_since())
+        sql += f" AND (j.source='Added by you' OR EXISTS (SELECT 1 FROM applications a WHERE a.job_id=j.id) OR ({_lfrag}))"
+        args += list(_largs)
     if source: sql += " AND j.source=?"; args.append(source)
     if only_strong: sql += " AND m.score>=85"
     if min_score is not None: sql += " AND COALESCE(m.score,-1) >= ?"; args.append(min_score)

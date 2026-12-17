@@ -216,7 +216,7 @@ pyinstaller --onefile --windowed --name JobPilotAI --add-data "static;static" ma
 is the recommended path — same app, faster startup, no unpacking delay.)
 
 **Windows installer (Inno Setup):** `installer\JobPilotAI.iss` builds
-`release\JobPilotAI-v1.1.12-Setup.exe` (per-user install, Start Menu +
+`release\JobPilotAI-v1.1.13-Setup.exe` (per-user install, Start Menu +
 optional desktop shortcuts, brand icon from `installer\jobpilot.ico`):
 ```powershell
 & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\JobPilotAI.iss

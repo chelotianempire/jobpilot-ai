@@ -291,7 +291,15 @@ def score_job(profile, job):
     job_skills = [s for s in KNOWN_SKILLS if _has(desc_l, s)]
     missing_skills = [s for s in job_skills if s not in [x.lower() for x in prof_skills] and not _has(profile.get("skills",""), s)]
     if prof_skills:
-        skills_pts = 25 * (len(skill_hits) / max(1, len(prof_skills))) if job_skills else 25 * (len(skill_hits)/max(1,len(prof_skills)))
+        # Blend profile-list coverage with coverage of the job's own known
+        # skills — a long profile list alone shouldn't dilute a role whose
+        # every required skill the candidate demonstrably has.
+        _ratio = len(skill_hits) / max(1, len(prof_skills))
+        if job_skills:
+            _job_hits = [s for s in job_skills if s in [x.lower() for x in prof_skills]]
+            skills_pts = 25 * (0.5 * _ratio + 0.5 * (len(_job_hits) / max(1, len(job_skills))))
+        else:
+            skills_pts = 25 * _ratio
         # If the job mentions none of your skills, that's a signal, not neutral-perfect:
         if not skill_hits and job_skills: skills_pts = 4
         elif skill_hits: evidence.append(f"Skills overlap: {', '.join(skill_hits[:6])}")

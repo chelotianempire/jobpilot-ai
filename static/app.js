@@ -49,7 +49,7 @@ function go(view){
   const meta = {overview:["Overview","Your job search at a glance"],vault:["Career Vault","CV, certificates & credentials — stored locally"],profile:["My Profile","Verified facts used in every application"],jobs:["Job Discovery","Live openings, scored against your profile"],applications:["Applications","Every draft, send and status in one tracker"],handoffs:["Manual Handoffs","Forms that need you — direct continue links"],inbox:["Inbox & Responses","Employer replies, classified"],analytics:["Analytics","Real numbers from your local database"],settings:["Settings & Integrations","Automation, email delivery, privacy"]};
   $("#pageTitle").textContent = meta[view][0]; $("#pageSub").textContent = meta[view][1];
   if(view==="overview") loadOverview(); if(view==="vault") loadVault(); if(view==="profile") loadProfile();
-  if(view==="jobs") loadJobs(); if(view==="applications") loadApps(); if(view==="handoffs") loadHandoffs();
+  if(view==="jobs"){ loadJobs(); refreshDashMeta(); } if(view==="applications") loadApps(); if(view==="handoffs") loadHandoffs();
   if(view==="inbox") loadInbox(); if(view==="analytics") loadAnalytics(); if(view==="settings") loadSettings();
 }
 function setBadge(id, n){ const b = $("#badge-"+id); if(!b) return; b.style.display = n>0?"":"none"; b.textContent = n; }
@@ -193,8 +193,8 @@ async function loadOverview(){
   const os = $("#ovScan"); if(os) os.onclick = scanNow;
 
   const stats = [
-    ["Jobs discovered", d.jobs_total, d.jobs_today+" today"],
-    ["Strong matches", d.strong_matches, d.good_matches+" good matches"],
+    ["Jobs available now", d.jobs_live ?? d.jobs_total, (d.matches_live ?? "—")+" matching your CV · "+d.jobs_today+" new today"],
+    ["Strong matches", d.strong_matches, d.good_matches+" good matches (live)"],
     ["Applications sent", d.apps_submitted, d.apps_total+" prepared"],
     ["Awaiting you", d.awaiting_approval + d.handoffs_pending, d.handoffs_pending+" handoffs · "+d.followups_due+" follow-ups"],
     ["Employer responses", d.responses, d.interviews+" interviews · "+d.offers+" offers"],
@@ -486,9 +486,10 @@ async function loadJobs(){
   selectedJobs.clear();
   state.jobs = await api("/api/jobs?"+params);
   if(state.dash && state.dash.scanning) pollScan(); /* live-scan in progress: light up the banner + auto-refresh on finish */
+  const _liveTxt = state.dash && state.dash.jobs_live!=null ? ` · ${state.dash.jobs_live} available on live feeds now (${state.dash.jobs_total} found all-time; stale/discarded hidden)` : "";
   $("#jobCount").textContent = relevant
-    ? `${state.jobs.length} job(s) matched to your CV (score 55+)${state.dash&&state.dash.jobs_total?` · ${state.dash.jobs_total} fetched in total — pick “All jobs” to see everything`:""}`
-    : (state.jobs.length>60 ? `Showing 60 of ${state.jobs.length} jobs — search or filter to narrow down` : state.jobs.length+" jobs");
+    ? `${state.jobs.length} job(s) matched to your CV (score 55+)${_liveTxt}`
+    : (state.jobs.length>60 ? `Showing 60 of ${state.jobs.length} jobs available now${_liveTxt} — search or filter to narrow down` : `${state.jobs.length} jobs available now${_liveTxt}`);
   $("#jobsEmpty").style.display = state.jobs.length? "none":"";
   $("#jobGrid").innerHTML = state.jobs.slice(0,60).map(j=>`
     <article class="jobcard" onclick="openJob('${j.id}')">
@@ -783,7 +784,7 @@ async function delMsg(id){ await api("/api/messages/"+id,{method:"DELETE"}); loa
 /* ---------------- Analytics ---------------- */
 async function loadAnalytics(){
   const a = await api("/api/analytics");
-  const cards = [["Jobs discovered",a.jobs_discovered],["Strong matches (85+)",a.strong_matches],["Applications prepared",a.prepared],["Submitted",a.submitted],["Employer responses",a.responses],["Interviews",a.interviews]];
+  const cards = [["Jobs available now",a.jobs_live ?? a.jobs_discovered],["Matching now (55+)",a.matches_live],["Discovered all-time",a.jobs_discovered],["Strong matches (85+)",a.strong_matches],["Applications prepared",a.prepared],["Submitted",a.submitted],["Employer responses",a.responses],["Interviews",a.interviews]];
   $("#anaStats").innerHTML = cards.map(c=>`<div class="card stat"><div class="lbl2">${c[0]}</div><div class="num">${c[1]}</div></div>`).join("");
   const bars = (rows, key) => { const mx = Math.max(1,...rows.map(r=>r.c||0));
     return rows.length? rows.map(r=>`<div class="bar-row"><span>${esc(r[key]||r.status||"—")}</span><div class="bar"><i style="width:${100*(r.c||0)/mx}%"></i></div><b>${r.c}</b></div>`).join("") : '<p class="hint">No data yet.</p>'; };
@@ -900,7 +901,7 @@ async function loadSettings(){
     else { ais.className="pill grey"; ais.textContent="Local agents only"; } }
   try{
     const d = await api("/api/dashboard");
-    $("#dbCounts").innerHTML = `<b style="color:var(--text)">Live counts from SQLite queries:</b> ${d.jobs_total} jobs · ${d.apps_total} applications (${d.apps_submitted} sent) · ${d.documents} documents · ${d.responses} employer responses · ${d.handoffs_pending} pending handoffs · agent ${d.agent_enabled?"running":"paused"}. Last scan: ${esc(d.last_result||"never yet")}`;
+    $("#dbCounts").innerHTML = `<b style="color:var(--text)">Live counts from SQLite queries:</b> ${d.jobs_live ?? d.jobs_total} jobs available now (${d.jobs_total} found all-time) · ${d.apps_total} applications (${d.apps_submitted} sent) · ${d.documents} documents · ${d.responses} employer responses · ${d.handoffs_pending} pending handoffs · agent ${d.agent_enabled?"running":"paused"}. Last scan: ${esc(d.last_result||"never yet")}`;
   }catch(e){ const c=$("#dbCounts"); if(c) c.textContent="Could not load counts: "+e.message; }
   checkUpdates(); /* opening Settings auto-checks for updates (cached 1h) and surfaces the Upgrade button */
 }
@@ -1437,8 +1438,11 @@ async function init(){
       e.preventDefault();
       try{
         await api("/api/unlock",{method:"POST",body:JSON.stringify({password: $("#lockPass").value})});
-        ls.style.display = "none"; $("#lockPass").value = "";
-        bootApp();
+        /* Reload into the CURRENT server build: a tab opened before an upgrade
+           would otherwise keep running its stale in-memory JS (no new
+           buttons/banner) even after signing back in. The session cookie
+           persists across the reload, so bootApp runs straight away. */
+        location.reload();
       }catch(err){ $("#lockErr").textContent = err.message; }
     });
     return;

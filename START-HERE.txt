@@ -1,4 +1,4 @@
-JobPilot AI v1.1.12 — quick start
+JobPilot AI v1.1.13 — quick start
 ================================
 
 1. Double-click JobPilotAI.exe

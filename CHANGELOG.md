@@ -1,5 +1,24 @@
 # Changelog
 
+## v1.1.13 — Tabs reload into the new build after sign-in
+
+### Highlights
+- **Unlocking now reloads the page:** after a server restart (e.g. an
+  upgrade) the old tab's session is gone; signing back in now reloads into
+  the current build instead of re-booting stale in-memory JS — so new
+  buttons/banner always appear after sign-in. Entering Job Discovery also
+  refreshes the agent banner immediately.
+- **Stats show what's live now, not all-time:** dashboard/analytics/job
+  counts are based on the latest scan's feed (verified since it started,
+  not discarded/expired/past-deadline) — “available now” and “matching now”
+  replace the misleading cumulative totals, and the Jobs list itself only
+  shows currently-available jobs (manual and applied jobs always shown).
+- **Refetches no longer erase enrichment:** a board re-fetch with a short
+  excerpt can no longer overwrite a cached full description or a found
+  application email on the job row. Skills scoring now blends coverage of
+  the job's own skills so a broad profile list doesn't dilute a fully
+  covered role. The daily cleaner never deletes a dev `build/` mid-build.
+
 ## v1.1.12 — Bulk discard, scope-and-rescan, live agent banner
 
 ### Highlights

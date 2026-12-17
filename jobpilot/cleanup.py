@@ -40,14 +40,14 @@ def _remove(p, dry_run, stats):
         pass
 
 
-def cleanup_artifacts(root=None, data_dir=None, keep_releases=1, dry_run=False):
+def cleanup_artifacts(root=None, data_dir=None, keep_releases=1, dry_run=False, include_build=True):
     """Remove build/update artefacts. Returns {items, bytes, details[]}."""
     root = Path(root) if root else default_root()
     data_dir = Path(data_dir) if data_dir else Path(db.DATA_DIR)
     stats = {"items": 0, "bytes": 0, "details": []}
 
     # --- dev/build artefacts in the project (or install) root ---
-    for name in ("build", "__pycache__"):
+    for name in (("build", "__pycache__") if include_build else ("__pycache__",)):
         p = root / name
         if p.exists():
             _remove(p, dry_run, stats); stats["details"].append(str(p))
@@ -121,7 +121,8 @@ def maybe_cleanup():
                     return None
             except Exception:
                 pass
-        stats = cleanup_artifacts()
+        # Never delete a project build/ mid-build in dev runs; installed apps have no build dir anyway
+        stats = cleanup_artifacts(include_build=getattr(sys, "frozen", False))
         db.set_settings({"last_cleanup_at": datetime.now(timezone.utc).isoformat()})
         if stats["items"]:
             db.log_activity("agent", "Auto-cleanup",

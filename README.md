@@ -282,7 +282,9 @@ applications can duplicate):
    installed app's data folder (`%LOCALAPPDATA%\JobPilotAI\data`) to the
    server volume, or set env `JOBPILOT_DATA_KEY` (from that folder's
    `cloud-data.key`): an empty volume boot-seeds itself from the encrypted
-   `cloud-data` bundle (`entrypoint.sh`).
+   `cloud-data` bundle (`entrypoint.sh`). On a fresh Ubuntu VPS,
+   **`sudo bash deploy-vps.sh`** does the whole install (Docker, clone,
+   `.env` secrets, SSH-only firewall, boot-seed, start app + tunnel).
 3. **Put HTTPS + auth in front**: `docker compose --profile tunnel up -d`
    with `CLOUDFLARE_TUNNEL_TOKEN` (remotely-managed tunnel → hostname →
    `http://jobpilot:8765`, ideally with a Cloudflare Access email policy),

@@ -62,6 +62,7 @@ class Agent:
         self.last_scan_at = ""
         self.last_result = ""
         self.scanning = False
+        self.next_scan_at = ""
 
     @staticmethod
     def _fresh_pipeline():
@@ -127,6 +128,7 @@ class Agent:
         self._stop.set()
 
     def set_enabled(self, on):
+        if not on: self.next_scan_at = ""
         patch = {"agent_enabled": "true" if on else "false"}
         if on: patch["run_started_at"] = db.now_iso()
         db.set_settings(patch)
@@ -167,6 +169,7 @@ class Agent:
                         waited = 0
                         continue
                     interval = max(60, int(settings.get("agent_interval") or 300))
+                    self.next_scan_at = (datetime.now(timezone.utc) + timedelta(seconds=max(0, interval - waited))).isoformat()
                     self._stop.wait(10); waited += 10
                     if waited >= interval:
                         waited = 0
@@ -174,6 +177,7 @@ class Agent:
                             self.scan_async("scheduled")
                 else:
                     waited = 0
+                    self.next_scan_at = ""
                     self._stop.wait(3)
             except Exception:
                 self._stop.wait(5)

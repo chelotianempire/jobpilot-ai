@@ -103,7 +103,7 @@ def agent_status():
             _t0 = datetime.fromisoformat(s["run_started_at"].replace("Z", "+00:00"))
             run_remaining = max(0, int(_lim * 60 - (datetime.now(_tz.utc) - _t0).total_seconds()))
     except Exception: pass
-    return {"enabled": AGENT.enabled(), "scanning": AGENT.scanning,
+    return {"enabled": AGENT.enabled(), "scanning": AGENT.scanning, "next_scan_at": AGENT.next_scan_at,
             "last_scan_at": AGENT.last_scan_at, "last_result": AGENT.last_result,
             "run_limit_minutes": s.get("run_limit_minutes", "0"), "run_remaining_sec": run_remaining,
             "mode": s.get("automation_mode"), "workers": workers, "running_tasks": running, "pipeline": snap,
@@ -122,7 +122,7 @@ def dashboard():
         "email_missing": mailer.smtp_missing(db.get_settings()),
         "ai_configured": llm.configured(db.get_settings()),
         "cloud_ready": __import__("os").environ.get("JOBPILOT_HOST", "") == "0.0.0.0",
-        "last_scan_at": AGENT.last_scan_at, "last_result": AGENT.last_result,
+        "last_scan_at": AGENT.last_scan_at, "last_result": AGENT.last_result, "next_scan_at": AGENT.next_scan_at,
         "jobs_total": n("SELECT COUNT(*) FROM jobs"),
         "jobs_today": n("SELECT COUNT(*) FROM jobs WHERE date(discovered_at)=date('now')"),
         "strong_matches": n("SELECT COUNT(*) FROM matches WHERE score>=85"),
@@ -165,6 +165,56 @@ def analytics():
         "by_method": db.rows("SELECT method, COUNT(*) c FROM applications GROUP BY method"),
         "conversion": round(100 * submitted / max(1, n("SELECT COUNT(*) FROM applications")), 1),
     }
+
+def _jobs_query(q):
+    """Shared jobs-list filter (GET /api/jobs and discard-filtered): q is a
+    parse_qs-style dict {key: [value]}. Discarded tombstones are hidden from
+    every view except band=discarded."""
+    search = (q.get("search", [""])[0] or "").lower(); band = q.get("band", [""])[0]
+    source = q.get("source", [""])[0]; only_strong = q.get("strong", [""])[0] == "1"
+    scope_f = q.get("scope", [""])[0]
+    _ms = (q.get("min_score", [""])[0] or "").strip()
+    try: min_score = int(float(_ms)) if _ms else None
+    except Exception: min_score = None
+    sql = """SELECT j.id,j.title,j.company,j.location,j.arrangement,j.salary,j.url,j.apply_email,j.source,
+      j.published_at,j.closing_at,j.discovered_at,j.status,substr(j.description,1,400) AS excerpt,
+      m.score,m.band,m.recommendation,m.scope,
+      (SELECT status FROM applications a WHERE a.job_id=j.id) AS app_status
+      FROM jobs j LEFT JOIN matches m ON m.job_id=j.id WHERE 1=1"""
+    args = []
+    if search:
+        sql += " AND (lower(j.title) LIKE ? OR lower(j.company) LIKE ? OR lower(j.description) LIKE ?)"; args += [f"%{search}"]*3
+    if band == "discarded":
+        sql += " AND j.status='discarded'"
+    else:
+        sql += " AND COALESCE(j.status,'') <> 'discarded'"
+        if band: sql += " AND m.band=?"; args.append(band)
+    if source: sql += " AND j.source=?"; args.append(source)
+    if only_strong: sql += " AND m.score>=85"
+    if min_score is not None: sql += " AND COALESCE(m.score,-1) >= ?"; args.append(min_score)
+    if scope_f in ("local", "international"):
+        sql += " AND (m.scope=? OR m.scope IN ('worldwide','unknown'))"; args.append(scope_f)
+    elif scope_f == "worldwide":
+        sql += " AND m.scope='worldwide'"
+    sql += " ORDER BY COALESCE(m.score,-1) DESC, j.discovered_at DESC LIMIT 300"
+    return sql, args
+
+_SUBMITTED_LIKE = {"Submitted", "Acknowledged", "Interview", "Assessment requested",
+                   "Offer received", "Accepted", "Declined"}
+
+def _discard_application(app):
+    """Delete one application draft + its handoff/events/artifact, unlink
+    employer replies, and tombstone its job so it is never rediscovered."""
+    aid = app["id"]
+    if app.get("artifact_path"):
+        try: Path(app["artifact_path"]).unlink(missing_ok=True)
+        except Exception: pass
+    db.execute("UPDATE messages SET application_id='' WHERE application_id=?", (aid,))
+    db.execute("DELETE FROM handoffs WHERE application_id=?", (aid,))
+    db.execute("DELETE FROM app_events WHERE application_id=?", (aid,))
+    db.execute("DELETE FROM applications WHERE id=?", (aid,))
+    if app.get("job_id"):
+        db.execute("UPDATE jobs SET status='discarded' WHERE id=?", (app["job_id"],))
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -314,34 +364,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._ok(db.rows("""SELECT id,filename,category,mime,size,extraction_status,verified,issuer,
                 issue_date,expiry_date,created_at,substr(extracted_text,1,240) AS excerpt FROM documents ORDER BY created_at DESC"""))
         if path == "/api/jobs":
-            search = (q.get("search", [""])[0] or "").lower(); band = q.get("band", [""])[0]
-            source = q.get("source", [""])[0]; only_strong = q.get("strong", [""])[0] == "1"
-            scope_f = q.get("scope", [""])[0]
-            _ms = (q.get("min_score", [""])[0] or "").strip()
-            try: min_score = int(float(_ms)) if _ms else None
-            except Exception: min_score = None
-            sql = """SELECT j.id,j.title,j.company,j.location,j.arrangement,j.salary,j.url,j.apply_email,j.source,
-              j.published_at,j.closing_at,j.discovered_at,j.status,substr(j.description,1,400) AS excerpt,
-              m.score,m.band,m.recommendation,m.scope,
-              (SELECT status FROM applications a WHERE a.job_id=j.id) AS app_status
-              FROM jobs j LEFT JOIN matches m ON m.job_id=j.id WHERE 1=1"""
-            args = []
-            if search:
-                sql += " AND (lower(j.title) LIKE ? OR lower(j.company) LIKE ? OR lower(j.description) LIKE ?)"; args += [f"%{search}"]*3
-            if band == "discarded":
-                sql += " AND j.status='discarded'"
-            else:
-                sql += " AND COALESCE(j.status,'') <> 'discarded'"  # tombstoned jobs stay out of every list until restored
-                if band: sql += " AND m.band=?"; args.append(band)
-            if source: sql += " AND j.source=?"; args.append(source)
-            if only_strong: sql += " AND m.score>=85"
-            if min_score is not None: sql += " AND COALESCE(m.score,-1) >= ?"; args.append(min_score)
-            if scope_f in ("local", "international"):
-                sql += " AND (m.scope=? OR m.scope IN ('worldwide','unknown'))"; args.append(scope_f)
-            elif scope_f == "worldwide":
-                sql += " AND m.scope='worldwide'"
-            sql += " ORDER BY COALESCE(m.score,-1) DESC, j.discovered_at DESC LIMIT 300"
-            return self._ok(db.rows(sql, args))
+            _sql, _args = _jobs_query(q)
+            return self._ok(db.rows(_sql, _args))
         m = re.match(r"^/api/jobs/([\w-]+)$", path)
         if m:
             job = db.row("SELECT * FROM jobs WHERE id=?", (m.group(1),))
@@ -541,6 +565,49 @@ class Handler(BaseHTTPRequestHandler):
         if m:
             AGENT._score_and_maybe_apply(m.group(1), db.get_profile(), db.get_settings())
             return self._ok(db.row("SELECT * FROM matches WHERE job_id=?", (m.group(1),)))
+        if path == "/api/applications/discard-bulk":
+            _ids = (body or {}).get("ids") or []
+            _done = _skip = 0
+            for _aid in _ids[:200]:
+                _app = db.row("SELECT * FROM applications WHERE id=?", (str(_aid),))
+                if not _app or (_app.get("status") or "") in _SUBMITTED_LIKE:
+                    _skip += 1; continue
+                _discard_application(_app); _done += 1
+            db.log_activity("apply", "Bulk discard (applications)", f"Discarded {_done} pending application(s), skipped {_skip} (submitted/closed).")
+            return self._ok({"discarded": _done, "skipped": _skip})
+        if path == "/api/handoffs/discard-bulk":
+            _ids = (body or {}).get("ids") or []
+            _done = _skip = 0
+            for _hid in _ids[:200]:
+                _h = db.row("SELECT * FROM handoffs WHERE id=?", (str(_hid),))
+                if not _h or _h.get("status") != "pending" or not _h.get("application_id"):
+                    _skip += 1; continue
+                _app = db.row("SELECT * FROM applications WHERE id=?", (_h["application_id"],))
+                if not _app or (_app.get("status") or "") in _SUBMITTED_LIKE:
+                    _skip += 1; continue
+                _discard_application(_app); _done += 1
+            db.log_activity("apply", "Bulk discard (handoffs)", f"Discarded {_done} manual handoff(s), skipped {_skip}.")
+            return self._ok({"discarded": _done, "skipped": _skip})
+        if path == "/api/jobs/discard-bulk":
+            _ids = (body or {}).get("ids") or []
+            _done = _skip = 0
+            for _jid in _ids[:300]:
+                _j = db.row("SELECT id, status FROM jobs WHERE id=?", (str(_jid),))
+                if not _j or (_j.get("status") or "") == "discarded" or db.row("SELECT id FROM applications WHERE job_id=?", (str(_jid),)):
+                    _skip += 1; continue
+                db.execute("UPDATE jobs SET status='discarded' WHERE id=?", (str(_jid),)); _done += 1
+            db.log_activity("agent", "Bulk discard (jobs)", f"Tombstoned {_done} job(s), skipped {_skip} (already discarded or has an application).")
+            return self._ok({"discarded": _done, "skipped": _skip})
+        if path == "/api/jobs/discard-filtered":
+            _q = {k: [str(v)] for k, v in (body or {}).items() if v not in (None, "")}
+            _sql, _args = _jobs_query(_q)
+            _rows = db.rows(_sql, _args)
+            _done = 0
+            for _r in _rows:
+                if _r.get("app_status") or (_r.get("status") or "") == "discarded": continue
+                db.execute("UPDATE jobs SET status='discarded' WHERE id=?", (_r["id"],)); _done += 1
+            db.log_activity("agent", "Discard filtered jobs", f"Tombstoned {_done} of {len(_rows)} job(s) matching the current Jobs filters.")
+            return self._ok({"discarded": _done, "matched": len(_rows)})
         m = re.match(r"^/api/applications/([\w-]+)/regenerate$", path)
         if m:
             _app2, _err = regenerate_application(m.group(1), ((body or {}).get("style") or "standard"))
@@ -851,15 +918,7 @@ class Handler(BaseHTTPRequestHandler):
             # so it can be prepared again later from Jobs.
             app = db.row("SELECT * FROM applications WHERE id=?", (m.group(1),))
             if not app: return self._err("not found", 404)
-            if app.get("artifact_path"):
-                try: Path(app["artifact_path"]).unlink(missing_ok=True)
-                except Exception: pass
-            db.execute("UPDATE messages SET application_id='' WHERE application_id=?", (m.group(1),))
-            db.execute("DELETE FROM handoffs WHERE application_id=?", (m.group(1),))
-            db.execute("DELETE FROM app_events WHERE application_id=?", (m.group(1),))
-            db.execute("DELETE FROM applications WHERE id=?", (m.group(1),))
-            if app.get("job_id"):  # tombstone: never rediscover/re-prepare this listing again (until restored)
-                db.execute("UPDATE jobs SET status='discarded' WHERE id=?", (app["job_id"],))
+            _discard_application(app)
             db.log_activity("apply", "Application discarded",
                             f"{app.get('subject','')} — draft removed by user (job kept in Jobs for re-preparing).")
             return self._ok({"ok": True})

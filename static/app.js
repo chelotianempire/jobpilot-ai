@@ -82,6 +82,14 @@ function statusPill(s){
 async function refreshDashMeta(){
   try{
     const d = await api("/api/dashboard"); state.dash = d;
+    if(!scanPolling){
+      const _b = $("#scanJobsBtn"); if(_b && !_b.disabled) _b.innerHTML = scanButtonIdleLabel();
+      if(state.view === "jobs"){
+        const _st = $("#scanStatusText"), _ct = $("#scanCounters");
+        if(_st) _st.textContent = d.scanning ? "Scanning live sources and matching every job against your CV…" : d.agent_enabled ? "Agent is ON — it auto-scans every few minutes and matches jobs to your CV. Scan now below any time to force a fresh pass." : "Agent is paused — automatic scanning is OFF. Start it from the top bar, or press Scan now for a one-off pass.";
+        if(_ct && !d.scanning) _ct.textContent = d.agent_enabled ? `Auto-scan ON · next scan ${nextScanRel(d.next_scan_at)} · last: ${d.last_result||"never yet"}` : `Agent paused · last scan: ${d.last_result||"never yet"}`;
+      }
+    }
     const sd = $("#agentStatusDot"); if(sd){ sd.className = "dot" + (d.agent_enabled ? " on" : ""); sd.style.position="absolute"; sd.style.top="5px"; sd.style.right="5px"; }
     const at = $("#agentToggleTop"); if(at){ at.classList.add("btn"); at.classList.toggle("ghost", d.agent_enabled);
       $("#agentToggleTopLbl").textContent = d.agent_enabled ? (d.scanning ? "Agent scanning… pause" : "Pause agent") : "Start agent";
@@ -238,10 +246,20 @@ async function agentRediscover(){
   }catch(e){ setScanUI(false); toast(e.message,true); }
 }
 let scanPolling = false;
+function scanButtonIdleLabel(){
+  return (state.dash && state.dash.agent_enabled) ? "⟳ Scan now (auto-scan on)" : "⟳ Scan for jobs matching my CV";
+}
+function nextScanRel(iso){
+  if(!iso) return "";
+  const ms = new Date(iso) - Date.now();
+  if(!(ms > 0)) return "due now";
+  const m = Math.ceil(ms / 60000);
+  return m <= 1 ? "in ~1 min" : `in ~${m} min`;
+}
 function setScanUI(scanning){
   const btn = $("#scanJobsBtn");
   if(btn){ btn.disabled = scanning;
-    btn.innerHTML = scanning ? '<span class="spin"></span> Scanning…' : "⟳ Scan for jobs matching my CV"; }
+    btn.innerHTML = scanning ? '<span class="spin"></span> Scanning…' : scanButtonIdleLabel(); }
   const bar = $("#scanBar"); if(bar) bar.classList.toggle("active", scanning);
   if(scanning){ const t = $("#scanStatusText"); if(t) t.textContent = "Scanning live sources and matching every job against your CV — new matches appear here as soon as the scan finishes."; }
 }
@@ -249,8 +267,11 @@ function updateScanBanner(a){
   const p = a.pipeline || {}, ct = $("#scanCounters"), st = $("#scanStatusText");
   if(ct) ct.textContent = a.scanning
     ? `Fetched ${p.fetched||0} · Scored ${p.scored||0} · New jobs ${p.new_jobs||0} · Applications prepared ${p.applications_created||0} · Queued ${p.in_bucket||0}${(p.errors&&p.errors.length)?" · ⚠ "+p.errors.length+" source error(s)":""}`
-    : (a.last_result ? "Last scan: "+a.last_result : "Idle — press the scan button, or wait for the next automatic scan (every few minutes while the agent is on).");
-  if(st && !a.scanning && a.last_result) st.textContent = "Live job scan — matched to your CV. Last scan finished; jobs below are scored against your profile (55+ shown by default).";
+    : a.enabled ? `Auto-scan ON · next scan ${nextScanRel(a.next_scan_at)} · ${a.last_result ? "Last scan: "+a.last_result : "no scan yet"}`
+    : (a.last_result ? "Last scan: "+a.last_result+" · agent paused — auto-scan is off until you start it" : "Agent paused — press Scan now for a one-off pass, or Start agent (top bar) for automatic scans.");
+  if(st && !a.scanning) st.textContent = a.enabled
+    ? "Agent is ON — it auto-scans every few minutes and matches jobs to your CV. The button below forces a fresh pass any time."
+    : "Agent is paused — automatic scanning is OFF. Start it from the top bar, or press Scan now for a one-off pass.";
 }
 async function pollScan(){
   if(scanPolling) return; scanPolling = true; setScanUI(true);
@@ -445,14 +466,24 @@ async function uploadProfileCV(file){
 }
 
 /* ---------------- Jobs ---------------- */
-async function loadJobs(){
+function currentJobsParams(){
   const bandVal = $("#jobBand")?.value || "";
   const relevant = bandVal === "relevant"; /* default view: CV matches only (55+), not the whole fetched dump */
-  const params = new URLSearchParams({
+  return new URLSearchParams({
     search: $("#jobSearch")?.value || $("#globalSearch").value || "",
     band: relevant ? "" : bandVal, source: $("#jobSource")?.value || "", scope: $("#jobScope")?.value || "",
     strong: $("#jobStrong")?.checked ? "1":"", min_score: relevant ? "55" : ""
   });
+}
+async function loadJobs(){
+  const bandVal = $("#jobBand")?.value || "";
+  const relevant = bandVal === "relevant";
+  const params = currentJobsParams();
+  const qs = $("#quickScope");
+  if(qs && state.profile && state.profile.apply_scope) qs.value = state.profile.apply_scope;
+  const qh = $("#quickScopeHint");
+  if(qh && state.profile) qh.textContent = state.profile.apply_scope === "restricted" ? `Restricted places: ${state.profile.locations_pref || "not set — add them in My Profile → Preferred locations"}` : "";
+  selectedJobs.clear();
   state.jobs = await api("/api/jobs?"+params);
   if(state.dash && state.dash.scanning) pollScan(); /* live-scan in progress: light up the banner + auto-refresh on finish */
   $("#jobCount").textContent = relevant
@@ -461,12 +492,13 @@ async function loadJobs(){
   $("#jobsEmpty").style.display = state.jobs.length? "none":"";
   $("#jobGrid").innerHTML = state.jobs.slice(0,60).map(j=>`
     <article class="jobcard" onclick="openJob('${j.id}')">
-      <div class="row-between"><span class="pill">${esc(j.source||"")}</span>${bandPill(j.band,j.score)}</div>
+      <div class="row-between"><span style="display:flex;gap:7px;align-items:center">${(!j.app_status && j.status!=="discarded")?`<input type="checkbox" class="jobSel" value="${j.id}" title="Select for bulk discard" onclick="event.stopPropagation()" onchange="toggleJobSel(this)">`:""}<span class="pill">${esc(j.source||"")}</span></span>${bandPill(j.band,j.score)}</div>
       <h4>${esc(j.title)}</h4><div class="co">${esc(j.company||"")} ${j.location?"· "+esc(j.location):""}</div>
       ${j.excerpt?`<p class="hint mt" style="display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden">${esc(j.excerpt.replace(/<[^>]+>/g,""))}</p>`:""}
       <div class="meta"><span class="pill grey">${esc(j.arrangement||"—")}</span>${scopePill(j.scope)}${j.salary?`<span class="pill grey">${esc(j.salary)}</span>`:""}${j.apply_email?`<span class="pill green">Email apply</span>`:`<span class="pill amber">Online form</span>`}${j.app_status?statusPill(j.app_status):""}${j.status==="discarded"?`<span class="pill red">Discarded</span>`:""}</div>
       <div class="foot"><div class="score">${scoreRing(j.score)}</div><div class="muted">${fmtDate(j.published_at||j.discovered_at)}</div></div>
     </article>`).join("");
+  updateBulkBars();
 }
 async function openJob(id){
   try{
@@ -510,11 +542,13 @@ const STATUSES = ["Prepared","Awaiting approval","Submitted","Acknowledged","Man
 async function loadApps(){
   const st = $("#appStatusFilter").value;
   state.apps = await api("/api/applications"+(st?("?status="+encodeURIComponent(st)):""));
+  selectedApps.clear(); updateBulkBars();
   $("#appCount").textContent = state.apps.length+" applications";
   $("#appsEmpty").style.display = state.apps.length? "none":"";
   const tw = $("#appTableWrap"); if(tw) tw.style.display = state.apps.length? "" : "none";
   $("#appRows").innerHTML = state.apps.map(a=>`
     <tr style="cursor:pointer" onclick="openApp('${a.id}')">
+      <td>${["Awaiting approval","Prepared","Manual action required"].includes(a.status)?`<input type="checkbox" class="appSel" value="${a.id}" title="Select for bulk discard" onclick="event.stopPropagation()" onchange="toggleAppSel(this)">`:""}</td>
       <td><b>${esc(a.title)}</b><div class="muted">${esc(a.company||"")} · ${esc(a.source||"")}</div></td>
       <td><div class="score">${scoreRing(a.score)}</div></td>
       <td>${a.method==="email"?'<span class="pill green">Email</span>':'<span class="pill amber">Manual form</span>'}</td>
@@ -558,6 +592,72 @@ ${esc(displayBody)}</pre>
       ${(a.messages||[]).length?`<h3 class="mt mb">Employer responses</h3>${a.messages.map(m=>`<div class="checkitem"><span>✉</span><span><b>${esc(m.category)}</b> — ${esc(m.subject)}<div class="muted">${fmtAt(m.created_at)}</div></span></div>`).join("")}`:""}`;
     openModal("appModal");
   }catch(e){ toast(e.message,true); }
+}
+/* ---- bulk selection + discard ---- */
+let selectedApps = new Set(), selectedHands = new Set(), selectedJobs = new Set();
+function _bulkBar(barId, countId, n, label){
+  const b = $(barId), c = $(countId);
+  if(b) b.style.display = n ? "" : "none";
+  if(c) c.textContent = n ? `${n} selected — ${label}` : "";
+}
+function updateBulkBars(){
+  _bulkBar("#bulkAppsBar", "#bulkAppsCount", selectedApps.size, "discarding deletes the drafts and tombstones their jobs.");
+  _bulkBar("#bulkHandoffsBar", "#bulkHandsCount", selectedHands.size, "discarding deletes those drafts/handoffs and tombstones their jobs.");
+  _bulkBar("#bulkJobsBar", "#bulkJobsCount", selectedJobs.size, "discarding tombstones them (hidden, never rediscovered, restorable).");
+}
+function toggleAppSel(cb){ cb.checked ? selectedApps.add(cb.value) : selectedApps.delete(cb.value); updateBulkBars(); }
+function toggleHandSel(cb){ cb.checked ? selectedHands.add(cb.value) : selectedHands.delete(cb.value); updateBulkBars(); }
+function toggleJobSel(cb){ cb.checked ? selectedJobs.add(cb.value) : selectedJobs.delete(cb.value); updateBulkBars(); }
+async function discardSelectedApps(){
+  if(!selectedApps.size) return;
+  if(!confirm(`Discard ${selectedApps.size} pending application(s)?\n\nThe drafts are deleted permanently and their jobs tombstoned so they won't be rediscovered. Submitted applications are never included.`)) return;
+  try{
+    const r = await api("/api/applications/discard-bulk",{method:"POST",body:JSON.stringify({ids:[...selectedApps]})});
+    toast(`Discarded ${r.discarded} pending application(s)${r.skipped?`, skipped ${r.skipped} submitted/closed`:""}`);
+    selectedApps.clear(); updateBulkBars(); loadApps(); refreshDashMeta();
+  }catch(e){ toast(e.message,true); }
+}
+async function discardSelectedHandoffs(){
+  if(!selectedHands.size) return;
+  if(!confirm(`Discard ${selectedHands.size} manual handoff(s) and their drafts?\n\nTheir jobs are tombstoned so they won't be rediscovered.`)) return;
+  try{
+    const r = await api("/api/handoffs/discard-bulk",{method:"POST",body:JSON.stringify({ids:[...selectedHands]})});
+    toast(`Discarded ${r.discarded} handoff(s)${r.skipped?`, skipped ${r.skipped}`:""}`);
+    selectedHands.clear(); updateBulkBars(); loadHandoffs(); loadApps(); refreshDashMeta();
+  }catch(e){ toast(e.message,true); }
+}
+async function discardSelectedJobs(){
+  if(!selectedJobs.size) return;
+  if(!confirm(`Discard ${selectedJobs.size} job(s)?\n\nThey will be tombstoned — hidden from lists and never rediscovered (restore anytime via Match band → Discarded).`)) return;
+  try{
+    const r = await api("/api/jobs/discard-bulk",{method:"POST",body:JSON.stringify({ids:[...selectedJobs]})});
+    toast(`Discarded ${r.discarded} job(s)${r.skipped?`, skipped ${r.skipped} (already discarded or has an application)`:""}`);
+    selectedJobs.clear(); updateBulkBars(); loadJobs(); refreshDashMeta();
+  }catch(e){ toast(e.message,true); }
+}
+async function discardFilteredJobs(){
+  const n = (state.jobs||[]).length;
+  if(!n){ toast("No jobs are currently shown to discard.", true); return; }
+  if(!confirm(`Discard all ${n} shown job(s) matching the current filters that have no application?\n\nThey will be tombstoned (restore via Match band → Discarded). Jobs with applications are kept.`)) return;
+  try{
+    const p = currentJobsParams();
+    const r = await api("/api/jobs/discard-filtered",{method:"POST",body:JSON.stringify({band:p.get("band"),source:p.get("source"),scope:p.get("scope"),search:p.get("search"),min_score:p.get("min_score"),strong:p.get("strong")})});
+    toast(`Discarded ${r.discarded} of ${r.matched} matching job(s)`);
+    selectedJobs.clear(); updateBulkBars(); loadJobs(); refreshDashMeta();
+  }catch(e){ toast(e.message,true); }
+}
+async function applyScopeRescan(){
+  const sc = ($("#quickScope")||{}).value || "restricted";
+  const label = {restricted:"Restricted — my places only", local:"Local only — my country", international:"International only", all:"All countries"}[sc] || sc;
+  if(!confirm(`Set Apply-to scope to “${label}” and rescan fresh?\n\nPreviously found (unapplied) jobs are wiped, then all sources are scanned again under the new scope. Applied jobs, applications and handoffs are kept.`)) return;
+  setScanUI(true);
+  try{
+    await api("/api/profile",{method:"POST",body:JSON.stringify({apply_scope:sc})});
+    const r = await api("/api/agent/rediscover",{method:"POST",body:"{}"});
+    toast(`Scope set to ${label} — removed ${r.removed_jobs} old job(s), scanning fresh…`);
+    if(state.profile) state.profile.apply_scope = sc;
+    pollScan();
+  }catch(e){ setScanUI(false); toast(e.message,true); }
 }
 async function discardApp(id){
   if(!confirm("Discard this pending application?\n\nThe draft will be deleted permanently (this cannot be undone). The job itself stays in Jobs, so you can prepare it again later if you change your mind.")) return;
@@ -638,11 +738,12 @@ async function setAppStatus(id, st){ await api(`/api/applications/${id}/status`,
 /* ---------------- Handoffs ---------------- */
 async function loadHandoffs(){
   state.handoffs = await api("/api/handoffs");
+  selectedHands.clear(); updateBulkBars();
   const open = state.handoffs.filter(h=>h.status==="pending");
   $("#handoffsEmpty").style.display = open.length? "none":"";
   $("#handoffList").innerHTML = state.handoffs.map(h=>`
     <div class="card"><div class="row-between"><div><h3>${esc(h.title||"Application")}</h3><p class="hint">${esc(h.company||"")} · created ${fmtAt(h.created_at)} ${h.deadline?"· closing "+esc(h.deadline):""}</p></div>
-    ${h.status==="pending"?'<span class="pill amber">Needs you</span>':`<span class="pill ${h.status==="completed"?"green":"grey"}">${esc(h.status)}</span>`}</div>
+    <span style="display:flex;gap:7px;align-items:center">${h.status==="pending"?`<input type="checkbox" class="handSel" value="${h.id}" title="Select for bulk discard" onchange="toggleHandSel(this)">`:""}${h.status==="pending"?'<span class="pill amber">Needs you</span>':`<span class="pill ${h.status==="completed"?"green":"grey"}">${esc(h.status)}</span>`}</span></div>
     <p class="mt"><b>Why automation stopped:</b> <span class="muted">${esc(h.reason||"")}</span></p>
     <p class="mt"><b>What to do:</b> <span class="muted">${esc(h.remaining||"Complete the form at the link.")}</span></p>
     ${h.status==="pending"?`<div class="mt" style="display:flex;gap:8px;flex-wrap:wrap">
@@ -1410,6 +1511,15 @@ async function bootApp(){
   const rdbtn = $("#rediscoverBtn"); if(rdbtn) rdbtn.onclick = agentRediscover;
   const spb = $("#sendPendingBtn"); if(spb) spb.onclick = ()=>sendPendingApps(spb);
   const rmb = $("#recheckManualBtn"); if(rmb) rmb.onclick = ()=>recheckManual(rmb);
+  const asr = $("#applyScopeRescanBtn"); if(asr) asr.onclick = applyScopeRescan;
+  const bda = $("#bulkDiscardAppsBtn"); if(bda) bda.onclick = discardSelectedApps;
+  const bcac = $("#bulkAppsClearBtn"); if(bcac) bcac.onclick = ()=>{ selectedApps.clear(); document.querySelectorAll(".appSel").forEach(c=>c.checked=false); const sa=$("#appsSelectAll"); if(sa) sa.checked=false; updateBulkBars(); };
+  const asa = $("#appsSelectAll"); if(asa) asa.onchange = ()=>{ document.querySelectorAll(".appSel").forEach(c=>{ c.checked=asa.checked; if(c.checked) selectedApps.add(c.value); else selectedApps.delete(c.value); }); updateBulkBars(); };
+  const hsa = $("#handsSelectAll"); if(hsa) hsa.onchange = ()=>{ document.querySelectorAll(".handSel").forEach(c=>{ c.checked=hsa.checked; if(c.checked) selectedHands.add(c.value); else selectedHands.delete(c.value); }); updateBulkBars(); };
+  const bdh = $("#bulkDiscardHandsBtn"); if(bdh) bdh.onclick = discardSelectedHandoffs;
+  const bdj = $("#bulkDiscardJobsBtn"); if(bdj) bdj.onclick = discardSelectedJobs;
+  const dfj = $("#discardFilteredJobsBtn"); if(dfj) dfj.onclick = discardFilteredJobs;
+  const bcj = $("#bulkJobsClearBtn"); if(bcj) bcj.onclick = ()=>{ selectedJobs.clear(); document.querySelectorAll(".jobSel").forEach(c=>c.checked=false); updateBulkBars(); };
   $("#rescoreBtn").onclick = async ()=>{ await api("/api/agent/rescore",{method:"POST",body:"{}"}); toast("All jobs rescored"); loadJobs(); };
   $("#addJobBtn").onclick = ()=>openModal("manualJobModal");
   $("#manualJobForm").addEventListener("submit", async e=>{

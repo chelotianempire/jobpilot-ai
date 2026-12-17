@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.1.12 — Bulk discard, scope-and-rescan, live agent banner
+
+### Highlights
+- **Discard in bulk:** tick pending applications, manual handoffs or jobs and
+  discard them together (submitted applications are protected; jobs with
+  applications are skipped). In Jobs, **Discard all matching current filter**
+  tombstones every shown unapplied job in one action.
+- **Scope & rescan from Job Discovery:** the banner's scope selector sets
+  Apply-to (Restricted to your places / Local / International / All) and
+  rescans fresh under it — e.g. wipe the pool and rescan only Kenya/Nairobi
+  listings.
+- **The scan banner tells the truth about the agent:** when the agent is on
+  it says so with the next auto-scan countdown (the loop publishes
+  `next_scan_at`; shown in the banner and agent status), and the button
+  reads “Scan now (auto-scan on)” instead of implying nothing is running.
+  When paused, it says auto-scan is off.
+
 ## v1.1.11 — Discard on manual items + tab auto-refresh after upgrades
 
 ### Highlights

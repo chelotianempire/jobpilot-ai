@@ -1000,4 +1000,41 @@ _none, _rerr = _agent_mod.regenerate_application(app1["id"])
 assert _none is None and "Submitted" in _rerr, _rerr
 db.execute("UPDATE applications SET status=? WHERE id=?", (_orig_status, app1["id"]))
 
+# Bulk discard: applications (submitted protected), handoffs, jobs, filtered
+def _mkprobe(title, company, url=""):
+    _id, _ = db.upsert_job({"title": title, "company": company, "url": url,
+                            "description": "accountant role", "location": "Nairobi, Kenya", "source": "ProbeBulk"})
+    return _id
+_ba1 = _mkprobe("Bulk App One", "BulkCo1"); _ba2 = _mkprobe("Bulk App Two", "BulkCo2")
+_app_b1 = _agent_mod.prepare_application(_ba1, db.get_profile())
+_app_b2 = _agent_mod.prepare_application(_ba2, db.get_profile())
+_h._post("/api/applications/discard-bulk", {"ids": [_app_b1["id"], _app_b2["id"], "missing-id"]})
+assert _captured.get("discarded") == 2 and _captured.get("skipped") == 1, _captured
+assert db.row("SELECT status FROM jobs WHERE id=?", (_ba1,))["status"] == "discarded"
+_ba3 = _mkprobe("Bulk App Three", "BulkCo3")
+_app_b3 = _agent_mod.prepare_application(_ba3, db.get_profile())
+db.execute("UPDATE applications SET status='Submitted' WHERE id=?", (_app_b3["id"],))
+_h._post("/api/applications/discard-bulk", {"ids": [_app_b3["id"]]})
+assert _captured.get("discarded") == 0 and _captured.get("skipped") == 1, _captured
+_bh1 = _mkprobe("Bulk Handoff One", "BulkCo4")
+_app_bh = _agent_mod.prepare_application(_bh1, db.get_profile())
+_hid_row = db.row("SELECT id FROM handoffs WHERE job_id=?", (_bh1,))
+assert _hid_row
+_h._post("/api/handoffs/discard-bulk", {"ids": [_hid_row["id"]]})
+assert _captured.get("discarded") == 1, _captured
+assert db.row("SELECT id FROM applications WHERE id=?", (_app_bh["id"],)) is None
+assert db.row("SELECT status FROM jobs WHERE id=?", (_bh1,))["status"] == "discarded"
+_bj1 = _mkprobe("Bulk Job One", "BulkCo5")
+_h._post("/api/jobs/discard-bulk", {"ids": [_bj1]})
+assert _captured.get("discarded") == 1, _captured
+_bj2 = _mkprobe("Bulk Job Two", "BulkCo6")
+db.execute("INSERT INTO matches(id,job_id,score,band,recommendation,created_at) VALUES(?,?,?,?,?,?)",
+           (db.new_id(), _bj2, 60, "Review", "review", db.now_iso()))
+_h._post("/api/jobs/discard-filtered", {"source": "ProbeBulk"})
+assert _captured.get("discarded", 0) >= 1, _captured
+assert db.row("SELECT status FROM jobs WHERE id=?", (_bj2,))["status"] == "discarded"
+# agent status exposes the next auto-scan time for the Jobs banner
+_h._get("/api/agent", {})
+assert "next_scan_at" in _captured, _captured.keys()
+
 print("ALL CORE TESTS PASSED")

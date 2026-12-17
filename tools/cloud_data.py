@@ -141,7 +141,9 @@ def unpack(enc_path, data_dir, key):
     return {"files": files, "zip_bytes": len(plain)}
 
 
-def _run(cmd, **kw):
+def _run(cmd, binary=False, **kw):
+    if binary:
+        return subprocess.run(cmd, capture_output=True, **kw)
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
 
 
@@ -219,7 +221,7 @@ def cmd_pull(args):
               "Seed from your PC with 'Seed Cloud Data.bat'.", file=sys.stderr)
         marker.write_text("fresh\n", encoding="utf-8")
         return 0
-    show = _run(["git", "show", "FETCH_HEAD:data.enc"], capture_output=True)
+    show = _run(["git", "show", "FETCH_HEAD:data.enc"], binary=True)
     if show.returncode != 0 or not show.stdout:
         print("::warning::cloud-data branch has no data.enc — starting fresh.", file=sys.stderr)
         marker.write_text("fresh\n", encoding="utf-8")

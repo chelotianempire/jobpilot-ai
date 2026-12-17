@@ -332,6 +332,19 @@ def start_quick(port):
     if _quick_url: time.sleep(20)  # let public DNS propagate BEFORE first query (avoids negative-cache poisoning)
     return status()
 
+def stop_inapp_only():
+    """Terminate only the tunnel process this app instance spawned (used
+    before a data sync replaces files)."""
+    global _proc, _mode, _quick_url
+    if _proc and _proc.poll() is None:
+        try: _proc.terminate()
+        except Exception: pass
+        try: _proc.wait(timeout=6)
+        except Exception:
+            try: _proc.kill()
+            except Exception: pass
+    _proc = None; _mode = None; _quick_url = ""
+
 def stop_locked():
     global _proc, _mode, _quick_url
     if _proc and _proc.poll() is None:

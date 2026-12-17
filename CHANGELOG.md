@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased — Cloud Hub controls for the GitHub-Actions executor
+- The app's **Cloud Hub** page now manages the scheduled cloud runs directly:
+  **⇩ Sync PC ← cloud** (pull latest bundle state; backup-first, agent/tunnel
+  stopped during the swap, auto-restore on failure), **⇪ Sync cloud ← PC**
+  (seed/push the encrypted bundle), **▶ Run cloud scan now** (dispatch),
+  **pause/resume the GitHub schedule**, and **publish a new scan interval**
+  (cron edit committed to the workflow on GitHub). Auth uses an optional
+  encrypted `github_token` setting (repo-scoped fine-grained token) or the
+  signed-in `gh` CLI. Hub status shows schedule state, cron, recent cloud
+  runs and bundle timestamp. New `jobpilot/cloudsync.py`; the .bat sync
+  tools remain the fallback for installed-exe runs.
+
 ## Unreleased — Desktop→remote migration completed (server-mode hardening)
 - **Password enforced on public binds:** any non-loopback `JOBPILOT_HOST`
   (Docker/VPS/PaaS behind the Cloudflare Tunnel subdomain) requires the

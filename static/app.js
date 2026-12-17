@@ -822,7 +822,7 @@ async function loadCloudHub(){
   const rd = $("#cloudReady");
   if(rd) rd.innerHTML = `<span class="hint">AI configured: <b>${h.ai_configured ? "yes" : "no (local rules agents run instead)"}</b> · App version: ${esc(h.version || "—")} · Auto-updates: ${esc(h.auto_update_mode || "notify")}${h.manifest_url ? ` · manifest ${esc(h.manifest_url)}` : ""}</span>`;
   const pb = $("#cloudPauseBtn");
-  if(pb) pb.textContent = a.enabled ? "Pause agent" : "Resume agent";
+  if(pb) pb.textContent = a.enabled ? "Pause agent (this PC)" : "Resume agent (this PC)";
   const rb = $("#cloudReportBtn");
   if(rb) rb.textContent = h.cloud_mode ? "Send cloud-run report now" : "Send local report now";
   const out = msg => { const el = $("#cloudCmdOut"); if(el) el.textContent = msg; };
@@ -831,6 +831,83 @@ async function loadCloudHub(){
   bind("#cloudReportBtn", async () => { try{ const r = await api("/api/cloud/report-now",{method:"POST",body:"{}"}); out(`Report generated — emailed: ${r.sent ? "yes" : "no"} · ${r.detail || ""} ${r.path ? "· saved to " + r.path : ""}`); toast(r.sent ? "Daily report sent ✓" : "Report saved (email not sent — check Settings)"); loadCloudHub(); }catch(e){ toast(e.message, true); } });
   bind("#cloudPauseBtn", async () => { try{ const st = await api("/api/agent",{}); await api(st.enabled ? "/api/agent/pause" : "/api/agent/start",{method:"POST",body:"{}"}); toast(st.enabled ? "Agent paused" : "Agent resumed"); loadCloudHub(); }catch(e){ toast(e.message, true); } });
   bind("#cloudOnlineBtn", async () => { try{ const r = await api("/api/online"); out(r.online ? `Internet OK — reached ${r.via}` : `Internet check failed (${r.detail || "unknown"}) — live sources need internet.`); }catch(e){ toast(e.message, true); } });
+  /* --- GitHub Actions controls --- */
+  const gr = h.cloud_run || {};
+  const gpill = $("#cloudGhPill");
+  if(gpill){ const active = gr.schedule_state === "active";
+    gpill.className = "pill " + (active ? "green" : (gr.schedule_state && gr.schedule_state !== "unknown" ? "amber" : "grey"));
+    gpill.textContent = active ? "Schedule ACTIVE" : (gr.schedule_state && gr.schedule_state !== "unknown" ? "Schedule " + gr.schedule_state : "GitHub status unknown"); }
+  const sb = $("#cloudSchedBtn");
+  if(sb) sb.textContent = gr.schedule_state === "active" ? "⏸ Pause cloud schedule" : "▶ Resume cloud schedule";
+  const gsel = $("#cloudCronSel");
+  if(gsel && gr.cron && [...gsel.options].some(o => o.value === gr.cron)) gsel.value = gr.cron;
+  const repoInp = $("#ghRepo"); if(repoInp && gr.repo) repoInp.value = gr.repo;
+  const tokState = $("#ghTokenState");
+  if(tokState) tokState.textContent = gr.token_set ? "A token is saved — leave blank to keep it." : (gr.gh_cli ? "No token saved — the signed-in gh CLI on this PC will be used." : "No token saved and no gh CLI found — paste a token or sign in with gh.");
+  const gsEl = $("#cloudGhStatus");
+  if(gsEl){ const b = gr.bundle || {}; const runs = (gr.last_runs || []).map(r =>
+      `#${r.number} ${r.conclusion || r.status || ""} · ${r.event || ""} · ${r.created_at ? fmtAt(r.created_at) : ""}`).join("<br>");
+    gsEl.innerHTML = `
+    <div class="checkitem"><span class="${gr.schedule_state==="active" ? "ok" : ""}">●</span><span>GitHub schedule: <b>${esc(gr.schedule_state || "unknown")}</b> · cron <b>${esc(gr.cron || "—")}</b> · repo <b>${esc(gr.repo || "—")}</b></span></div>
+    <div class="checkitem"><span class="ok">●</span><span>Cloud bundle last updated: <b>${b.updated_at ? esc(fmtAt(b.updated_at)) : "unknown"}</b>${b.files ? ` · ${esc(b.files)} files` : ""}</span></div>
+    ${runs ? `<div class="mt"><span class="hint">Recent cloud runs:</span><br><span class="hint">${runs}</span></div>` : ""}`; }
+  const gout = msg => { const el = $("#cloudGhOut"); if(el) el.textContent = msg; };
+  const gbind = (id, fn) => { const b = $(id); if(b && !b.dataset.bound){ b.dataset.bound = "1"; b.onclick = fn; } };
+  gbind("#cloudSyncDownBtn", async e => {
+    if(!confirm("Sync PC ← cloud?\n\nDownloads the latest cloud-run state (sent applications, replies, jobs). A backup of the current local data is made first. The app's agent restarts afterwards; takes ~30s.")) return;
+    const btn = e.target; btn.disabled = true;
+    try{ const r = await api("/api/cloud/sync-down",{method:"POST",body:"{}"});
+      gout(`Synced ✓ — ${r.jobs} jobs, ${r.applications} applications now on this PC. Backup: ${r.backup}`);
+      toast("PC synced from cloud ✓"); loadCloudHub(); }
+    catch(err){ gout("Sync failed: " + err.message); toast(err.message, true); }
+    finally{ btn.disabled = false; } });
+  gbind("#cloudSyncUpBtn", async e => {
+    if(!confirm("Sync cloud ← PC (seed)?\n\nPublishes this PC's current profile/settings/data as the encrypted bundle the next cloud run will use.")) return;
+    const btn = e.target; btn.disabled = true;
+    try{ const r = await api("/api/cloud/sync-up",{method:"POST",body:"{}"});
+      gout(`Seeded ✓ — ${r.files} files pushed${r.warning ? " ⚠ " + r.warning : ""}`);
+      toast("Cloud bundle updated ✓"); loadCloudHub(); }
+    catch(err){ gout("Seed failed: " + err.message); toast(err.message, true); }
+    finally{ btn.disabled = false; } });
+  gbind("#cloudRunNowBtn", async e => {
+    const btn = e.target; btn.disabled = true;
+    try{ await api("/api/cloud/gh/dispatch",{method:"POST",body:"{}"});
+      gout("Cloud scan dispatched on GitHub ✓ — watch Recent runs / the dashboard in a minute.");
+      toast("Cloud scan dispatched ✓"); setTimeout(loadCloudHub, 8000); }
+    catch(err){ gout("Dispatch failed: " + err.message); toast(err.message, true); }
+    finally{ btn.disabled = false; } });
+  gbind("#cloudSchedBtn", async e => {
+    const hh = await api("/api/cloud/hub").catch(() => h);
+    const active = (hh.cloud_run || {}).schedule_state === "active";
+    if(!confirm(active ? "Pause the GitHub schedule? No scheduled cloud scans will run until you resume." : "Resume the GitHub schedule?")) return;
+    const btn = e.target; btn.disabled = true;
+    try{ await api("/api/cloud/gh/schedule",{method:"POST",body:JSON.stringify({enabled:!active})});
+      gout(active ? "Cloud schedule paused ⏸" : "Cloud schedule resumed ▶");
+      toast(active ? "Cloud schedule paused" : "Cloud schedule resumed"); loadCloudHub(); }
+    catch(err){ gout("Schedule change failed: " + err.message); toast(err.message, true); }
+    finally{ btn.disabled = false; } });
+  gbind("#cloudCronBtn", async e => {
+    const sel = $("#cloudCronSel"); const cron = sel ? sel.value : ""; const label = sel ? sel.selectedOptions[0].textContent : cron;
+    if(!confirm(`Publish scan schedule: every ${label} (cron "${cron}")?\nThis commits the workflow file on GitHub main.`)) return;
+    const btn = e.target; btn.disabled = true;
+    try{ await api("/api/cloud/gh/cron",{method:"POST",body:JSON.stringify({cron})});
+      gout(`Schedule published ✓ — scans every ${label} (GitHub re-registers within minutes).`);
+      toast("Schedule published ✓"); loadCloudHub(); }
+    catch(err){ gout("Schedule publish failed: " + err.message); toast(err.message, true); }
+    finally{ btn.disabled = false; } });
+  gbind("#ghSaveBtn", async () => {
+    const body = {github_repo: ($("#ghRepo") || {}).value || ""};
+    const tok = (($("#ghToken") || {}).value || "").trim();
+    if(tok) body.github_token = tok;
+    try{ await api("/api/settings",{method:"POST",body:JSON.stringify(body)});
+      const t = $("#ghToken"); if(t) t.value = "";
+      toast("GitHub connection saved ✓"); loadCloudHub(); }
+    catch(err){ toast(err.message, true); } });
+  gbind("#ghForgetBtn", async () => {
+    if(!confirm("Forget the saved GitHub token on this PC?")) return;
+    try{ await api("/api/settings",{method:"POST",body:JSON.stringify({clear_github_token:true})});
+      toast("GitHub token forgotten"); loadCloudHub(); }
+    catch(err){ toast(err.message, true); } });
 }
 
 /* ---------------- AI model pool (auto-delegation) ---------------- */

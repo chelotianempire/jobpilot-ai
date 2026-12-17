@@ -160,6 +160,10 @@ DEFAULT_SETTINGS = {
     # local installer override, and the last version that ran (upgrade proof).
     "update_manifest_url": "", "update_local_installer": "", "app_version_seen": "",
     "auto_update_mode": "notify",
+    # Cloud Hub GitHub controls (dispatch/schedule/cron + bundle push remote).
+    # github_token is optional when the gh CLI is already signed in on this PC;
+    # stored encrypted (credstore) when set.
+    "github_repo": "chelotianempire/jobpilot-ai", "github_token": "",
 }
 def get_settings():
     s = dict(DEFAULT_SETTINGS)

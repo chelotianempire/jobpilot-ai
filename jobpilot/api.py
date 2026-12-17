@@ -8,6 +8,7 @@ import secrets as _secrets
 from . import account as account_mod
 from . import blockers as blockers_mod
 from . import cloudflare as cf_mod
+from . import cloudsync as cloudsync_mod
 from . import db, documents as docs_mod, formfill, llm, mailer, notify, places, updater
 
 _SESSIONS = set()
@@ -101,6 +102,8 @@ def _pub_settings(s):
     out.pop("smtp_pass", None); out.pop("imap_pass", None); out.pop("ai_api_key", None)
     out.pop("gmail_client_secret", None); out.pop("gmail_refresh_token", None)
     out.pop("ocr_space_key", None)
+    out["github_token_set"] = bool(s.get("github_token"))
+    out.pop("github_token", None)
     return out
 
 def agent_status():
@@ -460,6 +463,7 @@ class Handler(BaseHTTPRequestHandler):
                 "auto_update_mode": _s.get("auto_update_mode") or "notify",
                 "manifest_url": _s.get("update_manifest_url") or "",
                 "smtp_ready": mailer.smtp_ready(_s), "ai_configured": llm.configured(_s),
+                "cloud_run": cloudsync_mod.cloud_run_status(),
             })
         if path == "/api/cloud/status":
             return self._ok(cf_mod.status())
@@ -564,6 +568,7 @@ class Handler(BaseHTTPRequestHandler):
             if (body or {}).get("clear_smtp_pass"): patch["smtp_pass"] = ""
             if (body or {}).get("clear_ai_key"): patch["ai_api_key"] = ""
             if (body or {}).get("clear_imap_pass"): patch["imap_pass"] = ""
+            if (body or {}).get("clear_github_token"): patch["github_token"] = ""
             # model pool: blank api_key per entry means "keep the saved key for this id"
             if "ai_models_pool" in patch:
                 try:
@@ -930,6 +935,27 @@ class Handler(BaseHTTPRequestHandler):
             if not data: return self._err("empty image")
             account_mod.set_avatar((body or {}).get("filename","avatar.png"), data)
             return self._ok(account_mod.public())
+        if path in ("/api/cloud/sync-up", "/api/cloud/sync-down", "/api/cloud/gh/dispatch",
+                    "/api/cloud/gh/schedule", "/api/cloud/gh/cron"):
+            try:
+                if path == "/api/cloud/sync-up":
+                    _r = cloudsync_mod.sync_up()
+                    db.log_activity("cloud", "Cloud bundle synced ↑ (seed)", f"{_r.get('files')} files pushed to the cloud-data branch")
+                elif path == "/api/cloud/sync-down":
+                    _r = cloudsync_mod.sync_down()
+                    db.log_activity("cloud", "Cloud bundle synced ↓ (pull)", f"Latest cloud state downloaded (backup: {_r.get('backup')})")
+                elif path == "/api/cloud/gh/dispatch":
+                    _r = cloudsync_mod.dispatch_run()
+                    db.log_activity("cloud", "Cloud scan dispatched (GitHub Actions)", "One headless cloud run triggered from Cloud Hub")
+                elif path == "/api/cloud/gh/schedule":
+                    _r = cloudsync_mod.set_schedule_enabled(bool((body or {}).get("enabled")))
+                    db.log_activity("cloud", f"Cloud schedule {'resumed' if _r.get('enabled') else 'paused'} (GitHub Actions)", "")
+                else:
+                    _r = cloudsync_mod.set_cron((body or {}).get("cron", ""))
+                    db.log_activity("cloud", f"Cloud scan schedule -> {_r.get('cron')}", "Workflow cron updated on GitHub")
+                return self._ok(_r)
+            except Exception as e:
+                return self._err(str(e)[:600])
         if path == "/api/cloud/report-now":
             _out = send_report()
             try:

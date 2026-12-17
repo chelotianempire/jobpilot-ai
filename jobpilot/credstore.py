@@ -13,7 +13,8 @@ from pathlib import Path
 
 PREFIX = "enc:v1:"
 SECRET_KEYS = {"smtp_pass", "imap_pass", "ai_api_key",
-               "gmail_client_secret", "gmail_refresh_token", "ocr_space_key"}
+               "gmail_client_secret", "gmail_refresh_token", "ocr_space_key",
+               "github_token"}
 POOL_KEY = "ai_models_pool"
 
 _cache = {}

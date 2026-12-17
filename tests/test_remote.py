@@ -104,6 +104,38 @@ try:
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip().endswith("probe-data"), out.stdout
 
+    # --- Cloud Hub GitHub controls (cloudsync) ----------------------------------
+    from jobpilot import cloudsync, credstore
+    assert cloudsync.validate_cron("*/30 * * * *") == "*/30 * * * *"
+    for bad in ('"; rm -rf /', "every day", "*/5 * * *", "a b c d e"):
+        try:
+            cloudsync.validate_cron(bad); raise AssertionError(f"cron should reject: {bad!r}")
+        except RuntimeError: pass
+    db.set_settings({"github_repo": "bad slug!"})
+    try:
+        cloudsync.repo_slug(); raise AssertionError("slug should reject")
+    except RuntimeError: pass
+    db.set_settings({"github_repo": "chelotianempire/jobpilot-ai", "github_token": "test-token-value"})
+    assert credstore.needs_encryption("github_token", "test-token-value")
+    _enc = credstore.encrypt_value(tmp, "github_token", "test-token-value")
+    assert _enc.startswith("enc:v1:") and credstore.decrypt_value(tmp, "github_token", _enc) == "test-token-value"
+    assert db.get_settings().get("github_token") == "test-token-value"  # decrypts on read
+    from jobpilot.agent import AGENT as _AG
+    _AG.scanning = True
+    try:
+        cloudsync.sync_down(); raise AssertionError("sync-down must refuse while scanning")
+    except RuntimeError as e:
+        assert "scan is running" in str(e), e
+    finally:
+        _AG.scanning = False
+    _orig_gh = cloudsync._gh_request
+    cloudsync._gh_request = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("offline"))
+    try:
+        st = cloudsync.cloud_run_status()
+        assert st["schedule_state"] == "unknown" and st["last_runs"] == [] and st["bundle"] is None and st["cron"] == "", st
+    finally:
+        cloudsync._gh_request = _orig_gh
+
     print("ALL REMOTE TESTS PASSED")
 finally:
     _set_host(_orig_host)

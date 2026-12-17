@@ -12,6 +12,7 @@ services:
       # auto-approved + sent; daily report emailed/saved). Remove to run
       # in normal interactive mode inside the container.
       JOBPILOT_CLOUD: "1"
+      TZ: "Africa/Nairobi"
     ports:
       # Localhost-only by default. For remote access put it behind your own
       # HTTPS reverse proxy / VPN — never expose plain HTTP publicly with

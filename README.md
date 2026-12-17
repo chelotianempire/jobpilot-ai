@@ -195,7 +195,8 @@ years within your experience (+1 stretch), at least 60% of listed skills
 covered, and a target-role title match — then they are **auto-approved and
 sent with no human queue**; everything else is counted as skipped
 (no-email / below-threshold / expired / unmet-requirements) in the scan detail. Once a day at *Daily report time*
-(Settings → Automation; server-local time, UTC on GitHub runners) it
+(Settings → Automation; `TZ=Africa/Nairobi` is preset in the workflow/compose
+so that time is Nairobi time there too) it
 emails a report (scans, sent/failed applications, employer replies) to
 *Cloud report email* (default: your sending address) and saves it under
 `data\reports\`. Local interactive runs are unaffected.

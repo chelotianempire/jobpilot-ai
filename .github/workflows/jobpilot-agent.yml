@@ -4,7 +4,8 @@ name: JobPilot Agent (scheduled cloud run)
 # in CLOUD mode (JOBPILOT_CLOUD=1): fetch jobs -> score -> EMAIL-ONLY listings
 # -> eligible matches auto-approved and sent unattended (no human queue, no
 # manual handoffs) -> a daily report is emailed/saved when due
-# (Settings -> Automation: report address + daily report time, UTC on runners).
+# (Settings -> Automation: report address + daily report time; TZ below makes
+# that time Africa/Nairobi on the UTC runners).
 # No live web UI (see README for Render/VPS live deployment).
 #
 # REQUIRED: use a PRIVATE repository. The data/ cache below holds your
@@ -52,6 +53,7 @@ jobs:
         env:
           PYTHONUNBUFFERED: "1"
           JOBPILOT_CLOUD: "1"
+          TZ: "Africa/Nairobi"
         run: python main.py --headless-scan
 
       - name: Save JobPilot data for the next run

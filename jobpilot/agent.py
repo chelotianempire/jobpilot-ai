@@ -293,6 +293,17 @@ class Agent:
                 db.log_activity("apply",
                                 f"{'Auto-approved + queued to send' if auto_approve else 'Auto-prepared'}: {job.get('title','')} at {job.get('company','')}",
                                 f"Score {res['score']} ({res['band']}) · mode {mode} · {app.get('status')}")
+        elif mode in ("hybrid", "auto") and res["score"] >= 55 and res["recommendation"] != "exclude":
+            # Review band (55-69, or below a raised threshold): prepare a draft
+            # for the user's approval so live scans always surface CV-relevant
+            # applications to review. NEVER auto-approved/sent from here —
+            # sending stays gated on approval (see submit_application).
+            app = prepare_application(job_id, db.get_profile(), auto_approve=False)
+            if app:
+                res["_app"] = app
+                db.log_activity("apply",
+                                f"Auto-prepared (Review — awaiting your approval): {job.get('title','')} at {job.get('company','')}",
+                                f"Score {res['score']} ({res['band']}) · mode {mode} · {app.get('status')}")
         return res
 
     def rescore_all(self):

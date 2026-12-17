@@ -317,6 +317,9 @@ class Handler(BaseHTTPRequestHandler):
             search = (q.get("search", [""])[0] or "").lower(); band = q.get("band", [""])[0]
             source = q.get("source", [""])[0]; only_strong = q.get("strong", [""])[0] == "1"
             scope_f = q.get("scope", [""])[0]
+            _ms = (q.get("min_score", [""])[0] or "").strip()
+            try: min_score = int(float(_ms)) if _ms else None
+            except Exception: min_score = None
             sql = """SELECT j.id,j.title,j.company,j.location,j.arrangement,j.salary,j.url,j.apply_email,j.source,
               j.published_at,j.closing_at,j.discovered_at,j.status,substr(j.description,1,400) AS excerpt,
               m.score,m.band,m.recommendation,m.scope,
@@ -328,6 +331,7 @@ class Handler(BaseHTTPRequestHandler):
             if band: sql += " AND m.band=?"; args.append(band)
             if source: sql += " AND j.source=?"; args.append(source)
             if only_strong: sql += " AND m.score>=85"
+            if min_score is not None: sql += " AND COALESCE(m.score,-1) >= ?"; args.append(min_score)
             if scope_f in ("local", "international"):
                 sql += " AND (m.scope=? OR m.scope IN ('worldwide','unknown'))"; args.append(scope_f)
             elif scope_f == "worldwide":

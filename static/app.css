@@ -118,6 +118,10 @@ textarea.inp{resize:vertical;min-height:72px;line-height:1.5}
 .score b{font-size:17px}
 .filters{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:16px;align-items:end}
 .filters .field{min-width:150px}
+.scanbar{height:10px;background:#16263f;border-radius:99px;overflow:hidden;margin:12px 0 8px}
+.scanbar i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--accent),var(--accent2));border-radius:99px;transition:width .4s}
+.scanbar.active i{width:42%;animation:scanmove 1.1s ease-in-out infinite}
+@keyframes scanmove{0%{margin-left:-42%}100%{margin-left:100%}}
 
 /* Tables */
 .tblwrap{overflow:auto;border:1px solid var(--line);border-radius:var(--radius)}

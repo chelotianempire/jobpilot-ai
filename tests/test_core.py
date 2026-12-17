@@ -538,4 +538,68 @@ try:
 finally:
     _api_mod._urlreq.urlopen = _orig_uopen2
 
+# /api/jobs min_score: the Jobs page default ("matches for my CV") must be able
+# to hide the below-threshold dump without dropping scored matches
+_cap_list = []
+def _capture_list(obj, code=200):
+    _cap_list.clear()
+    if isinstance(obj, list): _cap_list.extend(obj)
+_h2._ok = _capture_list
+_h2._get("/api/jobs", {})
+_all_jobs = list(_cap_list)
+_h2._get("/api/jobs", {"min_score": ["200"]})
+assert _cap_list == [], _cap_list[:2]  # nothing scores 200 — filter really applied
+_h2._get("/api/jobs", {"min_score": ["55"]})
+assert len(_cap_list) <= len(_all_jobs) and all((j.get("score") or -1) >= 55 for j in _cap_list), _cap_list[:2]
+
+# Review-band (55-69) jobs: Hybrid/Auto prepares an awaiting-approval draft —
+# never auto-approved — while Manual mode prepares nothing automatically
+from jobpilot import agent as _agent_mod
+_orig_score, _orig_prepare = _agent_mod.score_job, _agent_mod.prepare_application
+_prep_calls = []
+def _fake_prepare(job_id, profile, auto_approve=False):
+    _prep_calls.append({"job_id": job_id, "auto_approve": auto_approve})
+    return {"id": "fake-app", "status": "Awaiting approval", "method": "email"}
+def _review_score(profile, job):
+    return {"score": 60, "band": "Review", "recommendation": "review", "scope": "unknown",
+            "explanation": [], "missing": []}
+_review_job_id, _ = db.upsert_job({"title": "Review Band Probe", "company": "ProbeCo",
+    "url": "https://probe.example/review-band-1", "description": "accountant finance treasury",
+    "source": "Probe"})
+try:
+    _agent_mod.score_job, _agent_mod.prepare_application = _review_score, _fake_prepare
+    db.set_settings({"automation_mode": "hybrid"})
+    _prep_calls.clear()
+    _agent_mod.AGENT._score_and_maybe_apply(_review_job_id, db.get_profile(), db.get_settings())
+    assert _prep_calls == [{"job_id": _review_job_id, "auto_approve": False}], _prep_calls
+    db.set_settings({"automation_mode": "manual"})
+    _prep_calls.clear()
+    _agent_mod.AGENT._score_and_maybe_apply(_review_job_id, db.get_profile(), db.get_settings())
+    assert _prep_calls == [], _prep_calls  # approval-first mode: nothing auto-prepared
+finally:
+    _agent_mod.score_job, _agent_mod.prepare_application = _orig_score, _orig_prepare
+    db.set_settings({"automation_mode": "hybrid"})
+
+# IMAP search criteria must be a real IMAP date — "(SINCE 14d)" is rejected by
+# servers ("Could not parse command"); polling must send e.g. (SINCE 03-Dec-2026)
+import re as _re
+_search_seen = []
+class _FakeIMAP:
+    def __init__(self, host, port): pass
+    def login(self, user, pw): pass
+    def authenticate(self, *a): pass
+    def select(self, *a, **k): return "OK", []
+    def search(self, charset, criteria):
+        _search_seen.append(criteria); return "OK", [b""]
+    def logout(self): pass
+_orig_imap = _mailer.imaplib.IMAP4_SSL
+_mailer.imaplib.IMAP4_SSL = _FakeIMAP
+try:
+    _got = _mailer.poll_imap({"imap_host": "imap.gmail.com", "imap_port": "993",
+                              "imap_user": "me@gmail.com", "imap_pass": "app-pass"}, limit=5)
+    assert _got == [], _got
+finally:
+    _mailer.imaplib.IMAP4_SSL = _orig_imap
+assert _search_seen and _re.fullmatch(r"\(SINCE \d{2}-[A-Z][a-z]{2}-\d{4}\)", _search_seen[0]), _search_seen
+
 print("ALL CORE TESTS PASSED")

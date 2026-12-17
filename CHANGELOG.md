@@ -1,5 +1,23 @@
 # Changelog
 
+## v1.1.4 — Live CV-matched job scan
+
+### Highlights
+- **Live scan banner on Job Discovery:** a prominent “Scan for jobs matching
+  my CV” button with a loading bar and live counters (fetched · scored · new ·
+  applications prepared · queued) that update while the agent works — including
+  when you open the page mid-scan — and the list refreshes automatically when
+  the scan finishes.
+- **Relevant by default:** the Jobs page now defaults to “Matches for my CV
+  (55+)” instead of dumping every fetched job (backed by a new `min_score`
+  filter on `/api/jobs`). Pick “All jobs” to browse everything fetched.
+- **Review-band matches become drafts:** in Hybrid/Auto mode, jobs scoring
+  55–69 are now auto-prepared as *Awaiting approval* drafts (form jobs become
+  handoffs) so every live scan surfaces CV-relevant applications to review —
+  never auto-approved or sent; sending still requires your approval (85+ in
+  Hybrid keeps the existing auto-approve + send behaviour). Manual
+  (approval-first) mode is unchanged.
+
 ## v1.1.3 — Crash logging, clearer server errors, clearable settings fields
 
 ### Highlights

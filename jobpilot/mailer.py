@@ -172,7 +172,11 @@ def poll_imap(settings, limit=20):
         else:
             box.login(user, pw)
         box.select("INBOX", readonly=True)
-        _, data = box.search(None, "(SINCE 14d)")
+        # IMAP SINCE takes a real date (03-Dec-2026) — "14d" is Gmail web-search
+        # syntax and the server rejects it with BAD "Could not parse command".
+        from datetime import datetime, timedelta
+        _since = (datetime.now() - timedelta(days=14)).strftime("%d-%b-%Y")
+        _, data = box.search(None, f"(SINCE {_since})")
         ids = (data[0].split() if data and data[0] else [])[-60:]
         for mid in ids[:limit * 3]:
             _, msgdata = box.fetch(mid, "(RFC822.HEADER BODY.PEEK[HEADER])")

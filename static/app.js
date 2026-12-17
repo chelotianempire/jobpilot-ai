@@ -225,21 +225,43 @@ async function toggleAgent(){
   }catch(e){ toast(e.message,true); }
 }
 async function scanNow(){
-  try{ await api("/api/agent/scan-now",{method:"POST",body:"{}"}); toast("Scanning live job sources in the background…"); pollScan(); }
-  catch(e){ toast(e.message,true); }
+  setScanUI(true);
+  try{ await api("/api/agent/scan-now",{method:"POST",body:"{}"}); toast("Scanning live job sources and matching against your CV…"); pollScan(); }
+  catch(e){ setScanUI(false); toast(e.message,true); }
 }
 let scanPolling = false;
+function setScanUI(scanning){
+  const btn = $("#scanJobsBtn");
+  if(btn){ btn.disabled = scanning;
+    btn.innerHTML = scanning ? '<span class="spin"></span> Scanning…' : "⟳ Scan for jobs matching my CV"; }
+  const bar = $("#scanBar"); if(bar) bar.classList.toggle("active", scanning);
+  if(scanning){ const t = $("#scanStatusText"); if(t) t.textContent = "Scanning live sources and matching every job against your CV — new matches appear here as soon as the scan finishes."; }
+}
+function updateScanBanner(a){
+  const p = a.pipeline || {}, ct = $("#scanCounters"), st = $("#scanStatusText");
+  if(ct) ct.textContent = a.scanning
+    ? `Fetched ${p.fetched||0} · Scored ${p.scored||0} · New jobs ${p.new_jobs||0} · Applications prepared ${p.applications_created||0} · Queued ${p.in_bucket||0}${(p.errors&&p.errors.length)?" · ⚠ "+p.errors.length+" source error(s)":""}`
+    : (a.last_result ? "Last scan: "+a.last_result : "Idle — press the scan button, or wait for the next automatic scan (every few minutes while the agent is on).");
+  if(st && !a.scanning && a.last_result) st.textContent = "Live job scan — matched to your CV. Last scan finished; jobs below are scored against your profile (55+ shown by default).";
+}
 async function pollScan(){
-  if(scanPolling) return; scanPolling = true;
+  if(scanPolling) return; scanPolling = true; setScanUI(true);
   let tries = 0;
-  const iv = setInterval(async ()=>{
+  const tick = async ()=>{
     tries++;
+    let a = null; try{ a = await api("/api/agent"); }catch(e){}
     const d = await refreshDashMeta();
-    if(d && !d.scanning || tries>30){ clearInterval(iv); scanPolling=false;
+    if(a) updateScanBanner(a);
+    const scanning = a ? a.scanning : (d && d.scanning);
+    if(!scanning || tries > 240){ clearInterval(iv); scanPolling = false; setScanUI(false);
+      if(a) updateScanBanner(a);
       if(state.view==="overview") loadOverview(); if(state.view==="jobs") loadJobs();
-      if(d) toast("Scan finished: "+(d.last_result||"done"));
+      const done = (a && a.last_result) || (d && d.last_result);
+      if(done) toast("Scan finished: "+done);
     }
-  }, 2500);
+  };
+  const iv = setInterval(tick, 2000);
+  tick(); /* first update immediately so the progress banner lights up at once */
 }
 
 /* ---------------- Vault ---------------- */
@@ -377,13 +399,18 @@ async function uploadProfileCV(file){
 
 /* ---------------- Jobs ---------------- */
 async function loadJobs(){
+  const bandVal = $("#jobBand")?.value || "";
+  const relevant = bandVal === "relevant"; /* default view: CV matches only (55+), not the whole fetched dump */
   const params = new URLSearchParams({
     search: $("#jobSearch")?.value || $("#globalSearch").value || "",
-    band: $("#jobBand")?.value || "", source: $("#jobSource")?.value || "", scope: $("#jobScope")?.value || "",
-    strong: $("#jobStrong")?.checked ? "1":""
+    band: relevant ? "" : bandVal, source: $("#jobSource")?.value || "", scope: $("#jobScope")?.value || "",
+    strong: $("#jobStrong")?.checked ? "1":"", min_score: relevant ? "55" : ""
   });
   state.jobs = await api("/api/jobs?"+params);
-  $("#jobCount").textContent = state.jobs.length>60 ? `Showing 60 of ${state.jobs.length} jobs — search or filter to narrow down` : state.jobs.length+" jobs";
+  if(state.dash && state.dash.scanning) pollScan(); /* live-scan in progress: light up the banner + auto-refresh on finish */
+  $("#jobCount").textContent = relevant
+    ? `${state.jobs.length} job(s) matched to your CV (score 55+)${state.dash&&state.dash.jobs_total?` · ${state.dash.jobs_total} fetched in total — pick “All jobs” to see everything`:""}`
+    : (state.jobs.length>60 ? `Showing 60 of ${state.jobs.length} jobs — search or filter to narrow down` : state.jobs.length+" jobs");
   $("#jobsEmpty").style.display = state.jobs.length? "none":"";
   $("#jobGrid").innerHTML = state.jobs.slice(0,60).map(j=>`
     <article class="jobcard" onclick="openJob('${j.id}')">
@@ -1239,6 +1266,7 @@ async function bootApp(){
   });
 
   ["jobSearch","jobBand","jobSource","jobScope","jobStrong"].forEach(id=> $("#"+id).addEventListener("input", loadJobs));
+  const scanBtnTop = $("#scanJobsBtn"); if(scanBtnTop) scanBtnTop.onclick = scanNow;
   $("#rescoreBtn").onclick = async ()=>{ await api("/api/agent/rescore",{method:"POST",body:"{}"}); toast("All jobs rescored"); loadJobs(); };
   $("#addJobBtn").onclick = ()=>openModal("manualJobModal");
   $("#manualJobForm").addEventListener("submit", async e=>{

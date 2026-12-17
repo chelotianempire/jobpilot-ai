@@ -246,6 +246,13 @@ with a fresh key).
 3. **Your PC can be off afterwards.** Local mode is unaffected; the local app
    remains the place to change settings — just re-run the seed bat afterwards
    (the cloud never sees unsynced changes).
+4. **As the permanent €0 setup (no VPS):** keep the local agent **paused**
+   (the scheduled runs are the only executor — `Sync PC from Cloud.bat` /
+   `tools/local_pull.py` enforces this). Editing discipline: quit the app →
+   sync PC from cloud (pulls the runs' latest sent/replies state, with a
+   backup) → make your settings/profile changes in the app → quit → re-seed.
+   Never seed a stale local copy over newer cloud progress, and never let
+   the local agent scan/send while scheduled runs are active.
 4. No secret/branch yet? The run starts with an empty database and warns in
    the log — it never overwrites a good bundle with an empty one (a decrypt
    failure aborts the save-back).

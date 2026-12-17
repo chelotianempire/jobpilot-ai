@@ -92,13 +92,20 @@ def smtp_ready(s):
     return not smtp_missing(s)
 
 def build_message(settings, profile, application, attachments):
-    """attachments: list of (filename, bytes)."""
+    """attachments: list of (filename, bytes). The user's configured email
+    signature (Settings → Email sending) is appended at send time — mail
+    providers only add signatures in their own compose UI, never on SMTP
+    submissions, so without this the signature would simply not appear."""
     msg = EmailMessage()
     frm = settings.get("smtp_from") or settings.get("smtp_user") or profile.get("email","")
     msg["From"] = frm
     msg["To"] = application.get("recipient","")
     msg["Subject"] = application.get("subject","")
-    msg.set_content(application.get("body",""))
+    _body = application.get("body","") or ""
+    _sig = (settings.get("email_signature") or "").strip()
+    if _sig and _sig.splitlines()[0].strip() not in _body:
+        _body = _body.rstrip() + "\n\n" + _sig + "\n"
+    msg.set_content(_body)
     for fname, data in attachments:
         ctype, _ = mimetypes.guess_type(fname)
         maintype, subtype = (ctype or "application/octet-stream").split("/", 1)

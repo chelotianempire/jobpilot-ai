@@ -424,7 +424,7 @@ class Handler(BaseHTTPRequestHandler):
             # keys) are NOT clearable this way; they use their clear_* flags.
             _clearable = ("smtp_host","smtp_user","smtp_from","imap_host","imap_user",
                           "ai_base_url","cloud_url","update_manifest_url",
-                          "update_local_installer","tesseract_cmd","form_browser_path","career_pages")
+                          "update_local_installer","tesseract_cmd","form_browser_path","career_pages","email_signature")
             patch = {k: v for k, v in (body or {}).items() if v not in (None, "") or k in _clearable}
             for k in _clearable:
                 if k in (body or {}): patch[k] = body[k]
@@ -828,6 +828,23 @@ class Handler(BaseHTTPRequestHandler):
         m = re.match(r"^/api/messages/([\w-]+)$", path)
         if m:
             db.execute("DELETE FROM messages WHERE id=?", (m.group(1),)); return self._ok({"ok": True})
+        m = re.match(r"^/api/applications/([\w-]+)$", path)
+        if m:
+            # Discard a pending application: remove the draft (and its handoff/
+            # events/artifact), unlink any employer replies, keep the job itself
+            # so it can be prepared again later from Jobs.
+            app = db.row("SELECT * FROM applications WHERE id=?", (m.group(1),))
+            if not app: return self._err("not found", 404)
+            if app.get("artifact_path"):
+                try: Path(app["artifact_path"]).unlink(missing_ok=True)
+                except Exception: pass
+            db.execute("UPDATE messages SET application_id='' WHERE application_id=?", (m.group(1),))
+            db.execute("DELETE FROM handoffs WHERE application_id=?", (m.group(1),))
+            db.execute("DELETE FROM app_events WHERE application_id=?", (m.group(1),))
+            db.execute("DELETE FROM applications WHERE id=?", (m.group(1),))
+            db.log_activity("apply", "Application discarded",
+                            f"{app.get('subject','')} — draft removed by user (job kept in Jobs for re-preparing).")
+            return self._ok({"ok": True})
         return self._err("not found", 404)
 
 def serve(host="127.0.0.1", port=8765):

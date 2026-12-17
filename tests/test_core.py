@@ -602,7 +602,7 @@ _h = _Handler.__new__(_Handler)
 _captured = {}
 _h._ok = lambda obj, code=200: _captured.update(obj)
 _clearable = ["ai_base_url", "cloud_url", "update_manifest_url",
-              "update_local_installer", "tesseract_cmd", "form_browser_path"]
+              "update_local_installer", "tesseract_cmd", "form_browser_path", "email_signature"]
 db.set_settings({k: "https://example.com/x" for k in _clearable} | {"smtp_pass": "keep-me"})
 _h._post("/api/settings", {k: "" for k in _clearable} | {"smtp_pass": ""})
 _s = db.get_settings()
@@ -929,6 +929,12 @@ db.execute("UPDATE applications SET status='Prepared' WHERE id=?", (_dup_app["id
 _sp = _agent_mod.AGENT.send_pending()
 assert _sp["checked"] >= 1 and _sp["sent"] == 0 and _sp["failed"] >= 1, _sp
 
+# Discard a pending application: draft + events gone, job itself kept for re-preparing
+_h._delete(f"/api/applications/{_dup_app['id']}")
+assert db.row("SELECT id FROM applications WHERE id=?", (_dup_app["id"],)) is None
+assert db.row("SELECT COUNT(*) c FROM app_events WHERE application_id=?", (_dup_app["id"],))["c"] == 0
+assert db.row("SELECT id FROM jobs WHERE id=?", (_dup_job_id,)) is not None
+
 # Board service addresses are not employer application emails; the posting's
 # own apply section wins over page-chrome contacts
 assert _agent_mod._usable_board_email("services@myjobmag.co.ke") == ""
@@ -955,5 +961,15 @@ assert not (_croot / "build").exists() and _new_setup.exists() and not _old_setu
 assert not (_cdata / "updates" / "partial.exe.download").exists()
 assert not (_cdata / "generated" / "deadbeef305059ba.txt").exists() and (_cdata / "generated" / f"{app1['id']}.txt").exists()
 assert (_cdata / "jobpilot.db").exists() and _cst["items"] >= 4, _cst
+
+# Email signature appended at send time (providers don't add it on SMTP sends)
+_msg = _mailer.build_message({"smtp_from": "me@gmail.com", "email_signature": "Kind regards,\nAmos\n+254700000000"},
+                             {}, {"recipient": "hr@acme.com", "subject": "Application",
+                                  "body": "Dear team,\nPlease consider me.\nThank you for your consideration.\n"}, [])
+_txt = _msg.get_content()
+assert "Kind regards," in _txt and _txt.rstrip().endswith("+254700000000"), _txt
+_msg2 = _mailer.build_message({"smtp_from": "me@gmail.com"}, {},
+                              {"recipient": "hr@acme.com", "subject": "Application", "body": "Dear team,\nHi.\n"}, [])
+assert "+254700000000" not in _msg2.get_content()
 
 print("ALL CORE TESTS PASSED")

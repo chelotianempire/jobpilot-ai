@@ -228,6 +228,7 @@
             <div class="field"><label>SMTP password / app password</label><input class="inp" name="smtp_pass" type="password" autocomplete="new-password" placeholder="Leave blank to keep saved"><span class="hint" id="smtpPassState"></span></div>
             <div class="field"><label>TLS</label><select class="inp" name="smtp_tls"><option value="true">Yes (STARTTLS / SSL)</option><option value="false">No</option></select></div>
           </div>
+          <div class="field mt"><label>Your email signature</label><textarea class="inp" name="email_signature" rows="4" placeholder="Kind regards,&#10;Your Name&#10;Phone: +254 …"></textarea><span class="hint">Appended to every application email when JobPilot sends it. (Gmail only adds its signature in its own compose window — SMTP-sent mail needs this field.) Draft previews show the message without it; sent mail includes it.</span></div>
           <div class="mt" style="border-top:1px solid var(--line);padding-top:12px">
             <div class="row-between"><b>Gmail OAuth2 (alternative to an app password)</b><span class="pill grey" id="gmailState">Not connected</span></div>
             <p class="hint mt">Connect Gmail with <b>your own</b> Google OAuth client: Google Cloud Console → APIs &amp; Services → Credentials → Create OAuth client (type <b>Desktop app</b>) → paste the Client ID + secret below → Save email settings → Connect Gmail. JobPilot stores the refresh token encrypted and sends/polls via XOAUTH2 — no app password needed. Leave both fields blank if you use an app password instead.</p>

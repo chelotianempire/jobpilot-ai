@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.1.9 — Your email signature, applied at send time
+
+### Highlights
+- **Email signature setting (Settings → Email sending):** mail providers only
+  add signatures in their own compose window — SMTP-sent applications never
+  carried yours. JobPilot now appends your configured signature to every
+  application email at send time (draft previews show it too). Generated
+  bodies carry no sign-off block of their own, so nothing is duplicated.
+- **Discard pending approvals:** Awaiting/Prepared drafts can be discarded
+  from the Applications list or detail view (with confirmation) — the draft,
+  its handoff and events are removed and replies unlink, while the job stays
+  in Jobs to prepare again later.
+
 ## v1.1.8 — Upgrade wizard flow
 
 ### Highlights

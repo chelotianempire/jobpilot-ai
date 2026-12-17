@@ -518,7 +518,7 @@ async function loadApps(){
       <td><div class="score">${scoreRing(a.score)}</div></td>
       <td>${a.method==="email"?'<span class="pill green">Email</span>':'<span class="pill amber">Manual form</span>'}</td>
       <td>${statusPill(a.status)}</td><td class="muted">${fmtAt(a.updated_at)}</td>
-      <td style="white-space:nowrap">${a.status==="Awaiting approval"?`<button class="btn sm" title="Approving sends the email immediately when email setup is complete" onclick="event.stopPropagation();approveApp('${a.id}')">Approve &amp; send</button> `:""}<button class="btn ghost sm">Open</button></td></tr>`).join("");
+      <td style="white-space:nowrap">${a.status==="Awaiting approval"?`<button class="btn sm" title="Approving sends the email immediately when email setup is complete" onclick="event.stopPropagation();approveApp('${a.id}')">Approve &amp; send</button> `:""}${(a.status==="Awaiting approval"||a.status==="Prepared")?`<button class="btn ghost sm" title="Discard this pending draft permanently (the job stays in Jobs)" onclick="event.stopPropagation();discardApp('${a.id}')">Discard</button> `:""}<button class="btn ghost sm">Open</button></td></tr>`).join("");
 }
 async function openApp(id){
   try{
@@ -526,6 +526,10 @@ async function openApp(id){
     const emailOk = !!(state.dash && state.dash.email_configured);
     const emailMissing = (state.dash && state.dash.email_missing) || [];
     const a = await api("/api/applications/"+id);
+    let displayBody = a.body||"";
+    const _sig = (((state.settings||{}).email_signature)||"").trim();
+    if(a.method==="email" && _sig && !displayBody.includes(_sig.split("\n")[0].trim()))
+      displayBody = displayBody.replace(/\s+$/,"") + "\n\n" + _sig + "\n"; /* preview shows the signature that will be appended at send time */
     $("#amTitle").textContent = a.title; $("#amSub").textContent = `${a.company||""} · ${a.method==="email"?("Email → "+a.recipient):"Manual handoff"} · ${fmtAt(a.created_at)}`;
     const atts = JSON.parse(a.attachments||"[]");
     $("#amBody").innerHTML = `
@@ -534,7 +538,7 @@ async function openApp(id){
       ${a.method!=="email" && a.job_url?`<p class="mb"><a class="btn sm" href="${esc(a.job_url)}" target="_blank" rel="noopener">Continue application ↗</a></p>`:""}
       <h3 class="mb">${a.method==="email" ? "Application email" : "Application text (paste into the form)"}</h3><pre class="wrap">${esc(a.subject||"")}
 
-${esc(a.body||"")}</pre>
+${esc(displayBody)}</pre>
       <details class="mt"><summary style="cursor:pointer;font-weight:700">Cover letter</summary><pre class="wrap mt">${esc(a.cover_letter||"")}</pre></details>
       <div class="mt" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
         ${a.method==="email" && a.status==="Awaiting approval" ? (emailOk
@@ -543,6 +547,7 @@ ${esc(a.body||"")}</pre>
         ${a.method==="email" && a.status==="Prepared" ? (emailOk
           ? `<button class="btn" onclick="submitApp('${a.id}')">Send application</button>`
           : `<span class="pill amber">Approved — email setup required to send</span><button class="btn" disabled title="Configure email in Settings first">Send locked</button><button class="btn ghost sm" onclick="closeModal('appModal');go('settings')">Set up email now</button><span class="hint">Missing: ${esc(emailMissing.join(", ")||"SMTP settings")}</span>`) : ""}
+        ${(a.status==="Awaiting approval"||a.status==="Prepared")?`<button class="btn danger sm" onclick="discardApp('${a.id}')">Discard draft</button>`:""}
         ${a.job_url?`<a class="btn ghost sm" href="${esc(a.job_url)}" target="_blank" rel="noopener">Original listing ↗</a>`:""}
         <select class="inp" style="width:auto" onchange="setAppStatus('${a.id}',this.value)">${STATUSES.map(s=>`<option ${s===a.status?"selected":""}>${s}</option>`).join("")}</select>
       </div>
@@ -550,6 +555,16 @@ ${esc(a.body||"")}</pre>
       <div class="tl">${(a.events||[]).map(e=>`<div class="ev"><b style="font-size:13.5px">${esc(e.event)}</b> <small>${fmtAt(e.created_at)}</small><div class="muted">${esc(e.detail||"")}</div></div>`).join("")||'<p class="hint">No events yet.</p>'}</div>
       ${(a.messages||[]).length?`<h3 class="mt mb">Employer responses</h3>${a.messages.map(m=>`<div class="checkitem"><span>✉</span><span><b>${esc(m.category)}</b> — ${esc(m.subject)}<div class="muted">${fmtAt(m.created_at)}</div></span></div>`).join("")}`:""}`;
     openModal("appModal");
+  }catch(e){ toast(e.message,true); }
+}
+async function discardApp(id){
+  if(!confirm("Discard this pending application?\n\nThe draft will be deleted permanently (this cannot be undone). The job itself stays in Jobs, so you can prepare it again later if you change your mind.")) return;
+  try{
+    await api(`/api/applications/${id}`,{method:"DELETE"});
+    toast("Pending application discarded");
+    if($("#appModal").classList.contains("open")) closeModal('appModal');
+    if(state.view==="handoffs") loadHandoffs();
+    loadApps(); refreshDashMeta();
   }catch(e){ toast(e.message,true); }
 }
 async function approveOnlyApp(id){
@@ -886,7 +901,7 @@ async function uploadAvatarFile(file){
 }
 async function saveSettingsForm(form){
   const fd = new FormData(form); const body = {};
-  for(const [k,v] of fd.entries()){ if(v!=="" || ["smtp_host","imap_host","ai_base_url","cloud_url","update_manifest_url","update_local_installer","tesseract_cmd","form_browser_path","career_pages"].includes(k)) body[k]=v; }
+  for(const [k,v] of fd.entries()){ if(v!=="" || ["smtp_host","imap_host","ai_base_url","cloud_url","update_manifest_url","update_local_installer","tesseract_cmd","form_browser_path","career_pages","email_signature"].includes(k)) body[k]=v; }
   form.querySelectorAll('input[name^="agent_ai_"]').forEach(c=>{ body[c.name] = c.checked ? "true" : "false"; });
   if(form.dataset.group === "AI agents") body.ai_models_pool = JSON.stringify(collectAiPool());
   const nc = form.querySelector('[name="notifications"]'); if(nc) body.notifications = nc.checked ? "true" : "false";

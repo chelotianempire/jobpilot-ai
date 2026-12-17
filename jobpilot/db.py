@@ -52,6 +52,7 @@ def init_schema(c):
       locations_pref TEXT DEFAULT '', remote_pref TEXT DEFAULT 'Remote or hybrid',
       min_salary TEXT DEFAULT '', currency TEXT DEFAULT 'USD', exclusions TEXT DEFAULT '',
       home_country TEXT DEFAULT '', apply_scope TEXT DEFAULT 'all',
+      max_years_exp TEXT DEFAULT '',
       automation_mode TEXT DEFAULT 'hybrid', match_threshold INTEGER DEFAULT 70,
       updated_at TEXT DEFAULT '');
     CREATE TABLE IF NOT EXISTS documents(id TEXT PRIMARY KEY, filename TEXT, category TEXT,
@@ -94,6 +95,7 @@ def init_schema(c):
     for stmt in ("ALTER TABLE profile ADD COLUMN languages TEXT DEFAULT ''",
                  "ALTER TABLE profile ADD COLUMN home_country TEXT DEFAULT ''",
                  "ALTER TABLE profile ADD COLUMN apply_scope TEXT DEFAULT 'all'",
+                 "ALTER TABLE profile ADD COLUMN max_years_exp TEXT DEFAULT ''",
                  "ALTER TABLE matches ADD COLUMN scope TEXT DEFAULT 'unknown'",
                  "ALTER TABLE jobs ADD COLUMN fingerprint TEXT DEFAULT ''"):
         try: c.execute(stmt)
@@ -126,6 +128,7 @@ DEFAULT_SETTINGS = {
     "career_pages": "",
     "smtp_host": "", "smtp_port": "587", "smtp_user": "", "smtp_pass": "", "smtp_from": "",
     "smtp_tls": "true", "imap_host": "", "imap_port": "993", "imap_user": "", "imap_pass": "",
+    "imap_watermark": "",
     "notifications": "true",
     "ai_base_url": "https://api.openai.com/v1", "ai_api_key": "", "ai_model": "gpt-4o-mini",
     # Specialist-agent delegation: per-agent AI on/off + optional model override
@@ -177,7 +180,7 @@ def _migrate_secrets(c):
 PROFILE_FIELDS = ["full_name","email","phone","location","summary","skills","education",
     "experience","certifications","languages","availability","target_titles","industries",
     "locations_pref","remote_pref","min_salary","currency","exclusions","home_country","apply_scope",
-    "automation_mode","match_threshold"]
+    "max_years_exp","automation_mode","match_threshold"]
 def get_profile():
     p = row("SELECT * FROM profile WHERE id=1")
     for f in PROFILE_FIELDS:

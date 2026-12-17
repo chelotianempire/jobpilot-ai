@@ -33,6 +33,33 @@ def _fetch(url, timeout=14):
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8", "ignore"))
 
+_MONTHS_FULL = {"january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6,
+                "july": 7, "august": 8, "september": 9, "october": 10, "november": 11, "december": 12}
+
+def find_deadline(text):
+    """ISO date from a posting's deadline/closing wording, or '' — listing
+    excerpts often omit it, but detail pages state e.g.
+    'Deadline: Wednesday, 25th November 2026'."""
+    t = text or ""
+    for m in re.finditer(r"(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})\.?\s*,?\s*(20\d\d)", t):
+        mon = _MONTHS_FULL.get(m.group(2).lower())
+        if not mon: continue
+        ctx = t[max(0, m.start() - 60):m.start()].lower()
+        if any(k in ctx for k in ("deadline", "closing", "apply by", "submit", "close on", "applications close", "before")):
+            try: return datetime.date(int(m.group(3)), mon, int(m.group(1))).isoformat()
+            except Exception: continue
+    m = re.search(r"(?:deadline|closing date|close date|apply by)[^0-9]{0,30}(20\d\d)-(\d{1,2})-(\d{1,2})", t, re.I)
+    if m:
+        try: return datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3))).isoformat()
+        except Exception: pass
+    return ""
+
+def find_subject_quote(text):
+    """The exact subject the employer asks applicants to quote, e.g.
+    'Please quote \"Finance Officer\" in the email subject line.'"""
+    m = re.search(r"quote\s+[\"“']?([^\"”'.\n]{3,80}?)[\"”']?\s+in\s+(?:the\s+)?(?:email\s+)?subject", text or "", re.I)
+    return m.group(1).strip().strip("\"'“”") if m else ""
+
 def _salary(*parts):
     vals = [str(p) for p in parts if p]
     t = " ".join(vals)

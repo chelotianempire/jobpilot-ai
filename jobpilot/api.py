@@ -764,6 +764,8 @@ class Handler(BaseHTTPRequestHandler):
         if len(data) > 16 * 1024 * 1024: return self._err("file too large (max 16 MB)")
         text, status = docs_mod.extract(fname, data)
         cat = body.get("category") or docs_mod.classify(fname, text)
+        if cat not in docs_mod.CATEGORIES:  # user-chosen category (validated) wins; anything else falls back to auto-classify
+            cat = docs_mod.classify(fname, text)
         did = db.new_id()
         dest = db.VAULT_DIR / f"{did}_{re.sub(r'[^A-Za-z0-9._-]+','_',fname)[:80]}"
         dest.write_bytes(data)

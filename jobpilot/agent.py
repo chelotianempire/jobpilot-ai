@@ -174,6 +174,16 @@ class Agent:
             if places.cache_stale(): places.refresh_async()
             settings = db.get_settings(); profile = db.get_profile()
             names = [s for s in (settings.get("sources") or "").split(",") if s.strip()]
+            # Restricted mode means LOCAL jobs only — global remote boards
+            # (Remotive/RemoteOK/Arbeitnow) are skipped entirely instead of
+            # filling the bucket with abroad listings that then get excluded.
+            _skip_note = ""
+            if (profile.get("apply_scope") or "").lower() == "restricted":
+                _GLOBAL = {"remotive", "remoteok", "arbeitnow"}
+                _kept = [s for s in names if s.strip().lower() not in _GLOBAL]
+                if len(_kept) != len(names):
+                    _skip_note = f"; skipped {len(names) - len(_kept)} global source(s) in Restricted mode"
+                    names = _kept
             # --- conversion workers (match -> maybe prepare/approve) ---
             def worker():
                 while True:
@@ -239,7 +249,7 @@ class Agent:
                       f"{snap['applications_created']} converted to applications "
                       f"({snap['auto_approved']} auto-approved, {snap['sent']} sent, {snap['send_failed']} send-failed), "
                       f"{snap['handoffs']} handoffs, {snap['duplicates_skipped']} duplicates skipped"
-                      + (f"; errors: {'; '.join(snap['errors'][:3])}" if snap["errors"] else "") + inbox_note)
+                      + (f"; errors: {'; '.join(snap['errors'][:3])}" if snap["errors"] else "") + _skip_note + inbox_note)
             self.last_result = detail; self.last_scan_at = db.now_iso()
             db.execute("UPDATE agent_runs SET finished_at=?,status=?,detail=?,jobs_found=?,jobs_new=? WHERE id=?",
                        (db.now_iso(), "done", detail, snap["fetched"], snap["new_jobs"], run_id))
@@ -321,15 +331,34 @@ class Agent:
         if not mailer.gmail_connected(settings) and not (
                 settings.get("imap_host") and settings.get("imap_user") and settings.get("imap_pass")):
             return ""
+        # Watermark: only mail newer than the last successful poll is imported,
+        # so old employer responses (and already-cleaned noise) never keep
+        # reappearing as "new". First ever poll looks back just 2 days.
+        _now = datetime.now(timezone.utc)
+        _wm = None
         try:
-            msgs = mailer.poll_imap(settings)
+            _wraw = (settings.get("imap_watermark") or "").strip()
+            if _wraw: _wm = datetime.fromisoformat(_wraw.replace("Z", "+00:00"))
+        except Exception:
+            _wm = None
+        _since = (_wm - timedelta(days=1)) if _wm else (_now - timedelta(days=2))
+        try:
+            msgs = mailer.poll_imap(settings, since_date=_since)
         except Exception as e:
             db.log_activity("inbox", "Inbox check failed", f"{type(e).__name__}: {e}")
             return "; inbox failed"
+        try: db.set_settings({"imap_watermark": _now.isoformat()})
+        except Exception: pass
         added = 0
+        _known = set()
+        for _a in db.rows("SELECT j.company, j.title FROM applications a JOIN jobs j ON j.id=a.job_id"):
+            if _a.get("company"): _known.add(_a["company"])
+            if _a.get("title"): _known.add(_a["title"])
         for m in msgs:
             if db.row("SELECT id FROM messages WHERE external_id=?", (m["external_id"],)): continue
             app_id = self._match_message(m)
+            if not mailer.is_employer_reply(m.get("sender", ""), m.get("subject", ""), m.get("excerpt", ""), known=_known):
+                continue  # promo/digest/alert (even from a known employer) — don't store or notify
             cat = mailer.classify(m.get("subject",""), m.get("excerpt",""))
             if cat == "Other":  # Inbox Agent: AI classification when configured
                 ai_cat = llm.classify(settings, m.get("subject",""), m.get("excerpt",""))
@@ -377,6 +406,30 @@ def _cv_attachments():
     if not p.exists(): return [], []
     return [(doc["filename"], p.read_bytes())], [doc["filename"]]
 
+def _enrich_job_listing(job):
+    """Fetch the posting's detail page once (cached onto the job row) for the
+    application email / deadline / quoted subject that listing excerpts omit —
+    e.g. 'Send your application to vacancies@… quote "Finance Officer" in the
+    subject. Deadline: …' at the end of the posting. Returns (email, closing, quote)."""
+    url = (job.get("url") or "").strip()
+    if not url: return "", "", ""
+    try:
+        raw = discovery._fetch_html_browser(url, timeout=15)
+    except Exception:
+        return "", "", ""
+    text = discovery.strip_html(raw)
+    email = discovery.find_apply_email(text)
+    closing = discovery.find_deadline(text)
+    quote = discovery.find_subject_quote(text)
+    if email or closing:
+        fuller = text[:6000]
+        db.execute("""UPDATE jobs SET
+            apply_email = CASE WHEN ? <> '' THEN ? ELSE apply_email END,
+            closing_at = CASE WHEN ? <> '' THEN ? ELSE closing_at END,
+            description = CASE WHEN length(?) > length(description) THEN ? ELSE description END
+            WHERE id = ?""", (email, email, closing, closing, fuller, fuller, job["id"]))
+    return email, closing, quote
+
 def _prepare_application_impl(job_id, profile, auto_approve=False):
     """Create draft application (or handoff). Returns application row or None.
     Duplicate-safe: one application per job (also across cross-site dup jobs,
@@ -391,8 +444,22 @@ def _prepare_application_impl(job_id, profile, auto_approve=False):
     att_bytes, att_names = _cv_attachments()
     email = (job.get("apply_email") or "").strip()
     has_url = bool((job.get("url") or "").strip())
+    subject_quote = ""
+    closing = (job.get("closing_at") or "")[:10]
+    if not email and has_url:
+        _em, _closing, subject_quote = _enrich_job_listing(job)
+        if _em:
+            email = _em; job = dict(job, apply_email=_em)
+        if _closing:
+            closing = _closing; job = dict(job, closing_at=_closing)
+    if closing and closing < datetime.now(timezone.utc).date().isoformat():
+        db.execute("UPDATE jobs SET status='expired', closing_at=? WHERE id=?", (closing, job_id))
+        db.log_activity("apply", f"Skipped expired job: {job.get('title','')}",
+                        f"Deadline {closing} has passed — not prepared (no manual handoff for a closed vacancy).")
+        return None
     if email:
         gen = _generate_smart(settings, profile, job, att_names)
+        if subject_quote: gen = {**gen, "subject": subject_quote[:200]}
         aid = db.new_id(); ts = db.now_iso()
         db.execute("""INSERT OR IGNORE INTO applications(id,job_id,status,method,recipient,subject,body,
           cover_letter,attachments,prepared_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -411,6 +478,7 @@ def _prepare_application_impl(job_id, profile, auto_approve=False):
     aid = db.new_id(); ts = db.now_iso()
     # Manual form text: no "Attached:" line — the user uploads files in the portal.
     gen = _generate_smart(settings, profile, job, [])
+    if subject_quote: gen = {**gen, "subject": subject_quote[:200]}
     db.execute("""INSERT OR IGNORE INTO applications(id,job_id,status,method,recipient,subject,body,
       cover_letter,attachments,prepared_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
       (aid, job_id, "Manual action required", "manual", "", gen["subject"], gen["body"],

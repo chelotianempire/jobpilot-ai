@@ -7,9 +7,10 @@ user connects Gmail with their OWN Google OAuth client (Settings → Email),
 a refresh token is stored (encrypted, see credstore) and sending/polling
 use XOAUTH2. App-password SMTP/IMAP continues to work unchanged.
 """
-import base64, email, email.policy, hashlib, imaplib, json, mimetypes, smtplib
+import base64, email, email.policy, hashlib, imaplib, json, mimetypes, re, smtplib
 import urllib.parse, urllib.request
 from email.message import EmailMessage
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 GMAIL_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -144,7 +145,8 @@ KEYWORDS = [
     ("Offer", ["offer letter", "pleased to offer", "job offer", "congratulations, we would like to offer"]),
     ("Rejected", ["unfortunately", "regret to inform", "not selected", "decided to move forward with another"]),
     ("Document request", ["please send", "kindly share", "attach your", "provide your certificate", "academic documents"]),
-    ("Acknowledgement", ["thank you for applying", "application received", "received your application", "we have received"]),
+    ("Acknowledgement", ["thank you for applying", "application received", "received your application", "we have received",
+                         "acknowledgement", "acknowledgment", "application confirmation", "application status", "your application"]),
 ]
 def classify(subject, excerpt):
     t = ((subject or "") + " " + (excerpt or "")).lower()
@@ -152,7 +154,42 @@ def classify(subject, excerpt):
         if any(w in t for w in words): return label
     return "Other"
 
-def poll_imap(settings, limit=20):
+# Inbox hygiene: only employer replies are worth storing/notifying about.
+# Promotions, board digests (e.g. "Equity Bank, Kiambu Polytechnic +30 More"),
+# bank transaction alerts, security alerts and subscription nags are noise —
+# a Cytonn monthly promo is not a job reply just because it landed in INBOX.
+_NOISE_SUBJECT = ("unsubscribe", "security alert", "welcome to", "job match", "job matches",
+                  "new job matches", "transactions notification", "transaction advice",
+                  "transactions advice", "expiring soon", "your free month", "monthly –",
+                  "monthly -", "special offer", "limited time", "discount", "webinar",
+                  "newsletter", "statement is ready", "your e-statement")
+_NOISE_SENDER = ("no-reply@accounts.google", "accounts.google.com", "myjobmag", "obrajobs",
+                 "jobs2web", "notify.nodi")
+_EMPLOYER_SIGNALS = ("application", "interview", "assessment", "shortlist", "offer letter",
+                     "thank you for applying", "your application", "application confirmation",
+                     "application acknowledgement", "application acknowledgment", "regret to inform",
+                     "we received your", "candidate", "recruitment", "hiring team", "human resources")
+
+
+def is_employer_reply(sender, subject, excerpt="", known=()):
+    """True only for mail that looks like an employer responding to a job
+    application (or mentions a known applied-for employer/title). Default
+    deny: promos/digests/alerts return False even when the inbox is busy."""
+    s = (sender or "").lower(); subj = (subject or "").lower()
+    text = s + " " + subj + " " + (excerpt or "").lower()
+    if re.search(r"\+\d+\s+more\b", subj): return False  # board digest subject pattern
+    if any(w in subj for w in _NOISE_SUBJECT): return False
+    if any(w in s for w in _NOISE_SENDER) and "application" not in text:
+        return False  # board/account digests, unless it's actually about an application
+    for k in known:
+        # A known employer in the SUBJECT counts; in the sender alone does not
+        # (every marketing mail from a company you've applied to — e.g. Adobe
+        # promos when an old draft targeted Adobe — would otherwise sail in).
+        k = (k or "").strip().lower()
+        if len(k) >= 4 and k in subj: return True
+    return any(w in text for w in _EMPLOYER_SIGNALS)
+
+def poll_imap(settings, limit=20, since_date=None):
     """Returns list of dicts {external_id,sender,subject,excerpt,category,received_at}.
     Uses IMAP XOAUTH2 when Gmail is connected (imap_host defaults to
     imap.gmail.com), otherwise username + (app) password."""
@@ -174,9 +211,16 @@ def poll_imap(settings, limit=20):
         box.select("INBOX", readonly=True)
         # IMAP SINCE takes a real date (03-Dec-2026) — "14d" is Gmail web-search
         # syntax and the server rejects it with BAD "Could not parse command".
-        from datetime import datetime, timedelta
-        _since = (datetime.now() - timedelta(days=14)).strftime("%d-%b-%Y")
-        _, data = box.search(None, f"(SINCE {_since})")
+        # Callers pass a watermark date so already-seen (or deliberately
+        # deleted) old mail is never re-imported as if it were new.
+        from datetime import datetime, timedelta, timezone as _tz
+        if since_date is None:
+            _since_d = datetime.now().date() - timedelta(days=14)
+        elif isinstance(since_date, datetime):
+            _since_d = since_date.date()
+        else:
+            _since_d = since_date
+        _, data = box.search(None, f"(SINCE {_since_d.strftime('%d-%b-%Y')})")
         ids = (data[0].split() if data and data[0] else [])[-60:]
         for mid in ids[:limit * 3]:
             _, msgdata = box.fetch(mid, "(RFC822.HEADER BODY.PEEK[HEADER])")
@@ -184,12 +228,17 @@ def poll_imap(settings, limit=20):
             raw = msgdata[0][1]
             m = email.message_from_bytes(raw, policy=email.policy.default)
             frm = str(m.get("From","")); subj = str(m.get("Subject","")); date = str(m.get("Date",""))
+            try:  # normalise to ISO UTC so UI sorting shows true age, not import time
+                _dt = parsedate_to_datetime(date)
+                received = _dt.astimezone(_tz.utc).isoformat() if _dt else date
+            except Exception:
+                received = date
             mid_hdr = str(m.get("Message-ID","")) or f"{frm}|{subj}|{date}|{mid.decode()}"
             ext = hashlib.sha256(mid_hdr.encode()).hexdigest()
             excerpt = subj
             out.append({"external_id": ext, "sender": frm[:300], "subject": subj[:400],
                         "excerpt": excerpt, "category": classify(subj, ""),
-                        "received_at": date})
+                        "received_at": received})
             if len(out) >= limit: break
     finally:
         try: box.logout()

@@ -292,21 +292,60 @@ async function setDocCat(id, cat){ await api("/api/documents/"+id,{method:"PUT",
 async function setDocVerified(id, v){ await api("/api/documents/"+id,{method:"PUT",body:JSON.stringify({verified:v?1:0})}); }
 async function delDoc(id, name){ if(!confirm("Delete "+name+"? The original file will be removed from Career Vault.")) return;
   await api("/api/documents/"+id,{method:"DELETE"}); toast("Document deleted"); loadVault(); }
-async function uploadFiles(files){
+let pendingUploads = []; /* files chosen in the Vault, awaiting a category choice before upload */
+function suggestDocCat(name){
+  const n = (name||"").toLowerCase();
+  if(n.includes("transcript")) return "Transcript";
+  if(n.includes("certificate") || n.includes("certification")) return "Certificate";
+  if(n.includes("licen")) return "Professional licence";
+  if(n.includes("testimonial")) return "Testimonial";
+  if(n.includes("recommendation") || n.includes("reference letter")) return "Recommendation letter";
+  if(n.includes("employment letter") || n.includes("appointment letter") || n.includes("offer letter")) return "Employment letter";
+  if(n.includes("portfolio")) return "Portfolio";
+  if(n.includes("cover letter")) return "Cover letter";
+  if(n.includes("cv") || n.includes("resume") || n.includes("curriculum")) return "CV / Resume";
+  return "Other";
+}
+function queuePendingFiles(files){
   for(const file of files){
     if(file.size > 16*1024*1024){ toast(file.name+": over 16 MB, skipped", true); continue; }
-    const buf = await file.arrayBuffer();
+    pendingUploads.push({file, cat: suggestDocCat(file.name)});
+  }
+  renderPendingUploads();
+}
+function renderPendingUploads(){
+  const card = $("#pendingUploadCard"), list = $("#pendingList");
+  if(!card || !list) return;
+  card.style.display = pendingUploads.length ? "" : "none";
+  list.innerHTML = pendingUploads.map((p,i)=>`
+    <div class="row-between" style="gap:8px">
+      <span style="font-size:13px"><b>${esc(p.file.name)}</b> <span class="muted">${p.file.size<1024?((p.file.size||0)+" B"):(Math.round((p.file.size||0)/1024)+" KB")}</span></span>
+      <span style="display:flex;gap:7px;align-items:center">
+        <select class="inp" style="width:auto;padding:6px 9px;font-size:12px" onchange="pendingUploads[${i}].cat=this.value" aria-label="Category for ${esc(p.file.name)}">${CATS.map(c=>`<option ${c===p.cat?"selected":""}>${esc(c)}</option>`).join("")}</select>
+        <button class="btn ghost sm" type="button" onclick="removePending(${i})">Remove</button>
+      </span>
+    </div>`).join("");
+}
+function removePending(i){ pendingUploads.splice(i,1); renderPendingUploads(); }
+async function addPendingToVault(){
+  if(!pendingUploads.length) return;
+  const btn = $("#pendingAddBtn"); const old = btn ? btn.innerHTML : "";
+  if(btn){ btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Adding…'; }
+  const queue = pendingUploads; pendingUploads = []; renderPendingUploads();
+  for(const p of queue){
+    const buf = await p.file.arrayBuffer();
     const bytes = new Uint8Array(buf); let bin=""; const CH=0x8000;
     for(let i=0;i<bytes.length;i+=CH) bin += String.fromCharCode(...bytes.subarray(i,i+CH));
     try{
-      const r = await api("/api/documents",{method:"POST",body:JSON.stringify({filename:file.name, mime:file.type, content_b64:btoa(bin)})});
-      toast(`Added ${file.name} (${r.category})`);
-      if(r.suggested_profile && Object.keys(r.suggested_profile).length){
+      const r = await api("/api/documents",{method:"POST",body:JSON.stringify({filename:p.file.name, mime:p.file.type, content_b64:btoa(bin), category:p.cat})});
+      toast(`Added ${p.file.name} (${r.category})`);
+      if(p.cat === "CV / Resume" && r.suggested_profile && Object.keys(r.suggested_profile).length){
         pendingSuggestion = r.suggested_profile;
         toast("We spotted details in your CV — open My Profile → Auto-complete from CV to review, fix and apply them.");
       }
-    }catch(e){ toast(file.name+": "+e.message, true); }
+    }catch(e){ toast(p.file.name+": "+e.message, true); }
   }
+  if(btn){ btn.disabled = false; btn.innerHTML = old; }
   loadVault();
 }
 
@@ -1245,12 +1284,14 @@ async function bootApp(){
 
   const dz = $("#dropZone"), fi = $("#fileInput");
   dz.onclick = ()=>fi.click();
-  fi.onchange = ()=>uploadFiles([...fi.files]);
+  fi.onchange = ()=>{ queuePendingFiles([...fi.files]); fi.value=""; };
   ["dragenter","dragover"].forEach(ev=>dz.addEventListener(ev,e=>{e.preventDefault();dz.classList.add("over");}));
   const pcv = $("#profileCvBtn"); if(pcv) pcv.onclick = ()=>$("#profileCvInput").click();
   const pci = $("#profileCvInput"); if(pci) pci.onchange = ()=>{ uploadProfileCV(pci.files[0]); pci.value=""; };
   ["dragleave","drop"].forEach(ev=>dz.addEventListener(ev,e=>{e.preventDefault();dz.classList.remove("over");}));
-  dz.addEventListener("drop", e=>uploadFiles([...e.dataTransfer.files]));
+  dz.addEventListener("drop", e=>queuePendingFiles([...e.dataTransfer.files]));
+  const pAdd = $("#pendingAddBtn"); if(pAdd) pAdd.onclick = addPendingToVault;
+  const pCancel = $("#pendingCancelBtn"); if(pCancel) pCancel.onclick = ()=>{ pendingUploads = []; renderPendingUploads(); };
   $("#vaultFilter").onchange = loadVault;
 
   $("#profileForm").addEventListener("submit", async e=>{

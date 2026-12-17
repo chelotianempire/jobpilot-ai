@@ -1,5 +1,40 @@
 # Changelog
 
+## v1.1.7 — Local-only scans in Restricted mode, experience limit, inbox hygiene
+
+### Highlights
+- **Restricted mode skips global boards:** when Apply-to is Restricted,
+  Remotive/RemoteOK/Arbeitnow are not fetched at all (the scan detail notes
+  the skip) — local searching uses the Kenyan boards + company watchlist
+  instead of filling the bucket with abroad listings to then exclude.
+- **Experience limit (My Profile → Max experience required):** roles asking
+  for more years than your limit are hard-excluded with the reason shown
+  (e.g. a “10+ years” role at a 3-year limit). Requirement parsing reads the
+  range bottom (“2–4 years” → 2). CV auto-complete suggests a limit from
+  your actual years + stretch. Blank = no limit.
+- **Inbox only keeps employer replies:** promotions (Cytonn etc.), board
+  digests (“+250 More”), bank transaction alerts, security alerts and
+  subscription nags are no longer stored or notified — only mail that looks
+  like an employer responding (or mentions an applied-for employer/title)
+  is kept. Acknowledgement detection now also catches bare
+  “APPLICATION ACKNOWLEDGEMENT/CONFIRMATION” subjects.
+- **Inbox watermark:** polls only import mail newer than the last successful
+  check (first run: last 2 days), so old employer responses and already-
+  cleaned noise never reappear as “new”. Message dates are normalised to
+  ISO UTC so the inbox sorts by true age.
+- **Vault uploads ask first:** dropped/selected files now queue with a
+  per-file category dropdown (suggested from the filename, changeable) —
+  nothing is added until you press “Add to Vault”, and your chosen category
+  is saved with the file instead of everything landing as a CV.
+- **Posting-detail enrichment at prepare time:** listing excerpts often omit
+  the “send to vacancies@…” instructions at the end of the posting, so
+  email-route jobs were falling back to manual handoffs. Preparing a job now
+  fetches its detail page once (cached on the job row) to find the
+  employer-published email, the deadline and any quoted subject line
+  (“quote Finance Officer in the subject” is honoured verbatim). Past-
+  deadline postings are marked expired instead of becoming handoffs, and
+  scoring hard-excludes jobs whose closing date has passed.
+
 ## v1.1.6 — Duplicate-handoff guard + stale IMAP blocker fix
 
 ### Highlights

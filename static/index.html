@@ -54,6 +54,15 @@
         <b style="color:var(--text);font-size:16px">Drop your CV &amp; credentials here</b><br>PDF, DOCX, TXT or scanned images (OCR when Tesseract is installed) · up to 16 MB each · stored only on this computer<br><span class="btn sm mt" style="pointer-events:none">Browse files</span><br>
         <span class="hint">Text is extracted locally and suggested for your profile — you review &amp; save it yourself. Nothing is invented.</span>
       </div>
+      <div class="card mb" id="pendingUploadCard" style="display:none">
+        <h3>Documents to add</h3>
+        <p class="hint mt">Choose what each file is <b>before</b> adding it — the category is saved with the file (a certificate should never land as a CV). The suggested type follows the filename; change it if wrong.</p>
+        <div id="pendingList" class="stack mt"></div>
+        <div style="display:flex;gap:8px;margin-top:12px">
+          <button class="btn sm" type="button" id="pendingAddBtn">Add to Vault</button>
+          <button class="btn ghost sm" type="button" id="pendingCancelBtn">Clear</button>
+        </div>
+      </div>
       <input type="file" id="fileInput" multiple accept=".pdf,.docx,.txt,.md,.csv,.png,.jpg,.jpeg" hidden>
       <div class="filters">
         <div class="field"><label>Category</label><select class="inp" id="vaultFilter"><option value="">All documents</option></select></div>
@@ -104,7 +113,8 @@
           <div class="grid3">
             <div class="field"><label>Target job titles</label><input class="inp" name="target_titles" placeholder="Accountant, Finance Officer"></div>
             <div class="field"><label>Industries</label><input class="inp" name="industries"></div>
-            <div class="field"><label>Preferred locations</label><input class="inp" name="locations_pref" placeholder="Nairobi, Remote"><span class="hint">Restricted mode keeps only jobs whose listing location mentions one of these — e.g. “Nairobi, Kenya”, or just “Nairobi” for city-only.</span></div>
+            <div class="field"><label>Preferred locations</label><input class="inp" name="locations_pref" placeholder="Nairobi, Remote"><span class="hint">Restricted mode keeps only jobs whose listing location mentions one of these — e.g. “Nairobi, Kenya”, or just “Nairobi” for city-only. Global boards (Remotive/RemoteOK/Arbeitnow) are skipped automatically in Restricted mode.</span></div>
+            <div class="field"><label>Max experience required (years)</label><input class="inp" name="max_years_exp" type="number" min="0" max="50" placeholder="e.g. 3 — blank = no limit"><span class="hint">Jobs asking for more years than this are excluded (e.g. a 10-year role when your limit is 3).</span></div>
             <div class="field"><label>Work arrangement</label><select class="inp" name="remote_pref"><option>Remote or hybrid</option><option>Remote only</option><option>Any</option><option>On-site</option></select></div>
             <div class="field"><label>Minimum salary</label><input class="inp" name="min_salary" placeholder="e.g. 80000"></div>
             <div class="field"><label>Currency</label><input class="inp" name="currency" placeholder="KES / USD"></div>
@@ -199,7 +209,7 @@
             <div class="field"><label>Run agents for (minutes)</label><input class="inp" name="run_limit_minutes" type="number" min="0" placeholder="0"><span class="hint">0 = run until you pause. Otherwise agents auto-stop after this long.</span></div>
             <div class="field"><label>Push notifications</label><label style="display:flex;gap:8px;align-items:center;font-size:13.5px;padding:9px 0"><input type="checkbox" name="notifications" style="width:16px;height:16px"> Notify on completed scans, sends &amp; employer replies</label><span class="hint">In-app + Windows toast + browser notification, each with a Review button.</span></div>
           </div>
-          <div class="field mt"><label>Job sources (comma separated)</label><input class="inp" name="sources" placeholder="remotive, remoteok, arbeitnow, myjobmag, brightermonday, jobwebkenya, careers"><span class="hint">Live public feeds — no API key needed. MyJobMag, BrighterMonday and JobWebKenya add Kenyan listings (accountant/finance pages). LinkedIn blocks automated access, so Kenyan employers are covered via these boards that carry the same postings.</span></div>
+          <div class="field mt"><label>Job sources (comma separated)</label><input class="inp" name="sources" placeholder="remotive, remoteok, arbeitnow, myjobmag, brightermonday, jobwebkenya, careers"><span class="hint">Live public feeds — no API key needed. MyJobMag, BrighterMonday and JobWebKenya add Kenyan listings (accountant/finance pages); in Restricted mode the global boards are skipped automatically. LinkedIn blocks automated access, so Kenyan employers are covered via these boards that carry the same postings.</span></div>
           <div class="field mt"><label>Company career pages to watch (one URL per line)</label><textarea class="inp" name="career_pages" rows="3" placeholder="https://example.com/careers&#10;Direct company career-search pages (e.g. found via Google) — job links are harvested from each page every scan."></textarea><span class="hint">Only public listing pages you found yourself; up to 5 pages are fetched per scan. Keep “careers” in Job sources above to enable this.</span></div>
           <div class="mt" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center"><button class="btn sm" type="submit">Save automation</button><button class="btn ghost sm" type="button" id="notifyTestBtn">Send test notification</button></div>
         </form>

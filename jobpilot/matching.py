@@ -1,6 +1,6 @@
 """Transparent local matching engine (design doc weights: skills 25, experience 20,
 education 15, role 15, location 10, salary 10, other 5). No invented facts."""
-import re
+import datetime, re
 
 KNOWN_SKILLS = ["python","javascript","typescript","react","node","sql","postgresql","excel",
     "accounting","bookkeeping","quickbooks","marketing","sales","customer support","project management",
@@ -29,6 +29,20 @@ def _years(text):
     if total_months:
         best = max(best, round(total_months / 12, 1))
     return best if best else None
+
+def _required_years(text):
+    """Minimum years a listing demands: '2-4 years' -> 2, '10+ years' -> 10,
+    'at least 5 years' -> 5. (Plain max() would read a range's top end and
+    wrongly exclude stretch roles at the range's bottom end.)"""
+    t = (text or "").lower()
+    m = re.search(r"(\d+)\s*[-–—]\s*\d+\s*(?:years?|yrs)", t)
+    if m: return int(m.group(1))
+    m = re.search(r"(?:at least|minimum|min\.?|required|requires?)\s*(\d+)\+?\s*(?:years?|yrs)", t)
+    if m: return int(m.group(1))
+    m = re.search(r"(\d+)\+\s*(?:years?|yrs)", t)
+    if m: return int(m.group(1))
+    vals = [int(x) for x in re.findall(r"(\d+)\s*(?:years?|yrs)", t)]
+    return max(vals) if vals else None
 
 def _money(text):
     vals = []
@@ -269,6 +283,7 @@ def score_job(profile, job):
     job_text = " ".join([job.get("title",""), job.get("description",""), job.get("requirements","")])
     desc_l = job_text.lower()
     evidence, missing = [], []
+    hard_fail = []
 
     # Skills (25)
     prof_skills = [s.strip() for s in re.split(r"[,;]", profile.get("skills","")) if s.strip()]
@@ -286,7 +301,14 @@ def score_job(profile, job):
     skills_pts = min(25, skills_pts)
 
     # Experience (20)
-    need_y = _years(job_text); have_y = _years(profile.get("experience","") + " " + profile.get("summary",""))
+    need_y = _required_years(job_text); have_y = _years(profile.get("experience","") + " " + profile.get("summary",""))
+    try: _maxy = int(re.sub(r"[^0-9]", "", profile.get("max_years_exp", "") or "") or 0) or None
+    except Exception: _maxy = None
+    if _maxy and need_y is not None and need_y > _maxy:
+        hard_fail.append(f"Role asks for about {need_y}+ years — above your {_maxy}-year experience limit")
+    _closing = (job.get("closing_at") or "")[:10]
+    if _closing and re.fullmatch(r"20\d\d-\d\d-\d\d", _closing or "") and _closing < datetime.date.today().isoformat():
+        hard_fail.append(f"Application deadline {_closing} has passed")
     if need_y is None:
         exp_pts = 12
     elif have_y is None:
@@ -326,7 +348,6 @@ def score_job(profile, job):
     remote_pref = (profile.get("remote_pref") or "").lower()
     loc_text = ((job.get("location","") + " " + job.get("arrangement","")).lower())
     loc_pts = 6 if loc_text else 5
-    hard_fail = []
     if "remote only" in remote_pref:
         if "remote" in loc_text: loc_pts = 10; evidence.append("Remote arrangement matches your preference")
         elif loc_text.strip(): loc_pts = 0; hard_fail.append("You set Remote only, but this listing looks on-site/location-bound")

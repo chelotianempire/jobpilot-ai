@@ -1,2 +1,2 @@
 """JobPilot AI — standalone local job-application agent."""
-__version__ = "1.1.6"
+__version__ = "1.1.7"

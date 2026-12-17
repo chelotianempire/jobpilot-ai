@@ -79,6 +79,14 @@ from jobpilot.matching import _years as _yrs
 assert _yrs("over 1+ year in accounts payable") == 1
 assert _yrs("Treasury Accountant (Jul 2025-Jul 2026), Accounts Assistant (Feb-Jun 2025)") == 1.3  # 12 + 4 months
 assert _yrs("no dates or years stated") is None
+from jobpilot.matching import _required_years as _reqy
+assert _reqy("2-4 years experience") == 2 and _reqy("10+ years in finance") == 10
+assert _reqy("at least 5 years required") == 5 and _reqy("no requirement stated") is None
+_capped_prof = dict(profile, max_years_exp="3")
+_r10 = score_job(_capped_prof, dict(job, description=job["description"] + " Requirements: 10+ years of experience."))
+assert _r10["recommendation"] == "exclude" and any("experience limit" in e for e in _r10["explanation"]), _r10
+_r24 = score_job(_capped_prof, dict(job, description=job["description"] + " Requirements: 2-4 years of experience."))
+assert not any("experience limit" in e for e in _r24["explanation"]), _r24
 
 bad = dict(job, title="Accountant", description="Excel role, salary $1,000", salary="$1,000")
 r2 = score_job(profile, bad)
@@ -739,14 +747,14 @@ assert _job_row and app1["id"]
 def _fake_fetch_applied():
     return [{k: _job_row.get(k, "") for k in ("title", "company", "description", "requirements",
             "location", "arrangement", "salary", "url", "apply_email", "source", "published_at")}]
-_orig_fetcher = _agent_mod.discovery.FETCHERS["remotive"]
-_agent_mod.discovery.FETCHERS["remotive"] = _fake_fetch_applied
-db.set_settings({"sources": "remotive", "automation_mode": "hybrid"})
+_orig_fetcher = _agent_mod.discovery.FETCHERS["myjobmag"]
+_agent_mod.discovery.FETCHERS["myjobmag"] = _fake_fetch_applied
+db.set_settings({"sources": "myjobmag", "automation_mode": "hybrid"})
 db.update_profile({"apply_scope": "restricted", "locations_pref": "Nowhereville"})
 try:
     _agent_mod.AGENT.scan_once("test-rescore-applied")
 finally:
-    _agent_mod.discovery.FETCHERS["remotive"] = _orig_fetcher
+    _agent_mod.discovery.FETCHERS["myjobmag"] = _orig_fetcher
     db.update_profile({"apply_scope": "all", "locations_pref": "Nairobi, Remote"})
 _m = db.row("SELECT * FROM matches WHERE job_id=?", (jid,))
 assert _m["recommendation"] == "exclude" and _m["band"] == "Below threshold", _m
@@ -767,5 +775,108 @@ _fail_row = db.row("SELECT created_at FROM activity WHERE kind='inbox' AND title
 db.execute("INSERT INTO agent_runs(id,started_at,status,detail) VALUES(?,?,?,?)",
            (db.new_id(), "2999-01-01T00:00:00+00:00", "done", "scheduled: 10 fetched; inbox checked"))
 assert "imap-failing" not in [b["id"] for b in blockers_mod.compute(db.get_settings(), db.get_profile())]
+
+# Inbox hygiene: employer replies kept, promos/digests/alerts dropped
+assert _mailer.is_employer_reply("Cytonn Investments <investment@cytonn.com>", "Cytonn Monthly – November 2026") is False
+assert _mailer.is_employer_reply("MyJobMag <no_reply@myjobmag.co.ke>", "IEBC, Safaricom +250 More") is False
+assert _mailer.is_employer_reply("Google <no-reply@accounts.google.com>", "Security alert for you") is False
+assert _mailer.is_employer_reply("jobs@iebc.or.ke", "IEBC Job Portal - Application Confirmation") is True
+assert _mailer.is_employer_reply("recruitment@excelon.co.ke", "JOB APPLICATION ACKNOWLEDGEMENT") is True
+assert _mailer.is_employer_reply("hr@somewhere.com", "Update on your candidacy", known=()) is False
+assert _mailer.is_employer_reply("someone@somewhere.com", "Hello there", known=("Britam", "Accountant")) is False
+assert _mailer.is_employer_reply("someone@britam.com", "Hello there", known=("Britam",)) is False  # sender-only match is not enough
+assert _mailer.is_employer_reply("someone@britam.com", "Update from Britam on your application", known=("Britam",)) is True
+assert _mailer.is_employer_reply("Adobe Acrobat <mail@mail.adobe.com>", "Get your documents into shape with just a few clicks", known=("Adobe",)) is False
+assert _mailer.classify("JOB APPLICATION ACKNOWLEDGEMENT", "") == "Acknowledgement"
+
+# Restricted mode scans skip global boards entirely (no abroad bucket-fill)
+_seen_global = []
+def _fake_global():
+    _seen_global.append(1); return []
+_orig_global = _agent_mod.discovery.FETCHERS["remotive"]
+_orig_mj = _agent_mod.discovery.FETCHERS["myjobmag"]
+_agent_mod.discovery.FETCHERS["remotive"] = _fake_global
+_agent_mod.discovery.FETCHERS["myjobmag"] = lambda: []
+db.set_settings({"sources": "remotive,myjobmag", "automation_mode": "hybrid"})
+db.update_profile({"apply_scope": "restricted", "locations_pref": "Nairobi, Kenya"})
+try:
+    _res = _agent_mod.AGENT.scan_once("test-restricted-skip")
+finally:
+    _agent_mod.discovery.FETCHERS["remotive"] = _orig_global
+    _agent_mod.discovery.FETCHERS["myjobmag"] = _orig_mj
+    db.update_profile({"apply_scope": "all", "locations_pref": "Nairobi, Remote"})
+    db.set_settings({"sources": "remotive,remoteok,arbeitnow,myjobmag,brightermonday,jobwebkenya,careers"})
+assert _seen_global == [], "global fetcher must not run in Restricted mode"
+assert "skipped 1 global source" in (_res.get("detail") or ""), _res
+
+# IMAP watermark: explicit since_date reaches the SEARCH criteria, and the
+# Date header is normalised to ISO UTC (old mail sorts by age, not import time)
+import datetime as _dt2
+_seen_criteria = []
+class _FakeIMAP2:
+    def __init__(self, host, port): pass
+    def login(self, user, pw): pass
+    def authenticate(self, *a): pass
+    def select(self, *a, **k): return "OK", []
+    def search(self, charset, criteria):
+        _seen_criteria.append(criteria); return "OK", [b"42"]
+    def fetch(self, mid, spec):
+        raw = (b"From: HR <hr@acme.com>\r\nSubject: Interview invitation\r\n"
+               b"Date: Wed, 17 Dec 2026 10:00:00 +0300\r\nMessage-ID: <m1@acme.com>\r\n\r\nbody")
+        return "OK", [(b"(RFC822.HEADER BODY.PEEK[HEADER])", raw)]
+    def logout(self): pass
+_mailer.imaplib.IMAP4_SSL = _FakeIMAP2
+try:
+    _msgs = _mailer.poll_imap({"imap_host": "imap.gmail.com", "imap_port": "993", "imap_user": "u@gmail.com", "imap_pass": "p"},
+                              since_date=_dt2.date(2026, 12, 20))
+finally:
+    _mailer.imaplib.IMAP4_SSL = _orig_imap
+assert _seen_criteria == ["(SINCE 20-Dec-2026)"], _seen_criteria
+assert len(_msgs) == 1 and _msgs[0]["received_at"].startswith("2026-12-17T07:00:00+00:00"), _msgs
+
+# Vault upload: the category the user picked before adding always wins
+import base64 as _b64mod
+_h3 = _api_mod.Handler.__new__(_api_mod.Handler)
+_cap3 = {}
+_h3._ok = lambda obj, code=200: _cap3.update(obj)
+db.set_settings({"ai_models_pool": "[]", "ai_api_key": "", "ai_model": ""})
+_h3._post("/api/documents", {"filename": "my-cv.pdf", "mime": "application/pdf",
+                             "content_b64": _b64mod.b64encode(b"fake-pdf-bytes").decode(), "category": "Certificate"})
+assert _cap3.get("category") == "Certificate", _cap3
+_h3._post("/api/documents", {"filename": "my-cv.pdf", "mime": "application/pdf",
+                             "content_b64": _b64mod.b64encode(b"fake-pdf-bytes").decode(), "category": "BogusType"})
+assert _cap3.get("category") == "CV / Resume", _cap3  # invalid choice falls back to auto-classify
+
+# Detail-page enrichment: application email + deadline + quoted subject from
+# the end of a posting (listing excerpts omit all three -> manual handoff bug)
+assert _disc.find_apply_email("Send your application to vacancies@brookshine.ac.ke. Please quote") == "vacancies@brookshine.ac.ke"
+assert _disc.find_deadline("Deadline: Wednesday, 25th November 2026.") == "2026-11-25"
+assert _disc.find_deadline("Apply by 30 June 2027 please") == "2027-06-30"
+assert _disc.find_subject_quote('Please quote "Finance Officer" in the email subject line.') == "Finance Officer"
+assert _disc.find_subject_quote("no quote instruction here") == ""
+_future = (_dtmod.date.today() + _dtmod.timedelta(days=30)).strftime("%d %B %Y")
+_past = (_dtmod.date.today() - _dtmod.timedelta(days=1)).strftime("%d %B %Y")
+def _detail_html(deadline_str):
+    return ("<html><body><h1>Finance Officer</h1><p>Method of Application</p>"
+            "<p>Send your application letter, detailed CV and certificates to vacancies@brookshine.ac.ke. "
+            f'Please quote "Finance Officer" in the email subject line. Deadline: {deadline_str}.</p></body></html>')
+_orig_detail_fetch = _agent_mod.discovery._fetch_html_browser
+_agent_mod.discovery._fetch_html_browser = lambda url, timeout=15: _detail_html(_future if "brookshine-live" in url else _past)
+try:
+    _ejob_id, _ = db.upsert_job({"title": "Finance Officer", "company": "Brookshine",
+        "url": "https://example.com/brookshine-live-1", "description": "Finance officer role in Nairobi.",
+        "location": "Nairobi, Kenya", "source": "Probe"})
+    _eapp = _agent_mod.prepare_application(_ejob_id, db.get_profile())
+    assert _eapp and _eapp["method"] == "email" and _eapp["recipient"] == "vacancies@brookshine.ac.ke", _eapp
+    assert _eapp["subject"] == "Finance Officer", _eapp
+    assert db.row("SELECT apply_email FROM jobs WHERE id=?", (_ejob_id,))["apply_email"] == "vacancies@brookshine.ac.ke"  # cached on the row
+    _xjob_id, _ = db.upsert_job({"title": "Accounts Clerk", "company": "OldCo Ltd",
+        "url": "https://example.com/oldco-expired-1", "description": "Accounts clerk role closing soon in Nairobi.",
+        "location": "Nairobi, Kenya", "source": "Probe"})
+    assert _agent_mod.prepare_application(_xjob_id, db.get_profile()) is None  # deadline passed -> expired, no handoff
+    assert db.row("SELECT status FROM jobs WHERE id=?", (_xjob_id,))["status"] == "expired"
+    assert db.row("SELECT COUNT(*) c FROM handoffs WHERE job_id=?", (_xjob_id,))["c"] == 0
+finally:
+    _agent_mod.discovery._fetch_html_browser = _orig_detail_fetch
 
 print("ALL CORE TESTS PASSED")

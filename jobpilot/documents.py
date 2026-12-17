@@ -279,6 +279,13 @@ def suggest_profile_fields(text):
     if "languages" not in out:
         m = re.search(r"(?:languages?|spoken)\s*[:\-]\s*([A-Za-z ,/&+]+)", text, re.I)
         if m: out["languages"] = m.group(1).strip().strip(",")[:120]
+    # Suggested experience ceiling: actual years (from dates/statements) + stretch
+    try:
+        from .matching import _years as _yrs_fn
+        _y = _yrs_fn(out.get("experience", "") + " " + out.get("summary", ""))
+        if _y: out["max_years_exp"] = str(min(15, int(_y) + 2))
+    except Exception:
+        pass
 
     # --- name (first plausible person-name line in the header block) -------------
     _title_words = {"curriculum","vitae","resume","cv","summary","experience","education","skills",

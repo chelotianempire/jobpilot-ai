@@ -62,11 +62,12 @@ if [ -z "$TUNNEL_CREDS" ]; then
   TUNNEL_TOKEN="$(prompt_secret CLOUDFLARE_TUNNEL_TOKEN 'CLOUDFLARE_TUNNEL_TOKEN (blank = skip tunnel)')"
 else
   TUNNEL_UUID="$(basename "$TUNNEL_CREDS" .json)"
-  HOSTNAME_CFG="$(grep -m1 '^  - hostname:' cloudflared/config.yml 2>/dev/null | awk '{print $3}' || true)"
+  HOSTNAME_CFG="$(grep -m1 -E '^[[:space:]]*- hostname:' cloudflared/config.yml 2>/dev/null | awk '{print $3}' || true)"
   echo "Using existing tunnel credentials (tunnel $TUNNEL_UUID${HOSTNAME_CFG:+, hostname $HOSTNAME_CFG})"
   cat > cloudflared/config.yml <<EOF
 tunnel: $TUNNEL_UUID
 credentials-file: /etc/cloudflared/$TUNNEL_UUID.json
+origincert: /etc/cloudflared/cert.pem
 ingress:
   - hostname: ${HOSTNAME_CFG:-jobpilot.example.com}
     service: http://jobpilot:8765

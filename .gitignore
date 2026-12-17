@@ -1,6 +1,7 @@
 # JobPilot local data — NEVER commit (contains account, SQLite DB with
 # settings/credentials references, uploaded CVs and generated drafts)
 data/
+cloudflared/
 tools/*
 !tools/*.py
 cloud-data.key

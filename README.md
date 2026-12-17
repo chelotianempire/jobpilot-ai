@@ -186,12 +186,13 @@ Render/Railway/Fly).
 **Cloud mode (`JOBPILOT_CLOUD=1` — set by the Dockerfile/compose/Render
 blueprint and `--headless-scan`):** the unattended pipeline for running
 while your own machine is off. It is **email-only at the fetch stage** —
-the cloud run's work is sending applications, so listings without an
-employer-listed application email (board service addresses don't count)
-are **not pulled, queued, scored or enriched at all** — the scan simply
-skips that listing and continues with the next one; they are counted as
-`skipped no-email` in the scan detail. (A previously stored employer email
-on the job row qualifies.) Eligible matches at/above your match threshold
+the cloud run's work is sending applications, so for each listing it
+searches for an employer-listed application email (the listing, a
+previously stored employer email, then the posting's detail page — board
+teasers omit addresses the posting lists; board service addresses don't
+count). Listings with **no listed email anywhere are not pulled, queued,
+scored or prepared** — the scan skips that listing and continues with the
+next one; they are counted as `skipped no-email` in the scan detail. Eligible matches at/above your match threshold
 are thoroughly scored (scope, experience limit, deadline checks) and must
 also pass a strict requirements gate — no senior-titled roles, asked-for
 years within your experience (+1 stretch), at least 60% of listed skills

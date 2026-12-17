@@ -373,16 +373,24 @@ class Agent:
                         if not (j.get("title") or "").strip(): continue
                         if _cloud_mode():
                             # Cloud runs exist to SEND applications: pull ONLY
-                            # listings with a usable listed application email.
-                            # No email (or only a board service address) ->
-                            # skip THIS listing and continue with the next
-                            # one; the scan never stops. Skipped listings are
-                            # not pulled, stored, scored or enriched. A
-                            # previously stored employer email also qualifies.
+                            # listings with a usable LISTED application email.
+                            # Search order: the listing itself, a previously
+                            # stored employer email, then the posting's detail
+                            # page (board teasers omit the address that the
+                            # posting lists). No listed email anywhere (or only
+                            # a board service address) -> skip THIS listing and
+                            # continue with the next one; the scan never stops,
+                            # and skipped listings are not pulled into the
+                            # pipeline, scored, or prepared.
                             _em = _usable_board_email((j.get("apply_email") or "").strip())
                             if not _em:
                                 _st = db.row("SELECT apply_email FROM jobs WHERE dedupe_key=?", (db.dedupe_key(j),)) or {}
                                 _em = _usable_board_email((_st.get("apply_email") or "").strip())
+                            if not _em:
+                                _em, _cl, _q = _enrich_job_listing(
+                                    {"id": "", "url": j.get("url", ""), "description": j.get("description", "")})
+                                _em = _usable_board_email((_em or "").strip())
+                                if _em: j = {**j, "apply_email": _em}
                             if not _em:
                                 self._pipe_inc("cloud_skipped_no_email")
                                 continue

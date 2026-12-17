@@ -1070,10 +1070,15 @@ _cloud_jobs = [
      "salary": "$6,000", "apply_email": "hr@cloudemail.co.ke", "source": "ProbeCloud", "published_at": ""},
     {"title": "Accountant", "company": "CloudBoardCo", "url": "https://probe.example/cloud-board",
      "description": _cloud_desc, "requirements": "", "location": "Nairobi, Kenya", "arrangement": "On-site",
-     "salary": "$6,000", "apply_email": "services@myjobmag.co.ke", "source": "ProbeCloud", "published_at": ""}]
+     "salary": "$6,000", "apply_email": "services@myjobmag.co.ke", "source": "ProbeCloud", "published_at": ""},
+    {"title": "Accountant", "company": "CloudDetailCo", "url": "https://probe.example/cloud-detail",
+     "description": _cloud_desc, "requirements": "", "location": "Nairobi, Kenya", "arrangement": "On-site",
+     "salary": "$6,000", "apply_email": "", "source": "ProbeCloud", "published_at": ""}]
 _agent_mod.discovery.FETCHERS["myjobmag"] = lambda: list(_cloud_jobs)
 _orig_detail2 = _agent_mod.discovery._fetch_html_browser
-_agent_mod.discovery._fetch_html_browser = lambda url, timeout=15: "<html><body><p>Apply on our careers page online.</p></body></html>"
+_agent_mod.discovery._fetch_html_browser = lambda url, timeout=15: (
+    "<html><body><p>Method of application: send your application to hr@clouddetail.co.ke.</p></body></html>"
+    if "cloud-detail" in (url or "") else "<html><body><p>Apply on our careers page online.</p></body></html>")
 db.set_settings({"sources": "myjobmag", "automation_mode": "approval"})  # cloud overrides approval-first to auto
 db.update_profile({"apply_scope": "all", "locations_pref": "Nairobi, Remote", "target_titles": "Accountant, Finance Officer",
                    "skills": "Excel, QuickBooks, Accounting", "experience": "4 years accountant",
@@ -1095,6 +1100,10 @@ assert db.row("SELECT a.id FROM applications a JOIN jobs j ON j.id=a.job_id WHER
 # skipped before scoring — counted as cloud_skipped_no_email, never prepared
 assert _pipe.get("cloud_skipped_no_email", 0) >= 2, _pipe
 assert db.row("SELECT a.id FROM applications a JOIN jobs j ON j.id=a.job_id WHERE j.company='CloudBoardCo'") is None
+# Email listed only on the posting detail page: that job HAS a listed email,
+# so the cloud fetch pulls it (searched, found, continued) and prepares to it
+_dapp_row = db.row("SELECT a.* FROM applications a JOIN jobs j ON j.id=a.job_id WHERE j.company='CloudDetailCo'")
+assert _dapp_row and _dapp_row["recipient"] == "hr@clouddetail.co.ke" and _dapp_row.get("origin") == "cloud", _dapp_row
 
 # Cloud daily report: builds, saves, and emails via the configured sender
 _sent_cap = {}

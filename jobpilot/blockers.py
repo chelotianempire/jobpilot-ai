@@ -54,11 +54,16 @@ def compute(settings=None, profile=None):
         out.append({"id": "source-errors", "severity": "warning",
                     "title": "A job source had errors on the last scan",
                     "detail": (last_run.get("detail") or "")[:260], "view": "jobs", "fix": "rescan"})
-    inbox_fail = db.row("SELECT detail FROM activity WHERE kind='inbox' AND title LIKE '%failed%' ORDER BY created_at DESC LIMIT 1")
+    inbox_fail = db.row("SELECT detail, created_at FROM activity WHERE kind='inbox' AND title LIKE '%failed%' ORDER BY created_at DESC LIMIT 1")
     if inbox_fail:
-        out.append({"id": "imap-failing", "severity": "warning",
-                    "title": "Inbox check failing (IMAP)",
-                    "detail": (inbox_fail.get("detail") or "")[:220], "view": "settings", "fix": "diagnose"})
+        # Only flag if no later scan completed its inbox check — a fixed/
+        # transient failure from long ago must not warn forever.
+        later_ok = db.row("SELECT id FROM agent_runs WHERE started_at > ? AND detail NOT LIKE '%inbox failed%' ORDER BY started_at DESC LIMIT 1",
+                          (inbox_fail.get("created_at") or "",))
+        if not later_ok:
+            out.append({"id": "imap-failing", "severity": "warning",
+                        "title": "Inbox check failing (IMAP)",
+                        "detail": (inbox_fail.get("detail") or "")[:220], "view": "settings", "fix": "diagnose"})
     awaiting = n("SELECT COUNT(*) FROM applications WHERE status='Awaiting approval'")
     if awaiting:
         out.append({"id": "awaiting-approval", "severity": "info",

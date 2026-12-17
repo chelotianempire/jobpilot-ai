@@ -752,4 +752,20 @@ _m = db.row("SELECT * FROM matches WHERE job_id=?", (jid,))
 assert _m["recommendation"] == "exclude" and _m["band"] == "Below threshold", _m
 assert db.row("SELECT COUNT(*) c FROM applications WHERE job_id=?", (jid,))["c"] == 1  # no duplicate draft
 
+# Manual handoffs are never duplicated for the same job (concurrent-scan race)
+_dup_job_id, _ = db.upsert_job({"title": "Handoff Dedup Probe", "company": "ProbeCo",
+    "url": "https://probe.example/handoff-dedup-1", "description": "accountant role",
+    "location": "Nairobi, Kenya", "source": "Probe"})
+_agent_mod.prepare_application(_dup_job_id, db.get_profile())
+_agent_mod.prepare_application(_dup_job_id, db.get_profile())
+assert db.row("SELECT COUNT(*) c FROM handoffs WHERE job_id=?", (_dup_job_id,))["c"] == 1
+assert db.row("SELECT COUNT(*) c FROM applications WHERE job_id=?", (_dup_job_id,))["c"] == 1
+
+# IMAP blocker clears once a later scan completes its inbox check
+db.log_activity("inbox", "Inbox check failed", "stale failure detail")
+_fail_row = db.row("SELECT created_at FROM activity WHERE kind='inbox' AND title LIKE '%failed%' ORDER BY created_at DESC LIMIT 1")
+db.execute("INSERT INTO agent_runs(id,started_at,status,detail) VALUES(?,?,?,?)",
+           (db.new_id(), "2999-01-01T00:00:00+00:00", "done", "scheduled: 10 fetched; inbox checked"))
+assert "imap-failing" not in [b["id"] for b in blockers_mod.compute(db.get_settings(), db.get_profile())]
+
 print("ALL CORE TESTS PASSED")

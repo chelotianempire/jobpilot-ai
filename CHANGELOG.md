@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.1.6 — Duplicate-handoff guard + stale IMAP blocker fix
+
+### Highlights
+- **No duplicate handoffs:** preparing a manual (form) application never
+  creates a second handoff for the same job, even when two scans race.
+- **IMAP blocker recency:** the “Inbox check failing” warning now clears
+  once a later scan completes its inbox check, instead of warning forever
+  about a long-fixed failure.
+
 ## v1.1.5 — Restricted location mode + named-tunnel ingress fix
 
 ### Highlights

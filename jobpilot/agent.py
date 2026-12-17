@@ -417,6 +417,8 @@ def _prepare_application_impl(job_id, profile, auto_approve=False):
        gen["cover_letter"], json.dumps(att_names), ts, ts, ts))
     app = db.row("SELECT * FROM applications WHERE job_id=?", (job_id,))
     if not app: return None
+    if db.row("SELECT id FROM handoffs WHERE job_id=? LIMIT 1", (job_id,)):
+        return app  # handoff already exists (e.g. concurrent scans raced) — never duplicate it
     reason = "No employer-published application email in the listing — complete the online form yourself" if has_url \
         else "No application email or URL in the listing — verify the source before applying"
     db.execute("""INSERT INTO handoffs(id,job_id,application_id,url,reason,remaining,status,deadline,created_at)

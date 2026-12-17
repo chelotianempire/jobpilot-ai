@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.1.2 — Automatic update checks
+
+### Highlights
+- **Automatic update modes (Settings → App updates):** checks run shortly after
+  startup and then daily. *Notify* (default) announces new versions; *Download*
+  also fetches the installer in the background; *Install* silently installs and
+  restarts with the usual “Upgrade successful ✓” confirmation (data kept).
+  Online detection needs a published release source — point the manifest URL
+  at a GitHub latest-release API URL or a small JSON manifest you host; each
+  release is just the Inno Setup.exe uploaded there. Silent installs work
+  best with a code-signed build (unsigned builds may still hit SmartScreen/AV).
+
 ## v1.1.1 — In-app upgrades + OpenRouter reliability fix
 
 ### Highlights

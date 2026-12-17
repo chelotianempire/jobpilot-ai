@@ -809,4 +809,11 @@ def serve(host="127.0.0.1", port=8765):
     cf_mod.ensure_persisted(port)
     srv = ThreadingHTTPServer((host, port), Handler)
     srv.daemon_threads = True
+    def _auto_shutdown():
+        try: AGENT.request_stop()
+        except Exception: pass
+        try: srv.shutdown()
+        except Exception: pass
+    try: updater.start_auto_checks(_auto_shutdown)
+    except Exception: pass
     return srv

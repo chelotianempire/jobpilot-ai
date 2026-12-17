@@ -144,6 +144,7 @@ DEFAULT_SETTINGS = {
     # App updates (Settings -> App updates): online manifest URL (optional),
     # local installer override, and the last version that ran (upgrade proof).
     "update_manifest_url": "", "update_local_installer": "", "app_version_seen": "",
+    "auto_update_mode": "notify",
 }
 def get_settings():
     s = dict(DEFAULT_SETTINGS)

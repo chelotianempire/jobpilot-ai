@@ -241,6 +241,12 @@
             <div class="field"><label>Update manifest URL (optional, online)</label><input class="inp" name="update_manifest_url" placeholder="Leave blank = local installers only"></div>
             <div class="field"><label>Local installer path (optional override)</label><input class="inp" name="update_local_installer" placeholder="Leave blank = auto-detect release folder"></div>
           </div>
+          <div class="field mt"><label>Automatic updates</label><select class="inp" name="auto_update_mode">
+            <option value="off">Off — manual Check only</option>
+            <option value="notify">Notify — check on start + daily, tell me</option>
+            <option value="download">Download — also download the installer in the background</option>
+            <option value="install">Install automatically — silent install + restart (data kept)</option></select>
+          <span class="hint">For online updates to be found automatically, publish each release somewhere reachable (e.g. a GitHub Release with the Setup.exe attached) and paste its <span class="kbd">releases/latest</span> API URL (or a manifest JSON URL) above once. Silent installs work best with a code-signed build.</span></div>
           <div class="mt" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
             <button class="btn ghost sm" type="button" id="updateCheckBtn">Check for updates</button>
             <button class="btn sm" type="button" id="updateApplyBtn" style="display:none">Upgrade now</button>

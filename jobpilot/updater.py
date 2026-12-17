@@ -14,7 +14,7 @@ relaunches the app afterwards (Inno [Run] postinstall), and on startup
 ``note_version_change`` records/logs/notifies the successful upgrade
 (old → new version) the first time the new version runs.
 """
-import json, re, shutil, subprocess, sys, urllib.request
+import json, re, shutil, subprocess, sys, threading, time, urllib.request
 from pathlib import Path
 
 from . import __version__ as _VERSION
@@ -156,17 +156,96 @@ def download_installer(url, version):
     return str(dest)
 
 
-def launch_installer(installer_path):
-    """Launch the (visible) Inno installer detached. The app shuts itself
-    down right after (see API) so files are unlocked; the installer's
-    postinstall step relaunches the upgraded app."""
+def launch_installer(installer_path, silent=False):
+    """Launch the Inno installer detached. The app shuts itself down right
+    after (see API/auto-install) so files are unlocked; the installer's
+    postinstall step relaunches the upgraded app. Silent mode is used only
+    by the explicit auto-install update mode in Settings."""
     p = Path(installer_path)
     if not p.is_file():
         return False, f"installer not found: {p}"
-    subprocess.Popen([str(p)], close_fds=True)
+    args = [str(p)]
+    if silent:
+        args += ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
+    subprocess.Popen(args, close_fds=True)
+    if silent:
+        return True, (f"Automatic upgrade to v{_version_from_name(p.name) or 'new version'} started "
+                      "(silent install) — JobPilot will close, your data is kept, and the "
+                      "upgraded app reopens with a success message.")
     return True, (f"Installer launched (v{_version_from_name(p.name) or 'new version'}): "
                   "follow its steps — JobPilot will close now, your data is kept, "
                   "and the upgraded app reopens automatically with a success message.")
+
+
+# -- automatic checks ---------------------------------------------------------
+# Modes (Settings → App updates → auto_update_mode):
+#   off      never check automatically (manual Check button still works)
+#   notify   check on startup + daily; tell the user an update is available
+#   download also download the installer in the background, ready to run
+#   install  also silently install + restart (the app closes itself)
+_auto_thread = None
+_auto_stop = threading.Event()
+
+
+def auto_check_once(settings=None, shutdown_fn=None):
+    """One automatic pass. Returns the check result (or None when off).
+    Network failures are quiet here — the manual Check button shows errors."""
+    from . import db, notify
+    settings = settings if settings is not None else db.get_settings()
+    mode = ((settings or {}).get("auto_update_mode") or "off").strip().lower()
+    if mode not in ("notify", "download", "install"):
+        return None
+    res = check(settings)
+    if not res.get("update_available"):
+        return res
+    latest = res.get("latest") or ""
+    db.log_activity("update", f"Update available: v{latest}",
+                    "Found by automatic check. Open Settings → App updates to install it now.")
+    try:
+        notify.push("update", f"Update available: v{latest}",
+                    "A newer JobPilot AI is ready — open Settings → App updates to upgrade (your data is kept).",
+                    "settings")
+    except Exception:
+        pass
+    if mode in ("download", "install"):
+        installer = res.get("local_installer") or ""
+        try:
+            if not installer and res.get("installer_url"):
+                installer = download_installer(res["installer_url"], latest)
+        except Exception as e:
+            db.log_activity("update", f"Update v{latest} download failed", f"{type(e).__name__}: {e}")
+            return res
+        if mode == "install" and installer:
+            started, detail = launch_installer(installer, silent=True)
+            db.log_activity("update", f"Automatic upgrade to v{latest}", detail)
+            if started and shutdown_fn:
+                def _later():
+                    time.sleep(4)
+                    try: shutdown_fn()
+                    except Exception: pass
+                threading.Thread(target=_later, daemon=True, name="jobpilot-auto-update-shutdown").start()
+    return res
+
+
+def start_auto_checks(shutdown_fn=None):
+    """Background thread: check shortly after startup, then daily."""
+    global _auto_thread
+    if _auto_thread and _auto_thread.is_alive():
+        return _auto_thread
+    def _loop():
+        # Small delay so startup (first scan etc.) isn't competing with the fetch.
+        if _auto_stop.wait(20):
+            return
+        while not _auto_stop.is_set():
+            try:
+                auto_check_once(shutdown_fn=shutdown_fn)
+            except Exception:
+                pass
+            if _auto_stop.wait(24 * 3600):
+                break
+    _auto_thread = threading.Thread(target=_loop, daemon=True, name="jobpilot-auto-updates")
+    _auto_thread.start()
+    return _auto_thread
 
 
 def note_version_change():

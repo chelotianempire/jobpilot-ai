@@ -429,4 +429,25 @@ db.set_settings({"app_version_seen": ""})
 _info2 = _upd.note_version_change()
 assert _info2 and _info2["old"] == "" and _info2["upgraded"], _info2
 assert _upd.note_version_change() is None
+# automatic modes: off=quiet, notify=announce only, download=fetch, install=silent+shutdown
+_orig_check, _orig_dl, _orig_launch = _upd.check, _upd.download_installer, _upd.launch_installer
+_calls = {"download": 0, "launch": [], "shutdown": 0}
+def _fake_dl(url, version): _calls["download"] += 1; return "C:/tmp/JobPilotAI-v9.9.9-Setup.exe"
+def _fake_launch(path, silent=False): _calls["launch"].append(silent); return True, "launched"
+_upd.check = lambda s=None: {"current": "1.0.0", "latest": "9.9.9", "notes": "", "installer_url": "https://example.com/s.exe",
+                             "local_installer": "", "update_available": True, "error": ""}
+_upd.download_installer, _upd.launch_installer = _fake_dl, _fake_launch
+try:
+    assert _upd.auto_check_once({"auto_update_mode": "off"}) is None
+    assert _calls == {"download": 0, "launch": [], "shutdown": 0}
+    assert _upd.auto_check_once({"auto_update_mode": "notify"})["update_available"]
+    assert _calls["download"] == 0 and _calls["launch"] == [], _calls  # announce only
+    assert _upd.auto_check_once({"auto_update_mode": "download"})["update_available"]
+    assert _calls["download"] == 1 and _calls["launch"] == [], _calls  # fetched, not installed
+    _r = _upd.auto_check_once({"auto_update_mode": "install"},
+                              shutdown_fn=lambda: _calls.__setitem__("shutdown", _calls["shutdown"] + 1))
+    assert _r["update_available"] and _calls["launch"] == [True], _calls  # silent install launched
+finally:
+    _upd.check, _upd.download_installer, _upd.launch_installer = _orig_check, _orig_dl, _orig_launch
+assert db.get_settings()["auto_update_mode"] == "notify"  # safe default
 print("ALL CORE TESTS PASSED")

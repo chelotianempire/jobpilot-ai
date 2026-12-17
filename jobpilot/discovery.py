@@ -1,40 +1,219 @@
-"""Online job discovery from permitted public APIs (no keys needed).
-Sources: Remotive, RemoteOK, Arbeitnow. Emails are only taken when an
-employer explicitly lists one in the posting — never guessed."""
-import datetime, html, json, re, urllib.parse, urllib.request, urllib.error
+"""Online job discovery from permitted public feeds/APIs (no keys needed).
+
+Sources: Remotive, RemoteOK, Arbeitnow, MyJobMag Kenya, BrighterMonday Kenya,
+JobWebKenya, Career Point Kenya, Jobs in Kenya (.co.ke) and the user's direct
+company career-page watchlist (including Greenhouse/Lever boards). Emails are
+only taken when an employer explicitly lists one in the posting — never guessed.
+"""
+import datetime, html, json, re, time, urllib.parse, urllib.request, urllib.error
 from html.parser import HTMLParser
 
 UA = {"User-Agent": "JobPilotAI/1.0 (local app; +https://example.invalid)"}
+_HTML_UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                          "(KHTML, like Gecko) Chrome/131.0 Safari/537.36", "Accept": "text/html"}
+
 
 class _Strip(HTMLParser):
-    def __init__(self): super().__init__(); self.out = []
-    def handle_data(self, d): self.out.append(d)
+    _SKIP = {"script", "style", "noscript", "template", "svg"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.out = []
+        self._skip = 0
+
+    def handle_starttag(self, tag, attrs):
+        if (tag or "").lower() in self._SKIP:
+            self._skip += 1
+
+    def handle_endtag(self, tag):
+        if (tag or "").lower() in self._SKIP and self._skip:
+            self._skip -= 1
+
+    def handle_data(self, d):
+        if not self._skip:
+            self.out.append(d)
+
+
 def strip_html(s):
-    if not s: return ""
+    if not s:
+        return ""
     p = _Strip()
-    try: p.feed(html.unescape(str(s)))
-    except Exception: return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", str(s))).strip()
+    try:
+        p.feed(html.unescape(str(s)))
+    except Exception:
+        return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", str(s))).strip()
     return re.sub(r"\s+", " ", " ".join(p.out)).strip()
 
-EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+
+# --- Employer application email extraction --------------------------------
+# Known job-board / portal domains: a board's own service address is never
+# the employer's application email.
+BOARD_EMAIL_DOMAINS = ("myjobmag.co.ke", "myjobmag.com", "brightermonday.co.ke",
+                       "jobwebkenya.com", "careerpointkenya.co.ke", "jobsinkenya.co.ke",
+                       "kenyanjobs.blogspot.com", "fuzu.com")
+_BAD_EMAIL_LOCAL = ("noreply", "no-reply", "no_reply", "donotreply", "do-not-reply",
+                    "do_not_reply", "mailer-daemon", "postmaster", "privacy", "dpo",
+                    "dataprotection", "data-protection", "abuse", "example")
+_BAD_EMAIL_DOMAINS = ("example.com", "example.org", "example.net", "sentry.io")
+_BAD_EMAIL_CONTEXT = re.compile(
+    r"(technical\s+difficult|for\s+assistance|for\s+help|for\s+enquir|for\s+inquir|"
+    r"any\s+questions?|data\s+protection|privacy\s+(?:policy|notice|statement)|"
+    r"unsubscribe|do\s+not\s+reply|not\s+monitored|for\s+clarification|technical\s+support)",
+    re.I)
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_OBF_AT = re.compile(r"\s*(?:\[\s*at\s*\]|\(\s*at\s*\)|\{\s*at\s*\}|&#64;|&commat;)\s*", re.I)
+_OBF_DOT = re.compile(r"\s*(?:\[\s*dot\s*\]|\(\s*dot\s*\)|\{\s*dot\s*\})\s*", re.I)
+_TEXT_OBF = re.compile(
+    r"\b([A-Za-z0-9._%+-]+)\s+(?:at|@)\s+([A-Za-z0-9-]+(?:\s*(?:dot|\.)\s*[A-Za-z0-9-]+)+)",
+    re.I)
+_APPLY_MARKERS = (
+    "method of application", "mode of application", "how to apply",
+    "application instructions", "application procedure", "to apply",
+    "apply now", "interested candidates", "qualified applicants",
+    "qualified candidates", "send your application", "applications should be sent",
+    "applications should be submitted", "applications to", "submit your application",
+    "submit your cv", "submit your resume", "send your cv", "send your resume",
+    "apply by email", "apply via email", "email your application", "email your cv",
+)
+_APPLY_MARKER_RE = re.compile("|".join(re.escape(x) for x in _APPLY_MARKERS), re.I)
+_ACTION_NEAR = re.compile(
+    r"\b(?:send|e-?mail|forward|submit|apply|application|applicants?|cv|resume|"
+    r"cover\s+letter|recruit(?:ment|ing)?|vacanc(?:y|ies)|careers?|jobs?)\b", re.I)
+_PAGE_HAS_APPLY = re.compile(
+    r"\b(?:apply|application|applicants?|vacanc(?:y|ies)|recruit(?:ment|ing)?|submit|"
+    r"send\s+(?:your\s+)?(?:cv|resume|application)|how\s+to\s+apply)\b", re.I)
+
+
+# Kept as public aliases used elsewhere/tests.
+EMAIL_RE = _EMAIL_RE
+
+
+def _deobfuscate(text):
+    t = html.unescape(text or "")
+    t = _OBF_AT.sub("@", t)
+    t = _OBF_DOT.sub(".", t)
+
+    def _rep(m):
+        dom = re.sub(r"\s*(?:dot|\.)\s*", ".", m.group(2), flags=re.I)
+        return f"{m.group(1)}@{dom}"
+
+    return _TEXT_OBF.sub(_rep, t)
+
+
+def _clean_email(email):
+    e = (email or "").strip().strip(".,;:<>()[]{}\"'“”‘’")
+    if not e or "@" not in e:
+        return ""
+    e = urllib.parse.unquote(e)
+    if e.lower().startswith("mailto:"):
+        e = e[7:]
+    e = e.strip().strip(".,;:<>()[]{}\"'“”‘’")
+    if e.count("@") != 1:
+        return ""
+    local, dom = e.rsplit("@", 1)
+    local_l = local.lower()
+    dom_l = dom.lower().rstrip(".")
+    if not local_l or "." not in dom_l or not re.fullmatch(r"[a-z0-9.-]+", dom_l):
+        return ""
+    if any(x in local_l for x in _BAD_EMAIL_LOCAL):
+        return ""
+    if any(dom_l == d or dom_l.endswith("." + d) for d in BOARD_EMAIL_DOMAINS):
+        return ""
+    if any(x in dom_l for x in _BAD_EMAIL_DOMAINS):
+        return ""
+    if re.search(r"\.(?:png|jpe?g|gif|webp|svg|css|js)$", dom_l):
+        return ""
+    return e
+
+
+def _bad_email_context(t, start, end):
+    around = t[max(0, start - 110):min(len(t), end + 70)]
+    return bool(_BAD_EMAIL_CONTEXT.search(around))
+
+
+def _email_occs(t):
+    out = []
+    for m in _EMAIL_RE.finditer(t or ""):
+        e = _clean_email(m.group(0))
+        if e:
+            out.append((e, m.start(), m.end()))
+    return out
+
+
 def find_apply_email(text):
-    """Explicit employer application address only."""
-    t = text or ""
-    # Prefer addresses near apply/careers/hiring wording
-    for m in re.finditer(r"(apply|send|submit|careers?|hiring|jobs?)[^\n<]{0,120}?", t, re.I):
-        seg = t[m.start(): m.start() + 220]
-        for e in EMAIL_RE.findall(seg):
-            if not any(x in e.lower() for x in ["noreply","no-reply","example","sentry","privacy"]):
+    """Explicit employer application address only (never guessed)."""
+    t = _deobfuscate(text)
+    if not t:
+        return ""
+    occs = _email_occs(t)
+    if not occs:
+        return ""
+    # 1) email inside an explicit apply / method-of-application section
+    for m in _APPLY_MARKER_RE.finditer(t):
+        end = min(len(t), m.end() + 1000)
+        for e, s, en in occs:
+            if m.start() <= s < end and not _bad_email_context(t, s, en):
+                return e
+    # 2) email directly after action wording ("send your CV to x@y", "apply: x@y")
+    for e, s, en in occs:
+        if _bad_email_context(t, s, en):
+            continue
+        before = t[max(0, s - 220):s]
+        after = t[en:min(len(t), en + 100)]
+        if _ACTION_NEAR.search(before) and re.search(
+                r"(?:to|at|via|email|e-?mail|:|\bcontact)\s*$", before, re.I):
+            return e
+        if re.search(r"^\s*(?:to\s+apply|for\s+applications?|for\s+consideration)", after, re.I):
+            return e
+    # 3) any plausible non-generic email in a posting that actually talks about applying
+    if _PAGE_HAS_APPLY.search(t):
+        for e, s, en in occs:
+            if not _bad_email_context(t, s, en):
                 return e
     return ""
+
+
+def expand_mailto_html(raw_html):
+    """Turn <a href="mailto:x@y">Apply</a> into visible text + address so
+    hidden mailto links are not lost when HTML is stripped to text."""
+    def repl(m):
+        em = _clean_email(urllib.parse.unquote(m.group(1) or ""))
+        label = strip_html(m.group(2) or "")
+        if not em:
+            return label
+        if em.lower() in label.lower():
+            return label
+        return (label + " " + em).strip()
+    return re.sub(
+        r"<a\b[^>]*?\bhref\s*=\s*[\"']\s*mailto:([^\"'?>]+)(?:\?[^\"']*)?[\"'][^>]*>(.*?)</a>",
+        repl, raw_html or "", flags=re.I | re.S)
+
+
+def extract_apply_email_from_html(raw_html):
+    if not raw_html:
+        return ""
+    return find_apply_email(strip_html(expand_mailto_html(raw_html)))
+
 
 def _fetch(url, timeout=14):
     req = urllib.request.Request(url, headers=UA)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode("utf-8", "ignore"))
 
-_MONTHS_FULL = {"january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6,
-                "july": 7, "august": 8, "september": 9, "october": 10, "november": 11, "december": 12}
+
+def _fetch_json(url, timeout=20, headers=None):
+    req = urllib.request.Request(url, headers=headers or _HTML_UA)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", "ignore"))
+
+
+_MONTHS_FULL = {
+    "january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6,
+    "july": 7, "august": 8, "september": 9, "october": 10, "november": 11, "december": 12,
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "jun": 6, "jul": 7, "aug": 8,
+    "sep": 9, "sept": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+
 
 def find_deadline(text):
     """ISO date from a posting's deadline/closing wording, or '' — listing
@@ -43,22 +222,32 @@ def find_deadline(text):
     t = text or ""
     for m in re.finditer(r"(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3,9})\.?\s*,?\s*(20\d\d)", t):
         mon = _MONTHS_FULL.get(m.group(2).lower())
-        if not mon: continue
-        ctx = t[max(0, m.start() - 60):m.start()].lower()
-        if any(k in ctx for k in ("deadline", "closing", "apply by", "submit", "close on", "applications close", "before")):
-            try: return datetime.date(int(m.group(3)), mon, int(m.group(1))).isoformat()
-            except Exception: continue
+        if not mon:
+            continue
+        ctx = t[max(0, m.start() - 70):m.start()].lower()
+        if any(k in ctx for k in ("deadline", "closing", "apply by", "closing date", "close on",
+                                  "applications close", "before", "submit", " by ")):
+            if "posted" in ctx or "published" in ctx:
+                continue
+            try:
+                return datetime.date(int(m.group(3)), mon, int(m.group(1))).isoformat()
+            except Exception:
+                continue
     m = re.search(r"(?:deadline|closing date|close date|apply by)[^0-9]{0,30}(20\d\d)-(\d{1,2})-(\d{1,2})", t, re.I)
     if m:
-        try: return datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3))).isoformat()
-        except Exception: pass
+        try:
+            return datetime.date(int(m.group(1)), int(m.group(2)), int(m.group(3))).isoformat()
+        except Exception:
+            pass
     return ""
+
 
 def find_subject_quote(text):
     """The exact subject the employer asks applicants to quote, e.g.
-    'Please quote \"Finance Officer\" in the email subject line.'"""
+    'Please quote "Finance Officer" in the email subject line.'"""
     m = re.search(r"quote\s+[\"“']?([^\"”'.\n]{3,80}?)[\"”']?\s+in\s+(?:the\s+)?(?:email\s+)?subject", text or "", re.I)
     return m.group(1).strip().strip("\"'“”") if m else ""
+
 
 def _salary(*parts):
     vals = [str(p) for p in parts if p]
@@ -66,39 +255,149 @@ def _salary(*parts):
     m = re.findall(r"(?:\$\s?|USD\s?|EUR\s?|GBP\s?|KES\s?)?[\d,]{3,}\s?(?:-|–|to)\s?(?:\$\s?|USD\s?|EUR\s?|GBP\s?)?[\d,]{3,}", t)
     return m[0] if m else ""
 
+
+# --- Generic feed helpers ---------------------------------------------------
+def _xml_text(chunk, *tags):
+    for tag in tags:
+        m = re.search(rf"<{re.escape(tag)}\b[^>]*>(.*?)</{re.escape(tag)}>", chunk or "", re.S | re.I)
+        if not m:
+            continue
+        v = m.group(1).strip()
+        if v.startswith("<![CDATA[") and v.endswith("]]>"):
+            v = v[9:-3]
+        return html.unescape(v).strip()
+    return ""
+
+
+def _pub_iso(v):
+    v = (v or "").strip()
+    if not v:
+        return ""
+    try:
+        import email.utils as _eu
+        d = _eu.parsedate_to_datetime(v)
+        if d:
+            return d.date().isoformat()
+    except Exception:
+        pass
+    m = re.search(r"(20\d\d-\d{2}-\d{2})", v)
+    return m.group(1) if m else ""
+
+
+_KENYA_TOWNS = ["nairobi", "mombasa", "kisumu", "nakuru", "eldoret", "thika", "machakos",
+                "meru", "kakamega", "nyeri", "embu", "kitale", "kisii", "kerugoya", "garissa",
+                "naivasha", "malindi", "kitui", "lodwar", "bomet", "baringo", "laikipia"]
+
+
+def _guess_location(text, default=""):
+    t = text or ""
+    m = re.search(r"(?:Location|Duty Station|Job Location|Based in|Town)\s*[:\-]\s*"
+                  r"([A-Za-z][A-Za-z ,/&'\-]{1,55})", t, re.I)
+    if m:
+        loc = re.sub(r"\s+", " ", m.group(1)).strip(" ,-–—")
+        loc = re.split(r"\s{2,}|(?:Deadline|Closing|Salary|Job Type|Experience|Reports? to)\b", loc, 1)[0].strip(" ,-–—")
+        if 2 <= len(loc) <= 60:
+            return loc
+    low = t.lower()
+    for town in _KENYA_TOWNS:
+        if re.search(r"\b" + re.escape(town) + r"\b", low):
+            return town.title()
+    if "kenya" in low:
+        return "Kenya"
+    return default
+
+
+def _split_title_company(raw, prefer_job_word=False):
+    """Split board headline formats into (title, company)."""
+    raw = re.sub(r"\s+", " ", strip_html(raw)).strip()
+    title, company = raw, ""
+    if prefer_job_word:
+        ms = list(re.finditer(r"\s+Job\s+", raw))
+        if ms:
+            i = ms[-1]
+            left, right = raw[:i.start()].strip(), raw[i.end():].strip()
+            if left and right:
+                title = left
+                company = re.sub(r"\s*\((?:internal|external|re-?advert|readvertis|advert)[^)]*\)\s*",
+                                 "", right, flags=re.I).strip()
+                return title, company
+    for sep_re in (r"\s+at\s+", r"\s+[–—-]\s+"):
+        ms = list(re.finditer(sep_re, raw, re.I))
+        if ms:
+            i = ms[-1]
+            left, right = raw[:i.start()].strip(), raw[i.end():].strip()
+            if left and right and len(right.split()) <= 8:
+                return left, right
+    return title, company
+
+
+def parse_feed_jobs(xml_text, source, prefer_job_word=False, default_location="Kenya"):
+    items = re.findall(r"<item\b[^>]*>(.*?)</item>", xml_text or "", re.S | re.I)
+    if not items:
+        items = re.findall(r"<entry\b[^>]*>(.*?)</entry>", xml_text or "", re.S | re.I)
+    out = []
+    for it in items:
+        title_raw = _xml_text(it, "title")
+        title, company = _split_title_company(title_raw, prefer_job_word=prefer_job_word)
+        if not title:
+            continue
+        link = _xml_text(it, "link")
+        if not link:
+            lm = re.search(r"<link\b[^>]*\bhref=[\"']([^\"']+)[\"']", it, re.I)
+            link = html.unescape(lm.group(1)) if lm else ""
+        desc_raw = (_xml_text(it, "content:encoded") or _xml_text(it, "description") or
+                    _xml_text(it, "summary") or _xml_text(it, "content"))
+        desc = strip_html(desc_raw)
+        pub = _pub_iso(_xml_text(it, "pubDate", "published", "updated", "date"))
+        email = find_apply_email(desc)
+        loc = _guess_location(desc, default_location)
+        out.append({"title": title, "company": company, "description": desc[:12000],
+                    "requirements": "", "location": loc, "arrangement": "", "salary": "",
+                    "url": link, "apply_email": email, "source": source,
+                    "published_at": pub})
+    return out
+
+
+# --- Global public APIs -----------------------------------------------------
 def fetch_remotive():
     data = _fetch("https://remotive.com/api/remote-jobs?limit=60")
     out = []
     for j in data.get("jobs", []):
         desc = strip_html(j.get("description", ""))
-        out.append({"title": j.get("title",""), "company": j.get("company_name",""),
-            "description": desc, "requirements": "", "location": j.get("candidate_required_location","") or "Remote",
-            "arrangement": "Remote", "salary": _salary(j.get("salary")),
-            "url": j.get("url",""), "apply_email": find_apply_email(desc),
-            "source": "Remotive", "published_at": (j.get("publication_date","") or "")[:10]})
+        out.append({"title": j.get("title", ""), "company": j.get("company_name", ""),
+                    "description": desc, "requirements": "", "location": j.get("candidate_required_location", "") or "Remote",
+                    "arrangement": "Remote", "salary": _salary(j.get("salary")),
+                    "url": j.get("url", ""), "apply_email": find_apply_email(desc),
+                    "source": "Remotive", "published_at": (j.get("publication_date", "") or "")[:10]})
     return out
+
 
 def fetch_remoteok():
     data = _fetch("https://remoteok.com/api")
     out = []
     for j in data:
-        if not isinstance(j, dict) or not j.get("id"): continue
+        if not isinstance(j, dict) or not j.get("id"):
+            continue
         desc = strip_html(j.get("description", ""))
         tags = ", ".join(j.get("tags", []) or [])
-        out.append({"title": j.get("position",""), "company": j.get("company",""),
-            "description": desc, "requirements": tags, "location": j.get("location","") or "Remote",
-            "arrangement": "Remote", "salary": _salary(j.get("salary_min"), j.get("salary_max")),
-            "url": j.get("url","") or j.get("apply_url",""), "apply_email": find_apply_email(desc),
-            "source": "RemoteOK", "published_at": (j.get("date","") or "")[:10]})
+        out.append({"title": j.get("position", ""), "company": j.get("company", ""),
+                    "description": desc, "requirements": tags, "location": j.get("location", "") or "Remote",
+                    "arrangement": "Remote", "salary": _salary(j.get("salary_min"), j.get("salary_max")),
+                    "url": j.get("url", "") or j.get("apply_url", ""), "apply_email": find_apply_email(desc),
+                    "source": "RemoteOK", "published_at": (j.get("date", "") or "")[:10]})
     return out
 
+
 def _date_iso(v):
-    if v is None: return ""
+    if v is None:
+        return ""
     if isinstance(v, (int, float)):
-        import datetime
-        try: return datetime.datetime.utcfromtimestamp(v).date().isoformat()
-        except Exception: return ""
+        try:
+            return datetime.datetime.utcfromtimestamp(v).date().isoformat()
+        except Exception:
+            return ""
     return str(v)[:10]
+
 
 def fetch_arbeitnow():
     data = _fetch("https://www.arbeitnow.com/api/job-board-api?page=1")
@@ -106,45 +405,61 @@ def fetch_arbeitnow():
     for j in data.get("data", []):
         desc = strip_html(j.get("description", ""))
         remote = "Remote" if j.get("remote") else "On-site / hybrid"
-        out.append({"title": j.get("title",""), "company": j.get("company_name",""),
-            "description": desc, "requirements": ", ".join(j.get("tags", []) or []),
-            "location": j.get("location",""), "arrangement": remote, "salary": "",
-            "url": j.get("url",""), "apply_email": find_apply_email(desc),
-            "source": "Arbeitnow", "published_at": _date_iso(j.get("created_at"))})
+        out.append({"title": j.get("title", ""), "company": j.get("company_name", ""),
+                    "description": desc, "requirements": ", ".join(j.get("tags", []) or []),
+                    "location": j.get("location", ""), "arrangement": remote, "salary": "",
+                    "url": j.get("url", ""), "apply_email": find_apply_email(desc),
+                    "source": "Arbeitnow", "published_at": _date_iso(j.get("created_at"))})
     return out
+
 
 # --- MyJobMag Kenya (myjobmag.co.ke) -------------------------------------
 # Public listing pages only (robots.txt allows them; pagination is path-based
 # /page/2 style, no query strings). Cards carry title/company, a description
 # excerpt, town location and day+month date — enough to score locally.
 MYJOBMAG_BASE = "https://www.myjobmag.co.ke"
-MYJOBMAG_PATHS = ["/jobs", "/jobs-by-title/accountant", "/jobs-by-title/accountant/2",
-                  "/jobs-by-title/finance-officer", "/jobs-by-field/banking"]
+MYJOBMAG_PATHS = [
+    "/jobs",
+    "/jobs-by-title/accountant", "/jobs-by-title/accountant/2", "/jobs-by-title/accountant/3",
+    "/jobs-by-title/finance-officer", "/jobs-by-title/finance-manager",
+    "/jobs-by-title/finance-assistant", "/jobs-by-title/internal-auditor",
+    "/jobs-by-title/accounts-assistant", "/jobs-by-title/auditor",
+    "/jobs-by-title/credit-officer",
+    "/jobs-by-field/accounting-audit", "/jobs-by-field/banking",
+    "/jobs-by-field/administration", "/jobs-by-field/sales-marketing",
+]
 _MYJOBMAG_MONTHS = {m: i + 1 for i, m in enumerate(
     ["january", "february", "march", "april", "may", "june",
      "july", "august", "september", "october", "november", "december"])}
 
+
 def _mj_date(text):
     m = re.search(r"(\d{1,2})\s+([A-Za-z]+)", text or "")
-    if not m: return ""
+    if not m:
+        return ""
     mon = _MYJOBMAG_MONTHS.get(m.group(2).lower())
-    if not mon: return ""
+    if not mon:
+        return ""
     try:
         today = datetime.date.today()
         d = datetime.date(today.year, mon, int(m.group(1)))
     except Exception:
         return ""
     if d > today + datetime.timedelta(days=1):  # card shows day+month only; a future date means last year
-        try: d = d.replace(year=d.year - 1)
-        except Exception: return ""
+        try:
+            d = d.replace(year=d.year - 1)
+        except Exception:
+            return ""
     return d.isoformat()
+
 
 def parse_myjobmag(html_text):
     """Parse MyJobMag listing cards (<li class='job-list-li'>…<h2><a href='/job/…'>)."""
     out = []
     for chunk in re.split(r"(?=<li class=[\"']job-list-li)", html_text or ""):
         m = re.search(r"<h2><a\s+href=[\"'](/job/[^\"']+)[\"'][^>]*>(.*?)</a></h2>", chunk, re.S | re.I)
-        if not m: continue
+        if not m:
+            continue
         url = MYJOBMAG_BASE + m.group(1)
         title_raw = strip_html(m.group(2))
         title, company = title_raw, ""
@@ -163,13 +478,12 @@ def parse_myjobmag(html_text):
                     "source": "MyJobMag", "published_at": _mj_date(tm.group(1) if tm else "")})
     return out
 
-_HTML_UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                          "(KHTML, like Gecko) Chrome/131.0 Safari/537.36", "Accept": "text/html"}
 
 def _fetch_html(url, timeout=20):
     req = urllib.request.Request(url, headers={**UA, "Accept": "text/html"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read().decode("utf-8", "ignore")
+
 
 def _fetch_html_browser(url, timeout=25):
     """HTML listing boards (BrighterMonday/JobWebKenya/company pages) sit
@@ -178,6 +492,7 @@ def _fetch_html_browser(url, timeout=25):
     req = urllib.request.Request(url, headers=_HTML_UA)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read().decode("utf-8", "ignore")
+
 
 def fetch_myjobmag():
     seen, last_err = {}, None
@@ -192,41 +507,57 @@ def fetch_myjobmag():
         raise last_err
     return list(seen.values())
 
+
 # --- BrighterMonday Kenya --------------------------------------------------
-# Server-rendered listing cards; robots.txt allows /jobs category pages
-# (pagination via ?page=2..9 is explicitly allowed). We fetch the accounting
-# category + latest page per scan.
-BRIGHTERMONDAY_PATHS = ["/jobs/accounting-auditing-finance", "/jobs"]
-_BM_TOWNS = ["nairobi", "mombasa", "kisumu", "nakuru", "eldoret", "thika", "machakos",
-             "meru", "kakamega", "nyeri", "embu", "kitale", "kisii", "kerugoya", "garissa"]
+# Server-rendered listing cards; robots.txt allows /jobs category pages and
+# pagination via ?page=2..10. Fetch relevant categories, not just finance.
+BRIGHTERMONDAY_PATHS = [
+    "/jobs/accounting-auditing-finance", "/jobs/accounting-auditing-finance?page=2",
+    "/jobs/banking-finance-insurance", "/jobs/banking-finance-insurance?page=2",
+    "/jobs/admin-office", "/jobs/customer-service-support", "/jobs/sales",
+    "/jobs/supply-chain-procurement", "/jobs/management-business-development",
+    "/jobs/ngo-npo-charity", "/jobs/human-resources", "/jobs",
+]
+_BM_TOWNS = _KENYA_TOWNS
+
 
 def _bm_date(text):
     t = (text or "").lower()
     today = datetime.date.today()
     m = re.search(r"posted\s+today", t)
-    if m: return today.isoformat()
+    if m:
+        return today.isoformat()
     m = re.search(r"posted\s+yesterday", t)
-    if m: return (today - datetime.timedelta(days=1)).isoformat()
+    if m:
+        return (today - datetime.timedelta(days=1)).isoformat()
     m = re.search(r"posted\s+(\d+)\s+days?\s+ago", t)
-    if m: return (today - datetime.timedelta(days=int(m.group(1)))).isoformat()
+    if m:
+        return (today - datetime.timedelta(days=int(m.group(1)))).isoformat()
     m = re.search(r"posted\s+(\d+)\s+weeks?\s+ago", t)
-    if m: return (today - datetime.timedelta(days=7 * int(m.group(1)))).isoformat()
+    if m:
+        return (today - datetime.timedelta(days=7 * int(m.group(1)))).isoformat()
     m = re.search(r"(\d{1,2})\s+([a-z]{3,9})\.?\s+(20\d\d)", t)
     if m:
-        mon = _MYJOBMAG_MONTHS.get(m.group(2)[:3])
+        mon = _MYJOBMAG_MONTHS.get(m.group(2)[:3]) or _MONTHS_FULL.get(m.group(2))
         if mon:
-            try: return datetime.date(int(m.group(3)), mon, int(m.group(1))).isoformat()
-            except Exception: pass
+            try:
+                return datetime.date(int(m.group(3)), mon, int(m.group(1))).isoformat()
+            except Exception:
+                pass
     return ""
+
 
 def parse_brightermonday(html_text):
     out = []
     for chunk in re.split(r'(?=<h3 id="job-\d+-title")', html_text or ""):
         m = re.search(r'href="(https://www\.brightermonday\.co\.ke/listings/[^"]+)"[^>]*>([^<]+)</a>', chunk)
-        if not m: continue
-        url = m.group(1); title = strip_html(m.group(2))
+        if not m:
+            continue
+        url = m.group(1)
+        title = strip_html(m.group(2))
         tm = re.search(r'title="([^"]+)"', m.group(0))
-        if tm: title = strip_html(tm.group(1))
+        if tm:
+            title = strip_html(tm.group(1))
         cm = re.search(r'<span class="truncate[^"]*">([^<]+)</span>', chunk)
         company = strip_html(cm.group(1)) if cm else ""
         text = strip_html(chunk)
@@ -242,7 +573,8 @@ def parse_brightermonday(html_text):
         towns = [mm for mm in re.finditer(r"\b(" + "|".join(_BM_TOWNS) + r")\b", text, re.I)]
         location = towns[-1].group(1).title() if towns else ""
         _tt = re.search(r"\b(" + "|".join(_BM_TOWNS) + r")\b", title, re.I)  # title town beats card-body mentions
-        if _tt: location = _tt.group(1).title()
+        if _tt:
+            location = _tt.group(1).title()
         sm = re.search(r"(?:KSh|KES)\s*[\d,]+(?:\s*[-–]\s*[\d,]+)?", text)
         am = re.search(r"\b(Full[-\s]time|Part[-\s]time|Contract|Internship)\b", text, re.I)
         dm = re.search(r"posted\s+[^)]+\)", text, re.I)
@@ -252,6 +584,7 @@ def parse_brightermonday(html_text):
                     "apply_email": find_apply_email(desc), "source": "BrighterMonday",
                     "published_at": _bm_date(dm.group(0) if dm else text)})
     return out
+
 
 def fetch_brightermonday():
     seen, last_err = {}, None
@@ -266,17 +599,81 @@ def fetch_brightermonday():
         raise last_err
     return list(seen.values())
 
+
+# --- Career Point Kenya (WordPress REST API + RSS fallback) ----------------
+# One REST request returns full post content (including the "How to Apply"
+# section + employer email), far richer than the listing excerpt.
+CAREERPOINT_API = ("https://www.careerpointkenya.co.ke/wp-json/wp/v2/posts"
+                   "?per_page=60&_fields=id,link,title,date,content,excerpt")
+CAREERPOINT_FEED = "https://www.careerpointkenya.co.ke/feed/"
+
+
+def parse_careerpoint_json(posts):
+    out = []
+    for p in posts or []:
+        if not isinstance(p, dict):
+            continue
+        raw_title = (p.get("title") or {}).get("rendered", "") if isinstance(p.get("title"), dict) else (p.get("title") or "")
+        title, company = _split_title_company(raw_title, prefer_job_word=True)
+        if not title:
+            continue
+        content_html = (p.get("content") or {}).get("rendered", "") if isinstance(p.get("content"), dict) else (p.get("content") or "")
+        desc = strip_html(content_html or ((p.get("excerpt") or {}).get("rendered", "")))
+        email = extract_apply_email_from_html(content_html) or find_apply_email(desc)
+        out.append({"title": title, "company": company, "description": desc[:12000],
+                    "requirements": "", "location": _guess_location(desc, "Kenya"),
+                    "arrangement": "", "salary": _salary(desc),
+                    "url": p.get("link", "") or "", "apply_email": email,
+                    "source": "CareerPoint Kenya",
+                    "published_at": (p.get("date", "") or "")[:10]})
+    return out
+
+
+def fetch_careerpoint():
+    last_err = None
+    try:
+        data = _fetch_json(CAREERPOINT_API, timeout=25)
+        jobs = parse_careerpoint_json(data)
+        if jobs:
+            return jobs
+    except Exception as e:
+        last_err = e
+    try:
+        return parse_feed_jobs(_fetch_html_browser(CAREERPOINT_FEED, timeout=20),
+                               "CareerPoint Kenya", prefer_job_word=True, default_location="Kenya")
+    except Exception:
+        if last_err is not None:
+            raise last_err
+        raise
+
+
+# --- Jobs in Kenya (.co.ke) RSS feed ---------------------------------------
+JOBSINKENYA_FEED = "https://www.jobsinkenya.co.ke/feed/"
+
+
+def parse_jobsinkenya_feed(xml_text):
+    return parse_feed_jobs(xml_text, "Jobs in Kenya", prefer_job_word=False, default_location="Kenya")
+
+
+def fetch_jobsinkenya():
+    return parse_jobsinkenya_feed(_fetch_html_browser(JOBSINKENYA_FEED, timeout=20))
+
+
 # --- JobWebKenya -------------------------------------------------------------
 # Classic server-rendered WordPress listings. robots.txt sets Crawl-delay: 60
-# for all agents, so this fetcher deliberately makes ONE request per scan —
-# the accounting category first page.
+# for all agents, so this fetcher deliberately makes ONE request per scan:
+# the latest RSS feed (full post content across all categories), falling back
+# to the accounting category page only if the feed fails.
 JOBWEBKENYA_CATEGORY_URL = "https://jobwebkenya.com/job-category/accounting-accounting-jobs-in-kenya-2013/"
+JOBWEBKENYA_FEED = "https://jobwebkenya.com/feed/"
+
 
 def parse_jobwebkenya(html_text):
     out = []
     for chunk in re.split(r'(?=<li class="job[\s"])', html_text or ""):
         m = re.search(r'<div id="titlo">\s*<strong><a href="([^"]+)">(.*?)</a>', chunk, re.S | re.I)
-        if not m: continue
+        if not m:
+            continue
         raw = strip_html(m.group(2))
         title, company = raw, ""
         hits = [mm.start() for mm in re.finditer(r"\s+[–—-]\s+", raw)]
@@ -301,7 +698,8 @@ def parse_jobwebkenya(html_text):
         if dm:
             for fmt in ("%d/%b/%Y", "%d/%B/%Y"):
                 try:
-                    published = datetime.datetime.strptime(dm.group(1).strip(), fmt).date().isoformat(); break
+                    published = datetime.datetime.strptime(dm.group(1).strip(), fmt).date().isoformat()
+                    break
                 except Exception:
                     continue
         am = re.search(r'class="jtype[^"]*">([^<]+)<', chunk)
@@ -311,15 +709,26 @@ def parse_jobwebkenya(html_text):
                     "source": "JobWebKenya", "published_at": published})
     return out
 
+
 def fetch_jobwebkenya():
-    return parse_jobwebkenya(_fetch_html_browser(JOBWEBKENYA_CATEGORY_URL))
+    try:
+        jobs = parse_feed_jobs(_fetch_html_browser(JOBWEBKENYA_FEED, timeout=20),
+                               "JobWebKenya", default_location="Kenya")
+        if jobs:
+            return jobs
+    except Exception:
+        pass
+    return parse_jobwebkenya(_fetch_html_browser(JOBWEBKENYA_CATEGORY_URL, timeout=20))
+
 
 # --- Direct company career pages (user watchlist) -----------------------------
 # Settings → Automation → "Company career pages to watch": paste direct
 # company career-search URLs (e.g. found via Google). Each page is fetched
-# once per scan and job links harvested from its listing cards/links.
+# once per scan and job links / JSON-LD JobPostings are harvested from it.
+# Greenhouse and Lever boards are read through their public JSON APIs.
 _GENERIC_LINK_WORDS = ("login", "sign in", "sign up", "register", "view all", "see all",
                        "learn more", "apply now", "home", "contact", "about us", "privacy", "terms")
+
 
 def _company_from_host(url):
     try:
@@ -330,41 +739,223 @@ def _company_from_host(url):
              ("www", "careers", "career", "jobs", "job", "hk", "co", "com", "org", "net", "ke", "io", "ai", "gh", "za", "ng")]
     return parts[0].replace("-", " ").title() if parts else ""
 
+
+def _jsonld_job_postings(html_text):
+    found = []
+    for m in re.finditer(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+                         html_text or "", re.S | re.I):
+        raw = m.group(1).strip()
+        if raw.startswith("<![CDATA[") and raw.endswith("]]>"):
+            raw = raw[9:-3]
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            continue
+        stack = [obj]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, list):
+                stack.extend(cur)
+                continue
+            if not isinstance(cur, dict):
+                continue
+            typ = cur.get("@type", "")
+            if typ == "JobPosting" or (isinstance(typ, list) and "JobPosting" in typ):
+                found.append(cur)
+            if "@graph" in cur:
+                stack.append(cur["@graph"])
+    return found
+
+
+def _jsonld_location(jp):
+    loc = jp.get("jobLocation")
+    if isinstance(loc, list) and loc:
+        loc = loc[0]
+    if isinstance(loc, dict):
+        addr = loc.get("address")
+        if isinstance(addr, dict):
+            parts = [addr.get(k) for k in ("addressLocality", "addressRegion", "addressCountry")]
+            return ", ".join(str(x) for x in parts if isinstance(x, str) and x.strip())
+        if isinstance(addr, str):
+            return addr
+        if isinstance(loc.get("name"), str):
+            return loc["name"]
+    return ""
+
+
 def parse_career_page(html_text, page_url):
     company = _company_from_host(page_url)
     out, seen = [], set()
-    for m in re.finditer(r"<a\s+[^>]*href=[\"']([^\"']+)[\"'][^>]*>(.*?)</a>", html_text or "", re.S | re.I):
-        text = strip_html(m.group(2))
-        if not (12 <= len(text) <= 90): continue
-        low = text.lower()
-        if any(w in low for w in _GENERIC_LINK_WORDS): continue
-        if not re.search(r"job|career|vacanc|opening|position|listing|opportunit", m.group(1) + " " + low, re.I):
+    # 1) schema.org JobPosting structured data when present
+    for jp in _jsonld_job_postings(html_text):
+        title = strip_html(jp.get("title") or jp.get("name") or "")
+        if not title:
             continue
-        url = urllib.parse.urljoin(page_url, m.group(1))
-        if url in seen or url.rstrip("/") == (page_url or "").rstrip("/"): continue
+        url = jp.get("url") or ""
+        if not url and isinstance(jp.get("identifier"), dict):
+            url = jp["identifier"].get("value") or ""
+        if not url:
+            url = page_url
+        url = urllib.parse.urljoin(page_url, str(url))
+        if url in seen:
+            continue
+        seen.add(url)
+        org = jp.get("hiringOrganization")
+        if isinstance(org, dict):
+            org = org.get("name") or ""
+        desc = strip_html(jp.get("description", ""))[:4000]
+        out.append({"title": title, "company": str(org or company),
+                    "description": desc, "requirements": "",
+                    "location": _jsonld_location(jp), "arrangement": "", "salary": "",
+                    "url": url, "apply_email": find_apply_email(desc),
+                    "source": "Company careers",
+                    "published_at": (jp.get("datePosted") or "")[:10]})
+    # 2) ordinary listing links
+    anchor_re = re.compile(
+        r"<a\s+([^>]*?\bhref\s*=\s*[\"']([^\"']+)[\"'][^>]*)>(.*?)</a>", re.S | re.I)
+    for m in anchor_re.finditer(html_text or ""):
+        href = m.group(2).strip()
+        if not href or href.startswith(("#", "mailto:", "tel:", "javascript:")):
+            continue
+        title = strip_html(m.group(3))
+        if len(title) < 4:
+            tm = re.search(r'\btitle\s*=\s*["\']([^"\']+)["\']', m.group(1), re.I)
+            if tm:
+                title = strip_html(tm.group(1))
+        if not (8 <= len(title) <= 110):
+            continue
+        low = title.lower()
+        if any(w in low for w in _GENERIC_LINK_WORDS):
+            continue
+        if not re.search(r"job|career|vacanc|opening|position|listing|opportunit|apply", href + " " + low, re.I):
+            continue
+        url = urllib.parse.urljoin(page_url, href)
+        if url in seen or url.rstrip("/") == (page_url or "").rstrip("/"):
+            continue
+        if any(x in url.lower() for x in ("/login", "/signin", "/signup", "/register", "privacy", "terms")):
+            continue
         seen.add(url)
         ctx = strip_html(html_text[max(0, m.start() - 500):m.start() + 900])
         lm = re.search(r"[Ll]ocation\s*[:\-]\s*([A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+){0,2}(?:\s*,\s*[A-Z][A-Za-z]+){0,2})", ctx)
-        out.append({"title": text, "company": company, "description": ctx[:900], "requirements": "",
+        out.append({"title": title, "company": company, "description": ctx[:1200], "requirements": "",
                     "location": lm.group(1).strip() if lm else "", "arrangement": "", "salary": "",
                     "url": url, "apply_email": find_apply_email(ctx), "source": "Company careers",
                     "published_at": ""})
-        if len(out) >= 30: break
+        if len(out) >= 60:
+            break
     return out
+
+
+def _ats_target(url):
+    """Identify public ATS JSON endpoints from a watchlist URL."""
+    try:
+        p = urllib.parse.urlparse(url)
+    except Exception:
+        return "", ""
+    host = (p.hostname or "").lower()
+    if "greenhouse.io" in host:
+        qs = urllib.parse.parse_qs(p.query)
+        tok = (qs.get("for") or qs.get("board") or qs.get("token") or [""])[0]
+        if not tok:
+            segs = [s for s in p.path.split("/") if s and s not in
+                    ("embed", "job_board", "jobs", "v1", "boards", "board")]
+            tok = segs[0] if segs else ""
+        if tok:
+            return "greenhouse", tok
+    if host == "jobs.lever.co" or host.endswith(".lever.co"):
+        segs = [s for s in p.path.split("/") if s and s != "jobs"]
+        if segs:
+            return "lever", segs[0]
+    return "", ""
+
+
+def parse_greenhouse_json(data, company_fallback=""):
+    out = []
+    for j in (data or {}).get("jobs", []) or []:
+        if not isinstance(j, dict):
+            continue
+        title = strip_html(j.get("title") or "")
+        if not title:
+            continue
+        content = j.get("content") or ""
+        desc = strip_html(content)
+        loc = j.get("location")
+        loc = loc.get("name", "") if isinstance(loc, dict) else (loc or "")
+        out.append({"title": title, "company": j.get("company_name") or company_fallback,
+                    "description": desc[:12000], "requirements": "", "location": loc,
+                    "arrangement": "", "salary": "", "url": j.get("absolute_url") or "",
+                    "apply_email": find_apply_email(desc), "source": "Company careers",
+                    "published_at": (j.get("updated_at") or "")[:10]})
+    return out
+
+
+def parse_lever_json(data, company_fallback=""):
+    out = []
+    for j in data or []:
+        if not isinstance(j, dict):
+            continue
+        title = strip_html(j.get("text") or "")
+        if not title:
+            continue
+        cats = j.get("categories") if isinstance(j.get("categories"), dict) else {}
+        desc = strip_html(j.get("descriptionPlain") or j.get("description") or "")
+        lists = j.get("lists") or []
+        if isinstance(lists, list):
+            for sec in lists:
+                if isinstance(sec, dict):
+                    desc = (desc + " " + strip_html(sec.get("text", "")) + " " +
+                            strip_html(sec.get("content", ""))).strip()
+        created = j.get("createdAt")
+        pub = ""
+        if isinstance(created, (int, float)):
+            try:
+                pub = datetime.datetime.utcfromtimestamp(created / 1000.0).date().isoformat()
+            except Exception:
+                pub = ""
+        out.append({"title": title, "company": company_fallback,
+                    "description": desc[:12000], "requirements": "",
+                    "location": cats.get("location", "") or "", "arrangement": "",
+                    "salary": "", "url": j.get("hostedUrl") or "",
+                    "apply_email": find_apply_email(desc), "source": "Company careers",
+                    "published_at": pub})
+    return out
+
 
 def fetch_career_pages():
     """Watchlist fetcher: Settings career_pages (one URL per line/comma)."""
     try:
         from . import db as _db
-        if getattr(_db, "_conn", None) is None: return []
+        if getattr(_db, "_conn", None) is None:
+            return []
         raw = _db.get_settings().get("career_pages", "") or ""
     except Exception:
         return []
     urls = [u.strip() for u in re.split(r"[\s,;]+", raw) if u.strip().lower().startswith("http")]
     seen, last_err = {}, None
-    for u in urls[:5]:  # bound requests per scan
+    started = time.time()
+    for u in urls[:20]:  # bound requests per scan
+        if time.time() - started > 90:
+            break
         try:
-            for j in parse_career_page(_fetch_html_browser(u), u):
+            ats, tok = _ats_target(u)
+            jobs = []
+            if ats == "greenhouse":
+                try:
+                    data = _fetch_json("https://boards-api.greenhouse.io/v1/boards/" +
+                                       urllib.parse.quote(tok) + "/jobs?content=true", timeout=20)
+                    jobs = parse_greenhouse_json(data, _company_from_host(u))
+                except Exception as e:
+                    last_err = e
+            elif ats == "lever":
+                try:
+                    data = _fetch_json("https://api.lever.co/v0/postings/" +
+                                       urllib.parse.quote(tok) + "?mode=json", timeout=20)
+                    jobs = parse_lever_json(data, _company_from_host(u))
+                except Exception as e:
+                    last_err = e
+            if not jobs:
+                jobs = parse_career_page(_fetch_html_browser(u, timeout=20), u)
+            for j in jobs:
                 if j.get("title"):
                     seen[j["url"]] = j
         except Exception as e:
@@ -373,30 +964,38 @@ def fetch_career_pages():
         raise last_err
     return list(seen.values())
 
-FETCHERS = {"remotive": fetch_remotive, "remoteok": fetch_remoteok, "arbeitnow": fetch_arbeitnow,
-            "myjobmag": fetch_myjobmag, "brightermonday": fetch_brightermonday,
-            "jobwebkenya": fetch_jobwebkenya, "careers": fetch_career_pages}
+
+FETCHERS = {
+    "remotive": fetch_remotive, "remoteok": fetch_remoteok, "arbeitnow": fetch_arbeitnow,
+    "myjobmag": fetch_myjobmag, "brightermonday": fetch_brightermonday,
+    "jobwebkenya": fetch_jobwebkenya, "careerpoint": fetch_careerpoint,
+    "jobsinkenya": fetch_jobsinkenya, "careers": fetch_career_pages,
+}
+
 
 def iter_sources(names):
     """Yield (source_name, jobs, error) per source as each finishes —
     lets the agent pipeline convert jobs while later sources still fetch."""
     for name in names:
         fn = FETCHERS.get(name.strip().lower())
-        if not fn: continue
+        if not fn:
+            continue
         try:
-            got = [j for j in fn()[:120] if (j.get("title") or "").strip()]
+            got = [j for j in fn()[:180] if (j.get("title") or "").strip()]
             yield name.strip(), got, ""
         except Exception as e:
             yield name.strip(), [], f"{name}: {type(e).__name__}: {e}"
+
 
 def scan_sources(names):
     """Returns (jobs, errors[]) — one bad source never kills the scan."""
     jobs, errors = [], []
     for name in names:
         fn = FETCHERS.get(name.strip().lower())
-        if not fn: continue
+        if not fn:
+            continue
         try:
-            got = fn()[:120]
+            got = fn()[:180]
             jobs.extend(got)
         except Exception as e:
             errors.append(f"{name}: {type(e).__name__}: {e}")

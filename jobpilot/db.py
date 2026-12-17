@@ -67,7 +67,7 @@ def init_schema(c):
       arrangement TEXT DEFAULT '', salary TEXT DEFAULT '', url TEXT, apply_email TEXT DEFAULT '',
       source TEXT DEFAULT '', published_at TEXT DEFAULT '', closing_at TEXT DEFAULT '',
       discovered_at TEXT, last_verified TEXT DEFAULT '', status TEXT DEFAULT 'discovered',
-      dedupe_key TEXT UNIQUE, fingerprint TEXT DEFAULT '');
+      dedupe_key TEXT UNIQUE, fingerprint TEXT DEFAULT '', enriched_at TEXT DEFAULT '');
     CREATE TABLE IF NOT EXISTS matches(id TEXT PRIMARY KEY, job_id TEXT UNIQUE, score INTEGER,
       band TEXT, explanation TEXT DEFAULT '[]', missing TEXT DEFAULT '[]',
       recommendation TEXT, model_version TEXT DEFAULT 'local-rules-1', created_at TEXT,
@@ -92,6 +92,8 @@ def init_schema(c):
     CREATE TABLE IF NOT EXISTS agent_runs(id TEXT PRIMARY KEY, started_at TEXT, finished_at TEXT DEFAULT '',
       status TEXT, detail TEXT DEFAULT '', jobs_found INTEGER DEFAULT 0, jobs_new INTEGER DEFAULT 0,
       mode TEXT DEFAULT '');
+    CREATE TABLE IF NOT EXISTS detail_cache(url TEXT PRIMARY KEY, apply_email TEXT DEFAULT '',
+      closing_at TEXT DEFAULT '', quote TEXT DEFAULT '', fetched_at TEXT);
     """)
     c.execute("INSERT OR IGNORE INTO profile(id,updated_at) VALUES(1,?)", (now_iso(),))
     # migrations for DBs created before these columns existed
@@ -106,11 +108,40 @@ def init_schema(c):
                  # cloud-tagged work, never local history synced into the bundle.
                  "ALTER TABLE applications ADD COLUMN origin TEXT DEFAULT ''",
                  "ALTER TABLE messages ADD COLUMN origin TEXT DEFAULT ''",
-                 "ALTER TABLE agent_runs ADD COLUMN mode TEXT DEFAULT ''"):
+                 "ALTER TABLE agent_runs ADD COLUMN mode TEXT DEFAULT ''",
+                 "ALTER TABLE jobs ADD COLUMN enriched_at TEXT DEFAULT ''"):
         try: c.execute(stmt)
         except sqlite3.OperationalError: pass
+    _migrate_sources(c)
     _migrate_secrets(c)
     c.commit()
+
+
+_OLD_DEFAULT_SOURCES = {"remotive", "remoteok", "arbeitnow", "myjobmag", "brightermonday", "jobwebkenya", "careers"}
+
+
+def _migrate_sources(c):
+    """Upgrade an existing install's old default source list to include the
+    newer Kenyan boards without overwriting a genuinely customised list."""
+    try:
+        r = c.execute("SELECT v FROM settings WHERE k='sources'").fetchone()
+        if not r or not r[0]:
+            return
+        cur = [x.strip().lower() for x in str(r[0]).split(",") if x.strip()]
+        cur_set = set(cur)
+        if cur_set == _OLD_DEFAULT_SOURCES:
+            new = list(DEFAULT_SETTINGS["sources"].split(","))
+            c.execute("UPDATE settings SET v=? WHERE k='sources'", (",".join(new),))
+        elif {"myjobmag", "brightermonday", "jobwebkenya", "careers"} <= cur_set and "careerpoint" not in cur_set:
+            # Keep the user's other choices, just add the two new email-rich local boards.
+            cur.extend(["careerpoint", "jobsinkenya"])
+            seen = []
+            for x in cur:
+                if x not in seen:
+                    seen.append(x)
+            c.execute("UPDATE settings SET v=? WHERE k='sources'", (",".join(seen),))
+    except Exception:
+        pass
 
 def rows(sql, args=()):
     c = connect()
@@ -133,7 +164,7 @@ def execute(sql, args=()):
 # settings -----------------------------------------------------------------
 DEFAULT_SETTINGS = {
     "agent_enabled": "false", "agent_interval": "300", "automation_mode": "hybrid",
-    "match_threshold": "70", "sources": "remotive,remoteok,arbeitnow,myjobmag,brightermonday,jobwebkenya,careers",
+    "match_threshold": "70", "sources": "remotive,remoteok,arbeitnow,myjobmag,brightermonday,jobwebkenya,careerpoint,jobsinkenya,careers",
     "career_pages": "", "report_email": "", "daily_report_time": "18:00",
     "last_report_date": "", "cloud_report_enabled": "true",
     "smtp_host": "", "smtp_port": "587", "smtp_user": "", "smtp_pass": "", "smtp_from": "",
@@ -334,7 +365,7 @@ def _upsert_job_impl(job):
 def reset_all():
     c = connect()
     with _lock:
-        for t in ["documents","matches","applications","app_events","handoffs","messages","activity","agent_runs","jobs"]:
+        for t in ["documents","matches","applications","app_events","handoffs","messages","activity","agent_runs","jobs","detail_cache"]:
             c.execute(f"DELETE FROM {t}")
         c.execute("DELETE FROM profile WHERE id=1")
         c.execute("INSERT INTO profile(id,updated_at) VALUES(1,?)", (now_iso(),))

@@ -2,10 +2,14 @@
 -> handoffs -> inbox. Runs in a daemon thread inside the local app process, so
 it keeps working after the browser/UI is closed or minimized."""
 import json, os, queue, threading, time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 _PREPARE_LOCK = threading.RLock()  # serialize draft creation (idempotency under concurrency)
+_DETAIL_SEM = threading.BoundedSemaphore(8)  # global cap on detail-page fetches across sources
+_LOCAL_BOARDS = {"myjobmag", "brightermonday", "jobwebkenya", "careerpoint", "jobsinkenya", "careers"}
+_DETAIL_CACHE_TTL = timedelta(hours=24)
 
 def _cloud_mode():
     """Unattended cloud run (VPS/Docker/Render/GitHub Actions/headless):
@@ -244,19 +248,27 @@ class Agent:
         t.start()
         return t
 
-    def recheck_manual_queue(self):
+    def recheck_manual_queue(self, auto_send=False):
         """Re-examine every manual-handoff application against its posting's
         detail page: convert to an email draft when an employer-published
         application email was missed in the listing excerpt, expire the job
         when its deadline has passed, otherwise leave the handoff as-is.
-        Converted drafts land in Awaiting approval (Approve sends at once)."""
+        Converted drafts land in Awaiting approval (Approve sends at once).
+
+        auto_send=True is the cloud path: a converted draft is checked against
+        the strict unattended gate and, when it passes, marked Prepared and
+        queued to send immediately. This is how manual handoffs already in the
+        account become real cloud sends instead of blocking forever."""
         settings = db.get_settings(); profile = db.get_profile()
-        converted = expired = still = 0
-        apps = db.rows("SELECT id, job_id FROM applications WHERE method='manual'")
+        converted = expired = still = blocked = queued = 0
+        apps = db.rows("SELECT id, job_id FROM applications WHERE method='manual' AND COALESCE(submitted_at,'')=''")
+        _t0 = time.time()
         for a in apps:
             job = db.row("SELECT * FROM jobs WHERE id=?", (a["job_id"],))
             if not job: continue
-            email, closing, quote = _enrich_job_listing(job)
+            if auto_send and time.time() - _t0 > 240:
+                still += 1; continue  # enrichment budget: next run picks up the rest
+            email, closing, quote = _enrich_job_listing(job, force=True)
             if closing and closing < datetime.now(timezone.utc).date().isoformat():
                 db.execute("UPDATE jobs SET status='expired', closing_at=? WHERE id=?", (closing, job["id"]))
                 db.execute("DELETE FROM handoffs WHERE application_id=?", (a["id"],))
@@ -267,12 +279,20 @@ class Agent:
             if not email:
                 still += 1; continue
             job = {**job, "apply_email": email}
+            if auto_send:
+                # Unattended send: same strict gate as freshly discovered jobs
+                # (senior titles, experience, skills, title match, education).
+                _met, _why = _cloud_requirements_met(job, score_job(profile, job), profile)
+                if not _met:
+                    blocked += 1; continue
             _att_bytes, att_names = _cv_attachments()
             gen = _generate_smart(settings, profile, job, att_names)
             if quote: gen = {**gen, "subject": quote[:200]}
-            db.execute("""UPDATE applications SET method='email', recipient=?, status='Awaiting approval',
-                subject=?, body=?, cover_letter=?, attachments=?, updated_at=? WHERE id=?""",
-                (email, gen["subject"], gen["body"], gen["cover_letter"], json.dumps(att_names), db.now_iso(), a["id"]))
+            db.execute("""UPDATE applications SET method='email', recipient=?, status=?,
+                subject=?, body=?, cover_letter=?, attachments=?, origin=?, updated_at=? WHERE id=?""",
+                (email, "Prepared" if auto_send else "Awaiting approval",
+                 gen["subject"], gen["body"], gen["cover_letter"], json.dumps(att_names),
+                 "cloud" if (auto_send or _cloud_mode()) else "local", db.now_iso(), a["id"]))
             art = db.GENERATED_DIR / f"{a['id']}.txt"
             try:
                 art.write_text(f"Subject: {gen['subject']}\nTo: {email}\n\n{gen['body']}\n\n--- COVER LETTER ---\n{gen['cover_letter']}", encoding="utf-8")
@@ -281,11 +301,20 @@ class Agent:
                 pass
             db.execute("DELETE FROM handoffs WHERE application_id=?", (a["id"],))
             db.add_event(a["id"], "Manual → Email converted",
-                         f"Recheck found employer email {email} on the posting — draft regenerated and awaiting your approval (Approve sends immediately).")
+                         f"Recheck found employer email {email} on the posting — "
+                         + ("approved and queued to send by the cloud agent." if auto_send
+                            else "draft regenerated and awaiting your approval (Approve sends immediately)."))
             converted += 1
+            if auto_send:
+                self.enqueue_send(a["id"])
+                queued += 1
         db.log_activity("apply", "Manual queue rechecked",
-                        f"{converted} converted to email drafts, {expired} expired (deadline passed), {still} remain manual handoffs.")
-        return {"ok": True, "converted": converted, "expired": expired, "still_manual": still, "checked": len(apps)}
+                        f"{converted} converted to email drafts"
+                        + (f" ({queued} approved + queued to send now)" if auto_send else "")
+                        + (f", {blocked} blocked by the unattended gate" if auto_send else "")
+                        + f", {expired} expired (deadline passed), {still} remain manual handoffs.")
+        return {"ok": True, "converted": converted, "queued": queued, "blocked": blocked,
+                "expired": expired, "still_manual": still, "checked": len(apps)}
 
     def send_pending(self, limit=25):
         """Send already-approved email drafts (status Prepared) right now.
@@ -356,6 +385,14 @@ class Agent:
         try:
             if places.cache_stale(): places.refresh_async()
             settings = db.get_settings(); profile = db.get_profile()
+            if _cloud_mode():
+                _email_missing = mailer.smtp_missing(settings)
+                if _email_missing:
+                    with self._pipe_lock:
+                        self.pipeline["errors"].append("email not configured (sends will be blocked): " + ", ".join(_email_missing))
+                if not (profile.get("skills") or profile.get("target_titles") or profile.get("cv_text")):
+                    with self._pipe_lock:
+                        self.pipeline["errors"].append("profile/CV is empty (no matches will be eligible) — seed cloud data from this PC")
             names = [s for s in (settings.get("sources") or "").split(",") if s.strip()]
             # Restricted mode means LOCAL jobs only — global remote boards
             # (Remotive/RemoteOK/Arbeitnow) are skipped entirely instead of
@@ -402,32 +439,70 @@ class Agent:
                 try:
                     fn = discovery.FETCHERS.get(name.strip().lower())
                     if not fn: return
-                    for j in fn()[:120]:
-                        if not (j.get("title") or "").strip(): continue
-                        if _cloud_mode():
-                            # Cloud runs exist to SEND applications: pull ONLY
-                            # listings with a usable LISTED application email.
-                            # Search order: the listing itself, a previously
-                            # stored employer email, then the posting's detail
-                            # page (board teasers omit the address that the
-                            # posting lists). No listed email anywhere (or only
-                            # a board service address) -> skip THIS listing and
-                            # continue with the next one; the scan never stops,
-                            # and skipped listings are not pulled into the
-                            # pipeline, scored, or prepared.
+                    _limit = 180 if name.strip().lower() in _LOCAL_BOARDS else 120
+                    batch = [j for j in fn()[:_limit] if (j.get("title") or "").strip()]
+                    if _cloud_mode() and batch:
+                        # Cloud runs exist to SEND applications: pull ONLY
+                        # listings with a usable LISTED application email.
+                        # Search order: the listing itself, a previously
+                        # stored employer email, then the posting's detail
+                        # page. Missing-email details are fetched concurrently
+                        # (bounded globally) and cached so the next 30-minute
+                        # scan doesn't hammer the same portal-only listings.
+                        _need = []
+                        for idx, j in enumerate(batch):
                             _em = _usable_board_email((j.get("apply_email") or "").strip())
-                            if not _em:
-                                _st = db.row("SELECT apply_email FROM jobs WHERE dedupe_key=?", (db.dedupe_key(j),)) or {}
-                                _em = _usable_board_email((_st.get("apply_email") or "").strip())
-                            if not _em:
-                                _em, _cl, _q = _enrich_job_listing(
-                                    {"id": "", "url": j.get("url", ""), "description": j.get("description", "")})
-                                _em = _usable_board_email((_em or "").strip())
-                                if _em: j = {**j, "apply_email": _em}
+                            if _em:
+                                j["apply_email"] = _em
+                                continue
+                            _st = db.row("SELECT apply_email FROM jobs WHERE dedupe_key=?", (db.dedupe_key(j),)) or {}
+                            _em = _usable_board_email((_st.get("apply_email") or "").strip())
+                            if _em:
+                                j["apply_email"] = _em
+                                continue
+                            _need.append(idx)
+                        if _need:
+                            def _one(idx):
+                                j = batch[idx]
+                                return idx, _detail_enrich({"id": "", "url": j.get("url", ""),
+                                                            "description": j.get("description", "")})
+                            _pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="detail")
+                            try:
+                                _futs = {_pool.submit(_one, i): i for i in _need}
+                                try:
+                                    for _fut in as_completed(_futs, timeout=120):
+                                        try:
+                                            idx, (_em2, _cl, _q, _txt, _fetched) = _fut.result()
+                                        except Exception:
+                                            continue
+                                        if idx < 0 or idx >= len(batch):
+                                            continue
+                                        _em2 = _usable_board_email((_em2 or "").strip())
+                                        if _em2:
+                                            batch[idx]["apply_email"] = _em2
+                                        if _txt and len(_txt) > len(batch[idx].get("description") or ""):
+                                            batch[idx]["description"] = _txt[:12000]
+                                        if _cl:
+                                            batch[idx]["_closing"] = _cl
+                                        if _q:
+                                            batch[idx]["_subject_quote"] = _q
+                                except Exception:
+                                    pass  # time budget hit: remaining listings stay no-email this scan
+                            finally:
+                                _pool.shutdown(wait=False, cancel_futures=True)
+                    for j in batch:
+                        if _cloud_mode():
+                            _em = _usable_board_email((j.get("apply_email") or "").strip())
                             if not _em:
                                 self._pipe_inc("cloud_skipped_no_email")
                                 continue
+                            j = {**j, "apply_email": _em}
+                        _closing = j.pop("_closing", "")
+                        j.pop("_subject_quote", None)
                         jid, is_new = db.upsert_job(j)
+                        if _closing:
+                            db.execute("UPDATE jobs SET closing_at=CASE WHEN ?<>'' THEN ? ELSE closing_at END WHERE id=?",
+                                       (_closing, _closing, jid))
                         self._pipe_inc("fetched")
                         if not is_new and db.row("SELECT id FROM applications WHERE job_id=?", (jid,)):
                             # fetched listing already applied to (cross-site dup) — still score-check below
@@ -442,6 +517,18 @@ class Agent:
             for _ in workers: job_q.put(None)
             for w in workers: w.join()
             job_q.join()
+            # Cloud runs also clear the manual-handoff backlog: a handoff whose
+            # posting now lists an employer email is converted, gate-checked and
+            # queued to send in this same run. Without this, jobs that already
+            # have an application row would block cloud forever (existing
+            # applications are never re-prepared), which is why runs reported
+            # 0 converted while the emailed pool looked non-empty.
+            _ho = None
+            if _cloud_mode():
+                try: _ho = self.recheck_manual_queue(auto_send=True)
+                except Exception as _e:
+                    with self._pipe_lock:
+                        self.pipeline["errors"].append(f"handoff-convert: {type(_e).__name__}: {_e}")
             # drain the Email Agent queue for this scan's auto-approved sends
             if not (self._send_thread and self._send_thread.is_alive()):
                 self._send_thread = threading.Thread(target=self._send_loop, daemon=True, name="jobpilot-email-agent")
@@ -457,6 +544,7 @@ class Agent:
                       f"{snap['handoffs']} handoffs, {snap['duplicates_skipped']} duplicates skipped"
                       + (f"; errors: {'; '.join(snap['errors'][:3])}" if snap["errors"] else "") + _skip_note
                       + (f"; cloud email-only: skipped {snap.get('cloud_skipped_no_email', 0)} no-email, {snap.get('cloud_skipped_below', 0)} below-threshold, {snap.get('cloud_skipped_expired', 0)} expired, {snap.get('cloud_skipped_requirements', 0)} unmet-requirements" if _cloud_mode() else "")
+                      + (f"; handoff queue: {_ho.get('converted', 0)} converted ({_ho.get('queued', 0)} queued to send), {_ho.get('blocked', 0)} gate-blocked, {_ho.get('still_manual', 0)} still manual" if _ho else "")
                       + inbox_note)
             self.last_result = detail; self.last_scan_at = db.now_iso()
             db.execute("UPDATE agent_runs SET finished_at=?,status=?,detail=?,jobs_found=?,jobs_new=? WHERE id=?",
@@ -540,8 +628,9 @@ class Agent:
                 res["_app"] = app
                 res["_auto_approved"] = auto_approve
                 if app.get("method") == "email" and auto_approve:
+                    # Mark for the scan worker to enqueue (avoids double-enqueue
+                    # and prevents rescore_all() from accidentally sending).
                     res["_queued_send"] = True
-                    self.enqueue_send(app["id"])
                 db.log_activity("apply",
                                 f"{'Auto-approved + queued to send' if auto_approve else 'Auto-prepared'}: {job.get('title','')} at {job.get('company','')}",
                                 f"Score {res['score']} ({res['band']}) · mode {mode} · {app.get('status')}")
@@ -587,8 +676,11 @@ class Agent:
         except Exception as e:
             db.log_activity("inbox", "Inbox check failed", f"{type(e).__name__}: {e}")
             return "; inbox failed"
-        try: db.set_settings({"imap_watermark": _now.isoformat()})
-        except Exception: pass
+        # Advance watermark only after a successful poll so next run starts here.
+        try:
+            db.set_settings({"imap_watermark": _now.isoformat()})
+        except Exception:
+            pass
         added = 0
         _known = set()
         for _a in db.rows("SELECT j.company, j.title FROM applications a JOIN jobs j ON j.id=a.job_id"):
@@ -647,7 +739,10 @@ def _cv_attachments():
     if not p.exists(): return [], []
     return [(doc["filename"], p.read_bytes())], [doc["filename"]]
 
-_BOARD_DOMAINS = ("myjobmag.co.ke", "myjobmag.com", "brightermonday.co.ke", "jobwebkenya.com")
+_BOARD_DOMAINS = tuple(dict.fromkeys(
+    tuple(getattr(discovery, "BOARD_EMAIL_DOMAINS", ())) +
+    ("myjobmag.co.ke", "myjobmag.com", "brightermonday.co.ke", "jobwebkenya.com",
+     "careerpointkenya.co.ke", "jobsinkenya.co.ke", "fuzu.com")))
 
 def _usable_board_email(email):
     """Board service addresses (services@myjobmag.co.ke in page chrome) are NOT
@@ -660,40 +755,106 @@ def _apply_section_email(text):
     """Prefer an email in the posting's apply/method section over page chrome
     (headers/footers full of board contact addresses near 'Apply' nav links)."""
     low = (text or "").lower()
-    for marker in ("method of application", "how to apply", "send your application",
-                   "submit your application", "applications should be sent", "to apply"):
-        i = low.find(marker)
-        if i >= 0:
-            e = _usable_board_email(discovery.find_apply_email(text[i:i + 700]))
+    markers = ("method of application", "mode of application", "how to apply",
+               "application instructions", "application procedure", "send your application",
+               "submit your application", "applications should be sent", "applications should be submitted",
+               "qualified applicants", "qualified candidates", "interested candidates",
+               "to apply", "apply now", "send your cv", "send your resume", "submit your cv",
+               "submit your resume", "email your application", "email your cv")
+    for marker in markers:
+        start = 0
+        while True:
+            i = low.find(marker, start)
+            if i < 0: break
+            e = _usable_board_email(discovery.find_apply_email(text[i:i + 1000]))
             if e: return e
+            start = i + len(marker)
     return ""
 
-def _enrich_job_listing(job):
-    """Fetch the posting's detail page once (cached onto the job row) for the
-    application email / deadline / quoted subject that listing excerpts omit —
-    e.g. 'Send your application to vacancies@… quote "Finance Officer" in the
-    subject. Deadline: …' at the end of the posting. Returns (email, closing, quote)."""
-    url = (job.get("url") or "").strip()
-    if not url: return "", "", ""
-    _desc = job.get("description") or ""
-    if len(_desc) >= 4000:  # detail page already enriched and cached on the row — don't refetch every scan
-        return (_apply_section_email(_desc) or _usable_board_email(discovery.find_apply_email(_desc)),
-                discovery.find_deadline(_desc), discovery.find_subject_quote(_desc))
+def _detail_cache_get(url):
+    if not url: return None
     try:
-        raw = discovery._fetch_html_browser(url, timeout=15)
+        r = db.row("SELECT * FROM detail_cache WHERE url=?", (url,))
     except Exception:
-        return "", "", ""
+        return None
+    if not r or not r.get("fetched_at"):
+        return None
+    try:
+        ts = datetime.fromisoformat(r["fetched_at"])
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        if datetime.now(timezone.utc) - ts > _DETAIL_CACHE_TTL:
+            return None
+    except Exception:
+        return None
+    return r
+
+def _detail_cache_put(url, email, closing, quote):
+    if not url: return
+    try:
+        db.execute("""INSERT INTO detail_cache(url,apply_email,closing_at,quote,fetched_at)
+                      VALUES(?,?,?,?,?) ON CONFLICT(url) DO UPDATE SET
+                      apply_email=excluded.apply_email, closing_at=excluded.closing_at,
+                      quote=excluded.quote, fetched_at=excluded.fetched_at""",
+                   (url, email or "", closing or "", quote or "", db.now_iso()))
+    except Exception:
+        pass
+
+def _detail_enrich(job, force=False):
+    """Fetch/read the posting detail once for application email, deadline,
+    quoted subject and fuller description. Returns (email, closing, quote,
+    text, fetched). Results are cached on the job row (enriched_at) and, for
+    not-yet-saved cloud listings, in detail_cache for 24h."""
+    url = (job.get("url") or "").strip()
+    desc = job.get("description") or ""
+    jid = job.get("id") or ""
+    if jid:
+        try:
+            cached = db.row("SELECT enriched_at, description, apply_email, closing_at FROM jobs WHERE id=?", (jid,))
+        except Exception:
+            cached = None
+        if cached and cached.get("enriched_at") and not force:
+            d = cached.get("description") or desc
+            em = (_usable_board_email(cached.get("apply_email") or "") or _apply_section_email(d) or
+                  _usable_board_email(discovery.find_apply_email(d)))
+            return em, (cached.get("closing_at") or "")[:10], discovery.find_subject_quote(d), d, False
+    if not url:
+        return "", "", "", desc, False
+    if not jid and not force:
+        c = _detail_cache_get(url)
+        if c is not None:
+            em = _usable_board_email(c.get("apply_email") or "")
+            return em, (c.get("closing_at") or "")[:10], c.get("quote") or "", "", False
+    try:
+        with _DETAIL_SEM:
+            raw = discovery._fetch_html_browser(url, timeout=15)
+    except Exception:
+        return "", "", "", "", False
     text = discovery.strip_html(raw)
-    email = _apply_section_email(text) or _usable_board_email(discovery.find_apply_email(text))
+    email = (_apply_section_email(text) or
+             _usable_board_email(discovery.extract_apply_email_from_html(raw)) or
+             _usable_board_email(discovery.find_apply_email(text)))
     closing = discovery.find_deadline(text)
     quote = discovery.find_subject_quote(text)
-    if email or closing:
-        fuller = text[:6000]
-        db.execute("""UPDATE jobs SET
-            apply_email = CASE WHEN ? <> '' THEN ? ELSE apply_email END,
-            closing_at = CASE WHEN ? <> '' THEN ? ELSE closing_at END,
-            description = CASE WHEN length(?) > length(description) THEN ? ELSE description END
-            WHERE id = ?""", (email, email, closing, closing, fuller, fuller, job["id"]))
+    fuller = text[:12000]
+    if jid:
+        try:
+            db.execute("""UPDATE jobs SET
+                apply_email = CASE WHEN ? <> '' THEN ? ELSE apply_email END,
+                closing_at = CASE WHEN ? <> '' THEN ? ELSE closing_at END,
+                description = CASE WHEN length(?) > length(description) THEN ? ELSE description END,
+                enriched_at = ?, last_verified = ?
+                WHERE id = ?""",
+                (email, email, closing, closing, fuller, fuller, db.now_iso(), db.now_iso(), jid))
+        except Exception:
+            pass
+    else:
+        _detail_cache_put(url, email, closing, quote)
+    return email, closing, quote, fuller, True
+
+def _enrich_job_listing(job, force=False):
+    """Backwards-compatible wrapper: (email, closing, quote)."""
+    email, closing, quote, _txt, _fetched = _detail_enrich(job, force=force)
     return email, closing, quote
 
 def _prepare_application_impl(job_id, profile, auto_approve=False):
@@ -921,7 +1082,15 @@ def maybe_cloud_report(settings=None):
     if last == today: return None
     since_iso = f"{last}T00:00:00+00:00" if last else ""
     out = send_report(settings, since_iso=since_iso)
-    db.set_settings({"last_report_date": today})
+    # Only mark the report as 'done for today' when it was actually emailed
+    # (or there was no report recipient configured). If SMTP wasn't ready or
+    # the send failed, keep it due so the next scan retries instead of
+    # silently skipping the rest of the day.
+    if out.get("sent") or (out.get("detail") or "").startswith("no report recipient configured"):
+        db.set_settings({"last_report_date": today})
+    else:
+        db.log_activity("cloud", "Cloud report NOT emailed (will retry)",
+                        out.get("detail") or "email send failed; report saved to file")
     return out
 
 AGENT = Agent()

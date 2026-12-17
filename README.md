@@ -38,8 +38,10 @@ python-docx if installed and degrades gracefully if not.
    *Local only* (your country), *International only* (outside it), or
    *All countries*. Worldwide-remote jobs pass both pure scopes; jobs
    with no stated place are never excluded on scope alone.
-3. **Find jobs** — the agent fetches live openings from Remotive, RemoteOK,
-   Arbeitnow and MyJobMag (Kenya) (no API key), de-duplicates them and scores each one
+3. **Find jobs** - the agent fetches live openings from Remotive, RemoteOK,
+   Arbeitnow and Kenyan boards (MyJobMag, BrighterMonday, JobWebKenya,
+   CareerPoint Kenya, Jobs in Kenya) plus direct company career pages (no API
+   key), de-duplicates them and scores each one
    (skills 25 · experience 20 · education 15 · role 15 · location 10 ·
    salary 10 · other 5) with written reasons and hard-constraint checks.
    The first scan runs automatically on first launch.

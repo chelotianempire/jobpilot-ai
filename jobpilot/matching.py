@@ -12,9 +12,23 @@ KNOWN_SKILLS = ["python","javascript","typescript","react","node","sql","postgre
 def _words(s): return set(re.findall(r"[a-z0-9][a-z0-9+#.-]*", (s or "").lower()))
 def _has(text, needle): return needle.lower() in (text or "").lower()
 
+_MON = {"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+        "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12}
+_MON_PAT = r"(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?"
 def _years(text):
-    m = re.findall(r"(\d+)\+?\s*(?:years|yrs)", (text or "").lower())
-    return max([int(x) for x in m], default=None)
+    """Years of experience: explicit '5 years' statements, else summed CV date
+    ranges ('Jul 2025-Jul 2026', 'Feb-Jun 2025') — real CVs rarely say
+    'X years' outright, and missing it understates experience in scoring."""
+    t = (text or "").lower()
+    best = max([int(x) for x in re.findall(r"(\d+)\+?\s*(?:years?|yrs)", t)], default=0)
+    total_months = 0
+    for a, ya, b, yb in re.findall(_MON_PAT + r"\s+(\d{4})\s*(?:to|-|–|—)\s*" + _MON_PAT + r"\s+(\d{4})", t):
+        total_months += max(0, (int(yb) * 12 + _MON[b[:3]]) - (int(ya) * 12 + _MON[a[:3]]))
+    for a, b, _y in re.findall(_MON_PAT + r"\s*[-–—]\s*" + _MON_PAT + r"\s+(\d{4})", t):
+        total_months += max(0, _MON[b[:3]] - _MON[a[:3]])
+    if total_months:
+        best = max(best, round(total_months / 12, 1))
+    return best if best else None
 
 def _money(text):
     vals = []
@@ -193,11 +207,48 @@ def classify_scope(job, profile):
     if toks: return "international"
     return "unknown"
 
-def scope_verdict(job_scope, profile):
-    """(passes, is_hard_fail, note). Worldwide/unknown pass both pure scopes."""
+def _restrict_tokens(profile):
+    """Places a Restricted-mode listing must mention: explicit restrict_*
+    fields if present, else Preferred locations, else the home country."""
+    toks = []
+    for key in ("restrict_city", "restrict_country"):
+        toks += [s.strip().lower() for s in re.split(r"[,;]", profile.get(key, "") or "") if s.strip()]
+    if not toks:
+        toks = [s.strip().lower() for s in re.split(r"[,;]", profile.get("locations_pref", "") or "") if s.strip()]
+    if not toks and (profile.get("home_country") or "").strip():
+        toks = [(profile.get("home_country") or "").strip().lower()]
+    return toks
+
+def _restrict_verdict(job, profile):
+    """Restricted mode: keep only listings whose stated place mentions one of
+    the user's country/city tokens. Worldwide-remote and unplaced listings do
+    NOT pass — that is the point of restricting (they go to All/Local modes)."""
+    toks = _restrict_tokens(profile)
+    if not toks:
+        return False, True, "Restricted mode is on but no country/city is set — add Preferred locations (e.g. Nairobi, Kenya) in My Profile"
+    primary = " ".join([job.get("location", "") or "", job.get("arrangement", "") or "",
+                        job.get("title", "") or ""]).lower()
+    for t in toks:
+        if _contains_token(primary, t):
+            return True, False, f"Restricted mode: listing location includes {t.title()} — passes"
+    label = ", ".join(t.title() for t in toks)
+    return False, True, f"Restricted mode: listing location does not include {label} — excluded"
+
+def scope_verdict(job_scope, profile, job=None):
+    """(passes, is_hard_fail, note). Worldwide/unknown pass both pure scopes.
+    Restricted mode needs the job text (country/city tokens), so score_job
+    passes the job in; without it, fall back to the coarse classification."""
     mode = (profile.get("apply_scope") or "all").lower()
     home = _home_country_key(profile)
     if mode == "all": return True, False, ""
+    if mode == "restricted":
+        if job is not None: return _restrict_verdict(job, profile)
+        toks = _restrict_tokens(profile)
+        if not toks:
+            return False, True, "Restricted mode is on but no country/city is set — add Preferred locations (e.g. Nairobi, Kenya) in My Profile"
+        if job_scope == "local":
+            return True, False, f"Restricted mode ({', '.join(t.title() for t in toks)}): local listing — passes"
+        return False, True, f"Restricted mode ({', '.join(t.title() for t in toks)}): not a local listing — excluded"
     if mode == "local":
         if not home: return False, True, "Local scope is on but your home country isn't set — add it in My Profile"
         if job_scope == "international": return False, True, f"Outside Local scope — this job is international (outside {home.title()})"
@@ -307,7 +358,7 @@ def score_job(profile, job):
 
     # Local / International / All scope (hard constraint when a pure scope is on)
     job_scope = classify_scope(job, profile)
-    _passes, _hard, _note = scope_verdict(job_scope, profile)
+    _passes, _hard, _note = scope_verdict(job_scope, profile, job)
     if _note: evidence.append(_note) if _passes else hard_fail.append(_note)
     if _hard: loc_pts = 0
 

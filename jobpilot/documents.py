@@ -198,20 +198,35 @@ def suggest_profile_fields(text):
     # --- contact facts -------------------------------------------------------
     m = EMAIL_RE.search(text)
     if m: out["email"] = m.group(0)
-    for m in PHONE_RE.finditer(text):
-        cand = m.group(1).strip()
-        if len(re.sub(r"\D", "", cand)) >= 9 and not re.match(r"(?:19|20)\d\d[-/]\d\d[-/]\d\d", cand):
-            out["phone"] = cand; break
+    # Phone: prefer the labelled Tel/Phone line — a bare scan otherwise grabs
+    # the P.O. BOX postcode ("57186-00200") that sits right above it.
+    _cands = []
+    _lm = re.search(r"(?:tel(?:ephone)?|phone|mobile|cell)\s*(?:no\.?)?\s*[:.)-]?\s*(\+?\d[\d\s\-()]{7,}\d)", text, re.I)
+    if _lm: _cands.append(_lm.group(1))
+    _cands += [mm.group(1) for mm in PHONE_RE.finditer(text)]
+    for _cand0 in _cands:
+        cand = _cand0.strip()
+        if len(re.sub(r"\D", "", cand)) < 9: continue
+        if re.match(r"(?:19|20)\d\d[-/]\d\d[-/]\d\d", cand): continue
+        if re.fullmatch(r"\d{5}[- ]\d{5}", cand): continue  # postal-code shaped, not a phone
+        out["phone"] = cand; break
 
     # --- section-aware parse ---------------------------------------------------
     sections = {k: [] for k in _HEADERS}
     current = None
     for raw in lines:
-        hm = _HEADER_RE.match(raw)
-        if hm:
-            head = hm.group(1).lower()
+        # Section headings in real CVs are phrases ("CAREER PROFILE SUMMARY",
+        # "EDUCATION BACKGROUND", "KEY SKILLS AND COMPETENCIES ACQUIRED") —
+        # match a header keyword inside a short heading line, not fullmatch.
+        head_low = raw.lower().rstrip(":").strip()
+        _hk = None
+        if len(head_low.split()) <= 7:
             for key, pat in _HEADERS.items():
-                if re.fullmatch(pat, head): current = key; break
+                if re.search(r"\b(?:" + pat + r")\b", head_low): _hk = key; break
+        if _hk:
+            current = _hk; continue
+        if re.match(r"(training|awards?|projects?|references?|hobbies|interests|declaration|referees)\b", head_low):
+            current = None  # known non-profile section: stop appending to the previous one
             continue
         im = _INLINE_RE.match(raw)
         if im and im.group(1).lower() in ("skill", "skills", "language", "languages", "certification", "certifications"):
@@ -223,10 +238,10 @@ def suggest_profile_fields(text):
     def sec_text(key, limit=500, max_lines=8):
         parts = [p for p in sections.get(key, []) if p][:max_lines]
         return " ".join(parts)[:limit].strip()
-    if sec_text("summary"): out["summary"] = sec_text("summary", 500, 5)
-    if sec_text("experience", 600, 8): out["experience"] = sec_text("experience", 600, 8)
-    if sec_text("education", 400, 5): out["education"] = sec_text("education", 400, 5)
-    if sec_text("certifications", 400, 6): out["certifications"] = sec_text("certifications", 400, 6)
+    if sec_text("summary"): out["summary"] = sec_text("summary", 900, 10)
+    if sec_text("experience", 1800, 24): out["experience"] = sec_text("experience", 1800, 24)
+    if sec_text("education", 600, 8): out["education"] = sec_text("education", 600, 8)
+    if sec_text("certifications", 600, 8): out["certifications"] = sec_text("certifications", 600, 8)
     if sec_text("languages", 150, 3): out["languages"] = sec_text("languages", 150, 3).strip(",")[:150]
 
     # --- skills: section tokens first, then known-skill scan -------------------
@@ -235,6 +250,10 @@ def suggest_profile_fields(text):
               "Power Bi":"Power BI","C#":"C#","Aws":"AWS"}
     skill_tokens = []
     for line in sections.get("skills", []):
+        _dm = re.split(r"\s+[–—-]\s+", line, maxsplit=1)  # "Accounts Payable – Processing, recording…"
+        if len(_dm) == 2 and 2 <= len(_dm[0].strip()) <= 40:
+            _t0 = _dm[0].strip().strip("•·- ")
+            if _t0.lower() not in _HEADERS: skill_tokens.append(_t0)
         for tok in re.split(r"[,;|•·]", line):
             tok = tok.strip().strip("•·- ")
             if 2 <= len(tok) <= 40 and tok.lower() not in _HEADERS: skill_tokens.append(tok)

@@ -60,8 +60,8 @@ def _norm_entry(e, idx=0):
 # (Ollama needs none). Model IDs are editable in the UI; add more anytime.
 PRESETS = [
     {"id": "preset-openrouter", "label": "OpenRouter (free models)", "base_url": "https://openrouter.ai/api/v1", "model": "openrouter/free"},
-    {"id": "preset-groq", "label": "Groq (free tier)", "base_url": "https://api.groq.com/openai/v1", "model": "llama-3.3-70b-versatile"},
-    {"id": "preset-gemini", "label": "Google Gemini (free AI Studio)", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai", "model": "gemini-2.0-flash"},
+    {"id": "preset-groq", "label": "Groq (free tier)", "base_url": "https://api.groq.com/openai/v1", "model": "openai/gpt-oss-20b"},
+    {"id": "preset-gemini", "label": "Google Gemini (free AI Studio)", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai", "model": "gemini-3.5-flash-lite"},
     {"id": "preset-mistral", "label": "Mistral", "base_url": "https://api.mistral.ai/v1", "model": "mistral-small-latest"},
     {"id": "preset-deepseek", "label": "DeepSeek", "base_url": "https://api.deepseek.com", "model": "deepseek-chat"},
     {"id": "preset-ollama", "label": "Ollama (local, no key)", "base_url": "http://localhost:11434/v1", "model": "llama3.1"},
@@ -143,13 +143,22 @@ def agent_cfg(settings, agent):
 def chat(settings, system, user, max_tokens=900, timeout=45, model=None, base_url=None, api_key=None):
     """POST {base}/chat/completions for one specific endpoint. Raises on error."""
     base = (base_url or settings.get("ai_base_url") or "").rstrip("/")
-    body = json.dumps({
+    _body = {
         "model": model or settings.get("ai_model", "gpt-4o-mini"),
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         "max_tokens": max_tokens, "temperature": 0.4,
-    }).encode()
+    }
+    if "openrouter.ai" in base:
+        # Free/router reasoning models otherwise spend the whole token budget
+        # thinking out loud and never emit the answer; low effort keeps them
+        # on-task (extraction/small drafts do not need deep reasoning).
+        _body["reasoning"] = {"effort": "low"}
+    body = json.dumps(_body).encode()
     req = urllib.request.Request(base + "/chat/completions", data=body, method="POST", headers={
         "Content-Type": "application/json",
+        # Python-urllib's default UA is bot-flagged (e.g. Groq/Cloudflare 403
+        # error 1010 before auth is even checked) — always identify the app.
+        "User-Agent": "JobPilotAI/1.1 (local job-search agent)",
         "Authorization": f"Bearer {api_key if api_key is not None else settings.get('ai_api_key','')}",
     })
     try:
@@ -217,13 +226,40 @@ def _parse_json_obj(text):
     if t.startswith("```"):
         t = t.strip("`")
         if t.lower().startswith("json"): t = t[4:]
-    try: return json.loads(t)
+    try:
+        v = json.loads(t)
+        return v if isinstance(v, dict) else None
     except Exception:
-        a, b = t.find("{"), t.rfind("}")
-        if a >= 0 and b > a:
-            try: return json.loads(t[a:b+1])
-            except Exception: return None
-    return None
+        pass
+    # Reasoning/free models often write prose (with stray braces) before the
+    # JSON. Scan each '{' for its brace-balanced span (string-aware), collect
+    # every span that parses, and return the LAST one (the final answer, not
+    # an example fragment quoted inside the reasoning).
+    candidates, i = [], 0
+    while i < len(t):
+        if t[i] != "{": i += 1; continue
+        depth, in_str, esc, j = 0, False, False, i
+        while j < len(t):
+            c = t[j]
+            if in_str:
+                if esc: esc = False
+                elif c == "\\": esc = True
+                elif c == '"': in_str = False
+            elif c == '"': in_str = True
+            elif c == "{": depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0: break
+            j += 1
+        if j < len(t) and depth == 0:
+            try:
+                v = json.loads(t[i:j + 1])
+                if isinstance(v, dict): candidates.append(v)
+                i = j + 1; continue
+            except Exception:
+                pass
+        i += 1
+    return candidates[-1] if candidates else None
 
 
 def _facts(profile):
@@ -271,18 +307,49 @@ def summarize_match(settings, profile, job, match):
 
 
 DOC_SYSTEM = ("You extract a jobseeker's profile from their own CV text. Reply with ONLY a JSON "
-  'object with any of these keys you can find in the text: full_name, email, phone, location, languages, skills '
-  '(comma separated), education (short), experience (short, include years). Omit anything not stated.')
+  'object with any of these keys you can find in the text: full_name, email, phone, location, summary, languages, skills '
+  '(comma separated, named tools and competencies from the CV), education (short), '
+  'experience (role by role: job title, employer, dates written as Month YYYY - Month YYYY exactly as in the CV, '
+  'then key duties - preserve every date range), certifications, availability. '
+  'Rules: phone = the number on the Tel/Phone line copied exactly (keep any + country code; never use a P.O. Box code); '
+  'summary = rewrite the CV summary/objective section in 2-3 sentences without inventing facts. '
+  'Do not explain your reasoning or write any prose before or after the JSON — start with { and end with }. '
+  'Omit anything not stated.')
 
 def extract_profile(settings, text):
     if not configured_for(settings, "document") or not (text or "").strip(): return None
-    try:
-        raw, _e = chat_auto(settings, "document", DOC_SYSTEM, text[:8000], max_tokens=500)
-        obj = _parse_json_obj(raw)
-    except Exception: return None
-    if not isinstance(obj, dict): return None
-    allowed = {"full_name","email","phone","location","languages","skills","education","experience"}
-    return {k: str(v).strip()[:400] for k, v in obj.items() if k in allowed and str(v or "").strip()}
+    obj = None
+    for _budget in (1200, 2500, 4000):  # reasoning models can burn early budgets thinking instead of answering
+        try:
+            raw, _e = chat_auto(settings, "document", DOC_SYSTEM, text[:12000], max_tokens=_budget)
+            obj = _parse_json_obj(raw)
+        except Exception:
+            obj = None
+        if isinstance(obj, dict) and obj: break
+    if not isinstance(obj, dict) or not obj: return None
+    allowed = {"full_name","email","phone","location","languages","skills","education","experience",
+               "summary","certifications","availability"}
+    # long fields (summary/experience) were previously truncated at 400 chars,
+    # which lopped off later roles and most of the summary - cap generously
+    caps = {"summary": 1600, "experience": 1800, "skills": 600, "education": 800, "certifications": 800}
+    def _flat(v):
+        """Models may return experience/skills as lists of objects — flatten to
+        readable profile text instead of storing a Python repr."""
+        if isinstance(v, str): return v.strip()
+        if isinstance(v, dict):
+            bits = []
+            for kk in ("job_title", "title", "employer", "company", "dates", "date", "duration",
+                       "duties", "responsibilities", "description"):
+                if v.get(kk):
+                    val = v[kk]
+                    bits.append("; ".join(str(x) for x in val) if isinstance(val, list) else str(val))
+            return ", ".join(bits) if bits else str(v)
+        if isinstance(v, (list, tuple)):
+            if any(isinstance(x, dict) for x in v):
+                return " ".join(_flat(x) for x in v if _flat(x)).strip()
+            return ", ".join(str(x).strip() for x in v if str(x).strip())
+        return str(v)
+    return {k: _flat(v)[:caps.get(k, 300)] for k, v in obj.items() if k in allowed and _flat(v)}
 
 
 CATEGORIES = ("Acknowledgement","Interview","Assessment","Document request","Offer","Rejected","Other")

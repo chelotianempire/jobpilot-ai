@@ -38,8 +38,8 @@ python-docx if installed and degrades gracefully if not.
    *Local only* (your country), *International only* (outside it), or
    *All countries*. Worldwide-remote jobs pass both pure scopes; jobs
    with no stated place are never excluded on scope alone.
-3. **Find jobs** — the agent fetches live openings from Remotive, RemoteOK
-   and Arbeitnow (no API key), de-duplicates them and scores each one
+3. **Find jobs** — the agent fetches live openings from Remotive, RemoteOK,
+   Arbeitnow and MyJobMag (Kenya) (no API key), de-duplicates them and scores each one
    (skills 25 · experience 20 · education 15 · role 15 · location 10 ·
    salary 10 · other 5) with written reasons and hard-constraint checks.
    The first scan runs automatically on first launch.
@@ -216,7 +216,7 @@ pyinstaller --onefile --windowed --name JobPilotAI --add-data "static;static" ma
 is the recommended path — same app, faster startup, no unpacking delay.)
 
 **Windows installer (Inno Setup):** `installer\JobPilotAI.iss` builds
-`release\JobPilotAI-v1.1.4-Setup.exe` (per-user install, Start Menu +
+`release\JobPilotAI-v1.1.5-Setup.exe` (per-user install, Start Menu +
 optional desktop shortcuts, brand icon from `installer\jobpilot.ico`):
 ```powershell
 & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\JobPilotAI.iss

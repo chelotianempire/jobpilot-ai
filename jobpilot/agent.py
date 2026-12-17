@@ -182,9 +182,13 @@ class Agent:
                         if item is None: return
                         jid, count_new = item
                         if count_new: self._pipe_inc("new_jobs")
-                        # duplicate application guard (incl. cross-site same listing)
-                        if db.row("SELECT id FROM applications WHERE job_id=?", (jid,)):
-                            self._pipe_inc("duplicates_skipped"); self._pipe_inc("scored"); continue
+                        # Always (re)score, even when an application already
+                        # exists, so profile/scope changes (e.g. switching to
+                        # Restricted) update stale matches instead of leaving
+                        # abroad jobs showing as matches. _score_and_maybe_apply
+                        # itself guards against re-preparing an existing app.
+                        if not count_new and db.row("SELECT id FROM applications WHERE job_id=?", (jid,)):
+                            self._pipe_inc("duplicates_skipped")
                         res = self._score_and_maybe_apply(jid, profile, settings)
                         self._pipe_inc("scored")
                         app = (res or {}).get("_app") if res else None

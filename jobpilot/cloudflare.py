@@ -192,7 +192,29 @@ def start_login():
 _HOST_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 
-def setup_named(name, hostname):
+def _write_ingress_config(hostname, tunnel_id, port=8765, directory=None):
+    """Write ~/.cloudflared/config.yml routing hostname -> the local app.
+    Without ingress rules a locally-managed tunnel serves 503 to everything —
+    `tunnel create` + `route dns` alone do NOT create this file."""
+    cfg_dir = Path(directory) if directory else Path.home() / ".cloudflared"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    lines = []
+    if tunnel_id:
+        # forward slashes only: a Windows backslash path in double-quoted YAML
+        # is parsed for escapes (\Users -> invalid \U hex escape) and rejected
+        cred = (cfg_dir / f"{tunnel_id}.json").as_posix()
+        lines += [f"tunnel: {tunnel_id}", f'credentials-file: "{cred}"', ""]
+    lines += ["ingress:",
+              f"  - hostname: {hostname}",
+              f"    service: http://127.0.0.1:{int(port)}",
+              "  - service: http_status:404", ""]
+    path = cfg_dir / "config.yml"
+    tmp = cfg_dir / "config.yml.tmp"
+    tmp.write_text("\n".join(lines), encoding="utf-8")
+    tmp.replace(path)
+    return str(path)
+
+def setup_named(name, hostname, port=8765):
     name = (name or "jobpilot").strip(); hostname = (hostname or "").strip().lower()
     if not _NAME_RE.match(name): raise ValueError("tunnel name may only contain letters, numbers, - and _")
     if not _HOST_RE.match(hostname): raise ValueError("enter a valid hostname like jobpilot.example.com")
@@ -212,6 +234,7 @@ def setup_named(name, hostname):
     if not tid:
         raise RuntimeError(f"could not create/find tunnel '{name}': {out.strip()[-300:]}")
     db.set_settings({"cloud_tunnel_name": name, "cloud_tunnel_id": tid, "cloud_url": f"https://{hostname}"})
+    _write_ingress_config(hostname, tid, port)
     code2, out2 = _run_cli(["tunnel", "route", "dns", name, hostname])
     st = status()
     if code2 != 0:
@@ -223,10 +246,21 @@ def setup_named(name, hostname):
                          f"Add a CNAME record at your DNS provider (DuckDNS etc.) for {hostname} pointing to {tid}.cfargotunnel.com, then Start tunnel.")
     return st
 
-def run_named():
+def run_named(port=None):
     global _proc, _mode
     s = db.get_settings()
     name = s.get("cloud_tunnel_name") or "jobpilot"
+    # Refresh ingress config so a tunnel created before this fix (or on a new
+    # port) still routes hostname -> local app instead of serving 503.
+    _host = ""
+    try:
+        from urllib.parse import urlparse as _up
+        _host = _up(s.get("cloud_url") or "").hostname or ""
+    except Exception:
+        pass
+    if _host:
+        try: _write_ingress_config(_host, s.get("cloud_tunnel_id") or "", port or 8765)
+        except Exception: pass
     with _lock:
         if _any_running():
             return {**status(), "already_running": True}
@@ -291,7 +325,7 @@ def ensure_persisted(port):
         def _restart():
             try:
                 if mode == "quick": start_quick(port)
-                else: run_named()
+                else: run_named(port)
             except Exception:
                 pass
         threading.Thread(target=_restart, daemon=True, name="tunnel-resume").start()

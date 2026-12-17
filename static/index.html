@@ -104,14 +104,14 @@
           <div class="grid3">
             <div class="field"><label>Target job titles</label><input class="inp" name="target_titles" placeholder="Accountant, Finance Officer"></div>
             <div class="field"><label>Industries</label><input class="inp" name="industries"></div>
-            <div class="field"><label>Preferred locations</label><input class="inp" name="locations_pref" placeholder="Nairobi, Remote"></div>
+            <div class="field"><label>Preferred locations</label><input class="inp" name="locations_pref" placeholder="Nairobi, Remote"><span class="hint">Restricted mode keeps only jobs whose listing location mentions one of these — e.g. “Nairobi, Kenya”, or just “Nairobi” for city-only.</span></div>
             <div class="field"><label>Work arrangement</label><select class="inp" name="remote_pref"><option>Remote or hybrid</option><option>Remote only</option><option>Any</option><option>On-site</option></select></div>
             <div class="field"><label>Minimum salary</label><input class="inp" name="min_salary" placeholder="e.g. 80000"></div>
             <div class="field"><label>Currency</label><input class="inp" name="currency" placeholder="KES / USD"></div>
             <div class="field"><label>Your country (for Local scope)</label><div class="countrywrap"><input class="inp" name="home_country" id="homeCountryInput" placeholder="Start typing — e.g. Kenya" autocomplete="off"><div class="countrydrop" id="homeCountryDrop" style="display:none"></div></div><span class="hint">From the open mledoze/countries places dataset (245 countries — type to search, click to select).</span></div>
             <div class="field"><label>Apply to</label><select class="inp" name="apply_scope">
-              <option value="all">All countries</option><option value="local">Local only — your country</option><option value="international">International only — outside your country</option></select>
-              <span class="hint">Local/International exclude the other side (worldwide-remote passes both). All = no filtering.</span></div>
+              <option value="all">All countries</option><option value="local">Local only — your country</option><option value="international">International only — outside your country</option><option value="restricted">Restricted — only my country/city (Preferred locations)</option></select>
+              <span class="hint">Restricted keeps only jobs listing your Preferred locations (country and/or city) — worldwide-remote without your place is excluded. Local/International exclude the other side (worldwide-remote passes both). All = no filtering.</span></div>
           </div>
           <div class="field mt"><label>Exclusions (keywords — jobs matching these are excluded)</label><input class="inp" name="exclusions" placeholder="e.g. cold calling, night shift"></div>
         </div>
@@ -123,7 +123,7 @@
     <section class="view" id="view-jobs">
       <div class="card" style="padding:14px;margin-bottom:16px">
         <div class="row-between">
-          <div><h3>Live job scan — matched to your CV</h3><p class="hint mt" id="scanStatusText">The agent fetches live openings from Remotive, RemoteOK and Arbeitnow, then scores every job against your CV/profile. Jobs scoring 55+ (Review and up) are shown here by default — good-enough matches are also prepared as drafts for your approval.</p></div>
+          <div><h3>Live job scan — matched to your CV</h3><p class="hint mt" id="scanStatusText">The agent fetches live openings from Remotive, RemoteOK, Arbeitnow and MyJobMag (Kenya), then scores every job against your CV/profile. Jobs scoring 55+ (Review and up) are shown here by default — good-enough matches are also prepared as drafts for your approval.</p></div>
           <button class="btn" id="scanJobsBtn">⟳ Scan for jobs matching my CV</button>
         </div>
         <div class="scanbar" id="scanBar"><i id="scanBarFill"></i></div>
@@ -132,7 +132,7 @@
       <div class="filters card" style="padding:14px">
         <div class="field"><label>Search</label><input class="inp" id="jobSearch" placeholder="Title, company, keyword…"></div>
         <div class="field"><label>Match band</label><select class="inp" id="jobBand"><option value="relevant" selected>Matches for my CV (55+)</option><option value="">All jobs (everything)</option><option>Strong match</option><option>Good match</option><option>Review</option><option>Below threshold</option></select></div>
-        <div class="field"><label>Source</label><select class="inp" id="jobSource"><option value="">All sources</option><option>Remotive</option><option>RemoteOK</option><option>Arbeitnow</option><option>Added by you</option></select></div>
+        <div class="field"><label>Source</label><select class="inp" id="jobSource"><option value="">All sources</option><option>Remotive</option><option>RemoteOK</option><option>Arbeitnow</option><option>MyJobMag</option><option>BrighterMonday</option><option>JobWebKenya</option><option>Company careers</option><option>Added by you</option></select></div>
         <div class="field"><label>Scope</label><select class="inp" id="jobScope"><option value="">All scopes</option><option value="local">Local (+ worldwide)</option><option value="international">International (+ worldwide)</option><option value="worldwide">Worldwide only</option></select></div>
         <label style="display:flex;gap:7px;align-items:center;font-size:13px;font-weight:600"><input type="checkbox" id="jobStrong"> Strong (85+) only</label>
         <button class="btn ghost sm" id="rescoreBtn">Rescore all</button>
@@ -199,7 +199,8 @@
             <div class="field"><label>Run agents for (minutes)</label><input class="inp" name="run_limit_minutes" type="number" min="0" placeholder="0"><span class="hint">0 = run until you pause. Otherwise agents auto-stop after this long.</span></div>
             <div class="field"><label>Push notifications</label><label style="display:flex;gap:8px;align-items:center;font-size:13.5px;padding:9px 0"><input type="checkbox" name="notifications" style="width:16px;height:16px"> Notify on completed scans, sends &amp; employer replies</label><span class="hint">In-app + Windows toast + browser notification, each with a Review button.</span></div>
           </div>
-          <div class="field mt"><label>Job sources (comma separated)</label><input class="inp" name="sources" placeholder="remotive, remoteok, arbeitnow"><span class="hint">Live public feeds — no API key needed.</span></div>
+          <div class="field mt"><label>Job sources (comma separated)</label><input class="inp" name="sources" placeholder="remotive, remoteok, arbeitnow, myjobmag, brightermonday, jobwebkenya, careers"><span class="hint">Live public feeds — no API key needed. MyJobMag, BrighterMonday and JobWebKenya add Kenyan listings (accountant/finance pages). LinkedIn blocks automated access, so Kenyan employers are covered via these boards that carry the same postings.</span></div>
+          <div class="field mt"><label>Company career pages to watch (one URL per line)</label><textarea class="inp" name="career_pages" rows="3" placeholder="https://example.com/careers&#10;Direct company career-search pages (e.g. found via Google) — job links are harvested from each page every scan."></textarea><span class="hint">Only public listing pages you found yourself; up to 5 pages are fetched per scan. Keep “careers” in Job sources above to enable this.</span></div>
           <div class="mt" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center"><button class="btn sm" type="submit">Save automation</button><button class="btn ghost sm" type="button" id="notifyTestBtn">Send test notification</button></div>
         </form>
         <form class="settings-group card" data-group="Email (SMTP)"><div class="row-between"><h3>Email sending (SMTP) — required to send</h3><span class="pill amber" id="smtpStatus">Not configured</span></div><p class="hint mb mt">Email setup is <b>mandatory before any application can be sent</b> — the Send button stays locked until host, port, From address and password are saved here. Stored only on this PC in the local SQLite database.</p>
@@ -384,7 +385,7 @@
         <div class="field"><label>Location (city, country) *</label><input class="inp" id="wLocation" placeholder="Nairobi, Kenya"></div>
         <div class="field"><label>Skills (comma separated) *</label><input class="inp" id="wSkills" placeholder="Excel, Python, Customer support"></div>
         <div class="field"><label>Target job titles *</label><input class="inp" id="wTargets" placeholder="Accountant, Finance Officer"></div>
-        <div class="field"><label>Apply to</label><select class="inp" id="wScope"><option value="all">All countries</option><option value="local">Local only — my country</option><option value="international">International only</option></select></div>
+        <div class="field"><label>Apply to</label><select class="inp" id="wScope"><option value="all">All countries</option><option value="local">Local only — my country</option><option value="international">International only</option><option value="restricted">Restricted — only my country/city in Preferred locations</option></select></div>
       </div>
       <div class="field mt"><label>Professional summary</label><textarea class="inp" id="wSummary" placeholder="2–4 sentences: what you do, strongest areas, years of experience"></textarea></div>
       <div class="grid2 mt">

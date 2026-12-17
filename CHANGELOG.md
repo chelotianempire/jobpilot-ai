@@ -1,5 +1,46 @@
 # Changelog
 
+## v1.1.5 — Restricted location mode + named-tunnel ingress fix
+
+### Highlights
+- **Restricted mode (My Profile → Apply to):** keep only jobs whose listing
+  location mentions your places — a country (Kenya), a city (Nairobi), or
+  both (“Nairobi, Kenya”) from Preferred locations. Non-matching, worldwide-
+  remote and unplaced listings are hard-excluded with the reason shown in the
+  match evidence. Put just a city for city-only restriction. (Local-only
+  remains the country-level mode where worldwide-remote passes.)
+- **MyJobMag (Kenya) job source:** live Kenyan listings (latest jobs plus
+  accountant / finance-officer title pages and the banking field) are fetched
+  every scan alongside Remotive/RemoteOK/Arbeitnow — so Restricted mode (and
+  Kenyan matching generally) has real local jobs to work with, not just
+  global remote boards. Listing pages only, per robots.txt.
+- **More local sources + company career watchlist:** BrighterMonday Kenya
+  (accounting/finance category + latest) and JobWebKenya (accounting
+  category, one request per scan to respect its crawl-delay) — plus a
+  **Company career pages** watchlist (Settings → Automation): paste direct
+  company career-search URLs (e.g. found via Google) and job links are
+  harvested from those pages every scan. LinkedIn blocks automated access,
+  so Kenyan employers are covered via these boards carrying the same posts.
+- **CV analysis actually understands the document:** the built-in parser now
+  reads real CV section headings (“CAREER PROFILE SUMMARY”, “KEY SKILLS AND
+  COMPETENCIES ACQUIRED”), takes the phone from the Tel: line (not the
+  P.O. Box code), and keeps full summary/experience text instead of
+  truncating at 500–600 chars. The AI Document Agent extracts summary,
+  certifications and availability too (previously impossible), with
+  generous field caps, a reasoning-proof JSON parser, and structured
+  role-list flattening. Matching now also derives years of experience from
+  CV date ranges (“Jul 2025–Jul 2026”, “Feb–Jun 2025”), not only explicit
+  “X years” statements. The built-in Gemini preset now points at
+  `gemini-3.5-flash-lite` and Groq at `openai/gpt-oss-20b` (older model IDs
+  were retired by both providers), and AI requests now always send an
+  identifying User-Agent (Python's default is bot-flagged by Groq/Cloudflare
+  with HTTP 403 before auth is even checked).
+- **Named Cloudflare tunnels now actually route:** setup/start writes
+  `~/.cloudflared/config.yml` ingress (hostname → local app). Previously
+  `tunnel create` + `route dns` without ingress rules made every request to
+  the hostname fail with 503. Windows credential paths use forward slashes
+  (YAML `\U` escape trap).
+
 ## v1.1.4 — Live CV-matched job scan
 
 ### Highlights

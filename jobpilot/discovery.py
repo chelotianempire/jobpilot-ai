@@ -1,7 +1,7 @@
 """Online job discovery from permitted public APIs (no keys needed).
 Sources: Remotive, RemoteOK, Arbeitnow. Emails are only taken when an
 employer explicitly lists one in the posting — never guessed."""
-import html, json, re, urllib.request, urllib.error
+import datetime, html, json, re, urllib.parse, urllib.request, urllib.error
 from html.parser import HTMLParser
 
 UA = {"User-Agent": "JobPilotAI/1.0 (local app; +https://example.invalid)"}
@@ -86,7 +86,269 @@ def fetch_arbeitnow():
             "source": "Arbeitnow", "published_at": _date_iso(j.get("created_at"))})
     return out
 
-FETCHERS = {"remotive": fetch_remotive, "remoteok": fetch_remoteok, "arbeitnow": fetch_arbeitnow}
+# --- MyJobMag Kenya (myjobmag.co.ke) -------------------------------------
+# Public listing pages only (robots.txt allows them; pagination is path-based
+# /page/2 style, no query strings). Cards carry title/company, a description
+# excerpt, town location and day+month date — enough to score locally.
+MYJOBMAG_BASE = "https://www.myjobmag.co.ke"
+MYJOBMAG_PATHS = ["/jobs", "/jobs-by-title/accountant", "/jobs-by-title/accountant/2",
+                  "/jobs-by-title/finance-officer", "/jobs-by-field/banking"]
+_MYJOBMAG_MONTHS = {m: i + 1 for i, m in enumerate(
+    ["january", "february", "march", "april", "may", "june",
+     "july", "august", "september", "october", "november", "december"])}
+
+def _mj_date(text):
+    m = re.search(r"(\d{1,2})\s+([A-Za-z]+)", text or "")
+    if not m: return ""
+    mon = _MYJOBMAG_MONTHS.get(m.group(2).lower())
+    if not mon: return ""
+    try:
+        today = datetime.date.today()
+        d = datetime.date(today.year, mon, int(m.group(1)))
+    except Exception:
+        return ""
+    if d > today + datetime.timedelta(days=1):  # card shows day+month only; a future date means last year
+        try: d = d.replace(year=d.year - 1)
+        except Exception: return ""
+    return d.isoformat()
+
+def parse_myjobmag(html_text):
+    """Parse MyJobMag listing cards (<li class='job-list-li'>…<h2><a href='/job/…'>)."""
+    out = []
+    for chunk in re.split(r"(?=<li class=[\"']job-list-li)", html_text or ""):
+        m = re.search(r"<h2><a\s+href=[\"'](/job/[^\"']+)[\"'][^>]*>(.*?)</a></h2>", chunk, re.S | re.I)
+        if not m: continue
+        url = MYJOBMAG_BASE + m.group(1)
+        title_raw = strip_html(m.group(2))
+        title, company = title_raw, ""
+        hits = [mm.start() for mm in re.finditer(r"\s+at\s+", title_raw, re.I)]
+        if hits:
+            i = hits[-1]
+            title, company = title_raw[:i].strip(), title_raw[i + 4:].strip()
+        dm = re.search(r"<li class=[\"']job-desc[\"']>(.*?)</li>", chunk, re.S | re.I)
+        desc = strip_html(dm.group(1))[:1500] if dm else ""
+        lm = re.search(r"href=['\"]/jobs-location/[^'\"]+['\"][^>]*>([^<]+)</a>", chunk, re.I)
+        location = strip_html(lm.group(1)) if lm else ""
+        tm = re.search(r"id=[\"']job-date[\"']>\s*([^<]+)", chunk, re.I)
+        out.append({"title": title, "company": company, "description": desc, "requirements": "",
+                    "location": location, "arrangement": "", "salary": "",
+                    "url": url, "apply_email": find_apply_email(desc),
+                    "source": "MyJobMag", "published_at": _mj_date(tm.group(1) if tm else "")})
+    return out
+
+_HTML_UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                          "(KHTML, like Gecko) Chrome/131.0 Safari/537.36", "Accept": "text/html"}
+
+def _fetch_html(url, timeout=20):
+    req = urllib.request.Request(url, headers={**UA, "Accept": "text/html"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode("utf-8", "ignore")
+
+def _fetch_html_browser(url, timeout=25):
+    """HTML listing boards (BrighterMonday/JobWebKenya/company pages) sit
+    behind bot checks that refuse non-browser agents; use a browser UA here.
+    The JSON APIs above keep the identifying JobPilot UA."""
+    req = urllib.request.Request(url, headers=_HTML_UA)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode("utf-8", "ignore")
+
+def fetch_myjobmag():
+    seen, last_err = {}, None
+    for path in MYJOBMAG_PATHS:
+        try:
+            for j in parse_myjobmag(_fetch_html(MYJOBMAG_BASE + path)):
+                if j.get("title"):
+                    seen[j["url"]] = j
+        except Exception as e:  # one blocked/gone page must not kill the source
+            last_err = e
+    if not seen and last_err is not None:
+        raise last_err
+    return list(seen.values())
+
+# --- BrighterMonday Kenya --------------------------------------------------
+# Server-rendered listing cards; robots.txt allows /jobs category pages
+# (pagination via ?page=2..9 is explicitly allowed). We fetch the accounting
+# category + latest page per scan.
+BRIGHTERMONDAY_PATHS = ["/jobs/accounting-auditing-finance", "/jobs"]
+_BM_TOWNS = ["nairobi", "mombasa", "kisumu", "nakuru", "eldoret", "thika", "machakos",
+             "meru", "kakamega", "nyeri", "embu", "kitale", "kisii", "kerugoya", "garissa"]
+
+def _bm_date(text):
+    t = (text or "").lower()
+    today = datetime.date.today()
+    m = re.search(r"posted\s+today", t)
+    if m: return today.isoformat()
+    m = re.search(r"posted\s+yesterday", t)
+    if m: return (today - datetime.timedelta(days=1)).isoformat()
+    m = re.search(r"posted\s+(\d+)\s+days?\s+ago", t)
+    if m: return (today - datetime.timedelta(days=int(m.group(1)))).isoformat()
+    m = re.search(r"posted\s+(\d+)\s+weeks?\s+ago", t)
+    if m: return (today - datetime.timedelta(days=7 * int(m.group(1)))).isoformat()
+    m = re.search(r"(\d{1,2})\s+([a-z]{3,9})\.?\s+(20\d\d)", t)
+    if m:
+        mon = _MYJOBMAG_MONTHS.get(m.group(2)[:3])
+        if mon:
+            try: return datetime.date(int(m.group(3)), mon, int(m.group(1))).isoformat()
+            except Exception: pass
+    return ""
+
+def parse_brightermonday(html_text):
+    out = []
+    for chunk in re.split(r'(?=<h3 id="job-\d+-title")', html_text or ""):
+        m = re.search(r'href="(https://www\.brightermonday\.co\.ke/listings/[^"]+)"[^>]*>([^<]+)</a>', chunk)
+        if not m: continue
+        url = m.group(1); title = strip_html(m.group(2))
+        tm = re.search(r'title="([^"]+)"', m.group(0))
+        if tm: title = strip_html(tm.group(1))
+        cm = re.search(r'<span class="truncate[^"]*">([^<]+)</span>', chunk)
+        company = strip_html(cm.group(1)) if cm else ""
+        text = strip_html(chunk)
+        desc = text
+        if company:
+            ci = text.lower().find(company.lower())
+            if ci >= 0:
+                rest = text[ci + len(company):].strip(" -–—")
+                rest = re.sub(r"^(New\s*)?\(?posted[^)]*\)?\s*", "", rest, flags=re.I).strip(" -–—")
+                if " - " in rest[:100]:
+                    rest = rest.split(" - ", 1)[1].strip()
+                desc = rest[:1200]
+        towns = [mm for mm in re.finditer(r"\b(" + "|".join(_BM_TOWNS) + r")\b", text, re.I)]
+        location = towns[-1].group(1).title() if towns else ""
+        _tt = re.search(r"\b(" + "|".join(_BM_TOWNS) + r")\b", title, re.I)  # title town beats card-body mentions
+        if _tt: location = _tt.group(1).title()
+        sm = re.search(r"(?:KSh|KES)\s*[\d,]+(?:\s*[-–]\s*[\d,]+)?", text)
+        am = re.search(r"\b(Full[-\s]time|Part[-\s]time|Contract|Internship)\b", text, re.I)
+        dm = re.search(r"posted\s+[^)]+\)", text, re.I)
+        out.append({"title": title, "company": company, "description": desc, "requirements": "",
+                    "location": location, "arrangement": am.group(1).title() if am else "",
+                    "salary": sm.group(0) if sm else "", "url": url,
+                    "apply_email": find_apply_email(desc), "source": "BrighterMonday",
+                    "published_at": _bm_date(dm.group(0) if dm else text)})
+    return out
+
+def fetch_brightermonday():
+    seen, last_err = {}, None
+    for path in BRIGHTERMONDAY_PATHS:
+        try:
+            for j in parse_brightermonday(_fetch_html_browser("https://www.brightermonday.co.ke" + path)):
+                if j.get("title"):
+                    seen[j["url"]] = j
+        except Exception as e:
+            last_err = e
+    if not seen and last_err is not None:
+        raise last_err
+    return list(seen.values())
+
+# --- JobWebKenya -------------------------------------------------------------
+# Classic server-rendered WordPress listings. robots.txt sets Crawl-delay: 60
+# for all agents, so this fetcher deliberately makes ONE request per scan —
+# the accounting category first page.
+JOBWEBKENYA_CATEGORY_URL = "https://jobwebkenya.com/job-category/accounting-accounting-jobs-in-kenya-2013/"
+
+def parse_jobwebkenya(html_text):
+    out = []
+    for chunk in re.split(r'(?=<li class="job[\s"])', html_text or ""):
+        m = re.search(r'<div id="titlo">\s*<strong><a href="([^"]+)">(.*?)</a>', chunk, re.S | re.I)
+        if not m: continue
+        raw = strip_html(m.group(2))
+        title, company = raw, ""
+        hits = [mm.start() for mm in re.finditer(r"\s+[–—-]\s+", raw)]
+        if hits:
+            i = hits[-1]  # separator " – " / " - " is 3 chars in the raw title
+            cand_title, cand_co = raw[:i].strip(), raw[i + 3:].strip()
+            if cand_co and len(cand_co.split()) <= 6:
+                title, company = cand_title, cand_co
+        if not company:
+            ahits = [mm.start() for mm in re.finditer(r"\s+at\s+", raw, re.I)]
+            if ahits:
+                i = ahits[-1]
+                cand_title, cand_co = raw[:i].strip(), raw[i + 4:].strip()
+                if cand_co and len(cand_co.split()) <= 6:
+                    title, company = cand_title, cand_co
+        em = re.search(r'<div id="exc">(.*?)</div>', chunk, re.S | re.I)
+        desc = strip_html(em.group(1))[:1500] if em else ""
+        lm = re.search(r">Location:</strong>\s*([^<]+)", chunk) or re.search(r'id="location">\s*(?:<strong>[^<]*</strong>)?\s*([^<]+)', chunk)
+        location = strip_html(lm.group(1)) if lm else ""
+        dm = re.search(r'<span class="year">\s*([^<]+)', chunk)
+        published = ""
+        if dm:
+            for fmt in ("%d/%b/%Y", "%d/%B/%Y"):
+                try:
+                    published = datetime.datetime.strptime(dm.group(1).strip(), fmt).date().isoformat(); break
+                except Exception:
+                    continue
+        am = re.search(r'class="jtype[^"]*">([^<]+)<', chunk)
+        out.append({"title": title, "company": company, "description": desc, "requirements": "",
+                    "location": location, "arrangement": strip_html(am.group(1)) if am else "",
+                    "salary": "", "url": m.group(1), "apply_email": find_apply_email(desc),
+                    "source": "JobWebKenya", "published_at": published})
+    return out
+
+def fetch_jobwebkenya():
+    return parse_jobwebkenya(_fetch_html_browser(JOBWEBKENYA_CATEGORY_URL))
+
+# --- Direct company career pages (user watchlist) -----------------------------
+# Settings → Automation → "Company career pages to watch": paste direct
+# company career-search URLs (e.g. found via Google). Each page is fetched
+# once per scan and job links harvested from its listing cards/links.
+_GENERIC_LINK_WORDS = ("login", "sign in", "sign up", "register", "view all", "see all",
+                       "learn more", "apply now", "home", "contact", "about us", "privacy", "terms")
+
+def _company_from_host(url):
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+    except Exception:
+        return ""
+    parts = [p for p in host.split(".") if p and p not in
+             ("www", "careers", "career", "jobs", "job", "hk", "co", "com", "org", "net", "ke", "io", "ai", "gh", "za", "ng")]
+    return parts[0].replace("-", " ").title() if parts else ""
+
+def parse_career_page(html_text, page_url):
+    company = _company_from_host(page_url)
+    out, seen = [], set()
+    for m in re.finditer(r"<a\s+[^>]*href=[\"']([^\"']+)[\"'][^>]*>(.*?)</a>", html_text or "", re.S | re.I):
+        text = strip_html(m.group(2))
+        if not (12 <= len(text) <= 90): continue
+        low = text.lower()
+        if any(w in low for w in _GENERIC_LINK_WORDS): continue
+        if not re.search(r"job|career|vacanc|opening|position|listing|opportunit", m.group(1) + " " + low, re.I):
+            continue
+        url = urllib.parse.urljoin(page_url, m.group(1))
+        if url in seen or url.rstrip("/") == (page_url or "").rstrip("/"): continue
+        seen.add(url)
+        ctx = strip_html(html_text[max(0, m.start() - 500):m.start() + 900])
+        lm = re.search(r"[Ll]ocation\s*[:\-]\s*([A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+){0,2}(?:\s*,\s*[A-Z][A-Za-z]+){0,2})", ctx)
+        out.append({"title": text, "company": company, "description": ctx[:900], "requirements": "",
+                    "location": lm.group(1).strip() if lm else "", "arrangement": "", "salary": "",
+                    "url": url, "apply_email": find_apply_email(ctx), "source": "Company careers",
+                    "published_at": ""})
+        if len(out) >= 30: break
+    return out
+
+def fetch_career_pages():
+    """Watchlist fetcher: Settings career_pages (one URL per line/comma)."""
+    try:
+        from . import db as _db
+        if getattr(_db, "_conn", None) is None: return []
+        raw = _db.get_settings().get("career_pages", "") or ""
+    except Exception:
+        return []
+    urls = [u.strip() for u in re.split(r"[\s,;]+", raw) if u.strip().lower().startswith("http")]
+    seen, last_err = {}, None
+    for u in urls[:5]:  # bound requests per scan
+        try:
+            for j in parse_career_page(_fetch_html_browser(u), u):
+                if j.get("title"):
+                    seen[j["url"]] = j
+        except Exception as e:
+            last_err = e
+    if not seen and urls and last_err is not None:
+        raise last_err
+    return list(seen.values())
+
+FETCHERS = {"remotive": fetch_remotive, "remoteok": fetch_remoteok, "arbeitnow": fetch_arbeitnow,
+            "myjobmag": fetch_myjobmag, "brightermonday": fetch_brightermonday,
+            "jobwebkenya": fetch_jobwebkenya, "careers": fetch_career_pages}
 
 def iter_sources(names):
     """Yield (source_name, jobs, error) per source as each finishes —

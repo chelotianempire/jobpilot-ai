@@ -66,7 +66,7 @@ def agent_status():
         return "Local rules (add a model in Settings)"
     imap_on = bool(s.get("imap_host") and s.get("imap_user") and s.get("imap_pass"))
     workers = [
-        {"name": "Discovery Agent", "task": "Fetch live jobs (Remotive/RemoteOK/Arbeitnow)", "engine": "Local + online APIs",
+        {"name": "Discovery Agent", "task": "Fetch live jobs (Remotive/RemoteOK/Arbeitnow/MyJobMag Kenya)", "engine": "Local + online APIs",
          "status": "running" if AGENT.scanning else ("idle" if AGENT.enabled() else "paused")},
         {"name": "Matching Agent", "task": "Score jobs vs your profile + Local/International scope", "engine": ex("matching"),
          "status": "running" if AGENT.scanning else "idle"},
@@ -424,7 +424,7 @@ class Handler(BaseHTTPRequestHandler):
             # keys) are NOT clearable this way; they use their clear_* flags.
             _clearable = ("smtp_host","smtp_user","smtp_from","imap_host","imap_user",
                           "ai_base_url","cloud_url","update_manifest_url",
-                          "update_local_installer","tesseract_cmd","form_browser_path")
+                          "update_local_installer","tesseract_cmd","form_browser_path","career_pages")
             patch = {k: v for k, v in (body or {}).items() if v not in (None, "") or k in _clearable}
             for k in _clearable:
                 if k in (body or {}): patch[k] = body[k]
@@ -715,10 +715,10 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e: return self._err(str(e)[:500])
             return self._ok(cf_mod.start_login())
         if path == "/api/cloud/named/setup":
-            try: return self._ok(cf_mod.setup_named((body or {}).get("name"), (body or {}).get("hostname")))
+            try: return self._ok(cf_mod.setup_named((body or {}).get("name"), (body or {}).get("hostname"), self.server.server_address[1]))
             except Exception as e: return self._err(str(e)[:500])
         if path == "/api/cloud/named/run":
-            try: return self._ok(cf_mod.run_named())
+            try: return self._ok(cf_mod.run_named(self.server.server_address[1]))
             except Exception as e: return self._err(str(e)[:500])
         if path == "/api/cloud/quick/start":
             try: return self._ok(cf_mod.start_quick(self.server.server_address[1]))

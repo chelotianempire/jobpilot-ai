@@ -63,6 +63,23 @@ assert score_job(ke_intl, intl_job)["recommendation"] != "exclude"
 allp = dict(profile, home_country="Kenya", apply_scope="all")
 assert score_job(allp, intl_job)["recommendation"] != "exclude"
 
+# Restricted mode: only listings naming the user's country/city survive —
+# worldwide-remote and unplaced listings are excluded (unlike Local mode)
+restricted = dict(profile, home_country="Kenya", apply_scope="restricted", locations_pref="Nairobi, Kenya")
+assert score_job(restricted, loc_job)["recommendation"] != "exclude"          # Nairobi, Kenya listed
+assert score_job(restricted, dict(job, location="Kenya (Remote)"))["recommendation"] != "exclude"  # country token
+assert score_job(restricted, intl_job)["recommendation"] == "exclude"         # London
+assert score_job(restricted, job)["recommendation"] == "exclude"              # plain "Remote" (worldwide) — no place
+city_only = dict(profile, home_country="Kenya", apply_scope="restricted", locations_pref="Nairobi")
+assert score_job(city_only, loc_job)["recommendation"] != "exclude"           # city listed
+assert score_job(city_only, dict(job, location="Mombasa, Kenya"))["recommendation"] == "exclude"  # wrong city, country alone not enough
+no_places = dict(profile, home_country="Kenya", apply_scope="restricted", locations_pref="")
+assert score_job(no_places, loc_job)["recommendation"] != "exclude"           # falls back to home country
+from jobpilot.matching import _years as _yrs
+assert _yrs("over 1+ year in accounts payable") == 1
+assert _yrs("Treasury Accountant (Jul 2025-Jul 2026), Accounts Assistant (Feb-Jun 2025)") == 1.3  # 12 + 4 months
+assert _yrs("no dates or years stated") is None
+
 bad = dict(job, title="Accountant", description="Excel role, salary $1,000", salary="$1,000")
 r2 = score_job(profile, bad)
 assert r2["score"] < 70, r2  # salary hard constraint caps it
@@ -70,6 +87,67 @@ assert r2["score"] < 70, r2  # salary hard constraint caps it
 assert find_apply_email("Please send your CV to careers@acme.com to apply") == "careers@acme.com"
 assert find_apply_email("Contact noreply@acme.com or visit our site") == ""
 assert strip_html("<p>Hello <b>World</b></p>") == "Hello World"
+
+# MyJobMag parser: real listing-card structure (title at Company, excerpt,
+# town location link, day+month date) + fetcher dedupe/fault tolerance
+from jobpilot import discovery as _disc
+_mj_html = """
+<ul class="job-list">
+ <li class="job-list-li"><ul>
+  <li class="job-info"><ul>
+   <li class="mag-b"><h2><a href="/job/accountant-adept-systems-4">Accountant at Adept Systems</a></h2></li>
+   <li class="job-desc">The Accountant will maintain financial records and reconciliations.</li>
+   <li class="job-item"><ul><li id="job-date">17 December <span><a href='/jobs-location/thika'>Thika</a></span></li></ul></li>
+  </ul></li></ul></li>
+ <li class="job-list-li job-featured"><ul>
+  <li class="job-info"><ul>
+   <li class="mag-b"><h2><a href="/job/senior-accountant-britam">Senior Accountant at Britam</a></h2></li>
+   <li class="job-desc">Lead payables and statutory reporting.</li>
+   <li class="job-item"><ul><li id="job-date">3 January <span><a href="/jobs-location/nairobi">Nairobi</a></span></li></ul></li>
+  </ul></li></ul></li>
+</ul>"""
+_mj = _disc.parse_myjobmag(_mj_html)
+assert len(_mj) == 2, _mj
+assert _mj[0]["title"] == "Accountant" and _mj[0]["company"] == "Adept Systems", _mj[0]
+assert _mj[0]["url"] == "https://www.myjobmag.co.ke/job/accountant-adept-systems-4" and _mj[0]["source"] == "MyJobMag"
+assert _mj[0]["location"] == "Thika" and _mj[0]["published_at"].endswith("-12-17"), _mj[0]
+assert _mj[1]["location"] == "Nairobi" and "reconciliations" in _mj[0]["description"]
+_orig_mj_fetch = _disc._fetch_html
+_disc._fetch_html = lambda url, timeout=20: (_mj_html if "accountant" in url else (_ for _ in ()).throw(OSError("blocked")))
+try:
+    _mj_all = _disc.fetch_myjobmag()
+    assert len(_mj_all) == 2, _mj_all  # deduped across pages; failing pages tolerated
+finally:
+    _disc._fetch_html = _orig_mj_fetch
+
+# BrighterMonday / JobWebKenya / company-career parsers (observed card markup)
+_bm_html = """
+<h3 id="job-1206226-title"><a href="https://www.brightermonday.co.ke/listings/rental-property-accountant-9k95jw" title="Rental Property Accountant">Rental Property Accountant</a></h3>
+<p><span class="truncate text-text-secondary">Hebatullah Bros LTD</span></p>
+<div>New (posted Today) Accounting, auditing &amp; finance - The Rental Property Accountant manages rental accounts and reconciliations. Nairobi KSh 80,000</div>"""
+_bm = _disc.parse_brightermonday(_bm_html)
+assert len(_bm) == 1 and _bm[0]["title"] == "Rental Property Accountant" and _bm[0]["company"] == "Hebatullah Bros LTD", _bm
+assert _bm[0]["location"] == "Nairobi" and _bm[0]["salary"] == "KSh 80,000" and "Rental Property Accountant manages" in _bm[0]["description"], _bm
+import datetime as _dtmod
+assert _bm[0]["published_at"] == _dtmod.date.today().isoformat(), _bm
+_jwk_html = """
+<li class="job job-featured"><div id="titlo"><strong><a href="https://jobwebkenya.com/jobs/accountant-acme/">Accountant – Acme Ltd</a></strong></div>
+<div id="type-tag"><span class="jtype full-time">Full-Time</span></div>
+<div id="exc">Acme needs an accountant for payables and reconciliations.</div>
+<div id="location"><strong>Location:</strong> Kenya </div>
+<div id="date"><span class="year"> 16/Dec/2026</span></div></li>"""
+_jwk = _disc.parse_jobwebkenya(_jwk_html)
+assert len(_jwk) == 1 and _jwk[0]["title"] == "Accountant" and _jwk[0]["company"] == "Acme Ltd", _jwk
+assert _jwk[0]["location"] == "Kenya" and _jwk[0]["published_at"] == "2026-12-16" and _jwk[0]["arrangement"] == "Full-Time", _jwk
+_cp_html = """
+<html><head><title>Careers at Example Bank</title></head><body><ul>
+<li><a href="/careers/login">Login to portal</a></li>
+<li><a href="/jobs/treasury-accountant-123">Treasury Accountant - Nairobi office</a> Location: Nairobi, Kenya</li>
+<li><a href="https://example.com/vacancies/payables-officer">Payables Officer vacancy</a></li>
+</ul></body></html>"""
+_cp = _disc.parse_career_page(_cp_html, "https://example.com/careers")
+assert [j["title"] for j in _cp] == ["Treasury Accountant - Nairobi office", "Payables Officer vacancy"], _cp
+assert _cp[0]["company"] == "Example" and _cp[0]["location"] == "Nairobi, Kenya", _cp
 
 gen = generate(profile, job, ["Jane_CV.pdf"])
 assert "Jane Doe" in gen["subject"] and "Accountant" in gen["body"]
@@ -100,6 +178,19 @@ assert "PMP" in s2.get("certifications",""), s2
 assert "Swahili" in s2.get("languages",""), s2
 assert s2.get("location") == "Nairobi, Kenya", s2
 
+# real-world CV headers + PO BOX vs labelled phone (the executive-summary bug)
+cv3 = ("CHELOTI AMOS\nP.O BOX 57186-00200, Nairobi\nTel: +254740791003\ncheloti@example.com\n\n"
+       "CAREER PROFILE SUMMARY\nTreasury Accountant with experience in treasury operations and reconciliations.\n\n"
+       "EDUCATION BACKGROUND\nBCom Finance, University, 2022\n\n"
+       "KEY SKILLS AND COMPETENCIES ACQUIRED\nAccounts Payable – Processing supplier invoices and reconciling ledgers\nPayments Processing – Executing weekly payments\n\n"
+       "WORK HISTORY\nTreasury Accountant\nFargo Group Kenya: July 2025 to July 2026\nManaged cash balances and bank reconciliations.\n\n"
+       "TRAINING UNDERTAKEN\nExcel spreadsheet course")
+s3 = suggest_profile_fields(cv3)
+assert s3.get("phone") == "+254740791003", s3
+assert "Treasury Accountant with experience" in s3.get("summary", ""), s3
+assert "Accounts Payable" in s3.get("skills", "") and "Payments Processing" in s3.get("skills", ""), s3
+assert "Managed cash balances" in s3.get("experience", "") and "Excel spreadsheet course" not in s3.get("experience", ""), s3
+
 # dedupe / duplicate-application safety at DB level
 jid, is_new = db.upsert_job({"title":"Accountant","company":"Acme","url":"https://example.com/j/1?utm_source=x","source":"Remotive"})
 jid2, is_new2 = db.upsert_job({"title":"Accountant","company":"Acme","url":"https://example.com/j/1","source":"Remotive"})
@@ -119,6 +210,9 @@ assert not llm.configured({})
 assert llm._parse_json_obj('```json {"body":"hi"} ```') == {"body": "hi"}
 assert llm._parse_json_obj('prefix {"a":1} suffix') == {"a": 1}
 assert llm._parse_json_obj("not json") is None
+assert llm._parse_json_obj('thinking {not json} then {"a": 5}') == {"a": 5}  # reasoning prose before JSON
+assert llm._parse_json_obj('draft {"a": 1} final answer {"a": 2}') == {"a": 2}  # last parseable span wins
+assert llm._parse_json_obj('{"a": "} not the end"}') == {"a": "} not the end"}  # braces inside strings
 
 # automatic delegation to available models (user only adds models)
 from jobpilot import places as places_mod
@@ -210,6 +304,12 @@ if not cf_mod.logged_in():
     try:
         cf_mod.setup_named("jobpilot", "jobpilot.example.com"); assert False, "expected RuntimeError"
     except RuntimeError: pass
+# ingress config: a named tunnel without these rules serves 503 to everything
+_cfg_path = cf_mod._write_ingress_config("jobpilot.example.com", "tid-123", 8765, directory=tmp / "cfhome")
+_cfg_text = Path(_cfg_path).read_text(encoding="utf-8")
+assert "hostname: jobpilot.example.com" in _cfg_text and "http://127.0.0.1:8765" in _cfg_text, _cfg_text
+assert "http_status:404" in _cfg_text and "tunnel: tid-123" in _cfg_text and "tid-123.json" in _cfg_text, _cfg_text
+assert "\\" not in _cfg_text.split("credentials-file:")[1].splitlines()[0], _cfg_text  # no YAML escape traps on Windows paths
 
 # single-instance lock (no second server PID when one is alive)
 import importlib.util as _ilu, subprocess as _sp
@@ -394,6 +494,36 @@ try:
         llm.chat_auto(_or_pool, "generation", "s", "u"); assert False, "expected RuntimeError on empty reply"
     except RuntimeError as _e:
         assert "empty reply" in str(_e), _e
+finally:
+    llm.urllib.request.urlopen = _orig_uopen
+
+# Document Agent extraction: long fields survive (no 400-char truncation),
+# summary/certifications are allowed keys, token budget is generous
+_llm_seen = {}
+def _cap_urlopen(req, timeout=0):
+    _llm_seen.update(json.loads(req.data.decode()))
+    _payload = {"summary": "S" * 2000, "experience": "Treasury Accountant, Fargo (July 2025 - July 2026): treasury operations.",
+                "phone": "+254740791003", "skills": "SAP ECC, QuickBooks, Excel", "certifications": "CPA"}
+    return _FakeHTTP({"choices": [{"message": {"content": json.dumps(_payload)}}]})
+llm.urllib.request.urlopen = _cap_urlopen
+try:
+    _ext = llm.extract_profile(_or_pool, "CHELOTI AMOS Tel: +254740791003 Treasury Accountant July 2025 - July 2026")
+    assert _ext and len(_ext["summary"]) == 1600 and "July 2025 - July 2026" in _ext["experience"], _ext
+    assert _ext["phone"] == "+254740791003" and _ext["certifications"] == "CPA", _ext
+    assert _llm_seen.get("max_tokens") == 1200, _llm_seen
+finally:
+    llm.urllib.request.urlopen = _orig_uopen  # noqa: F821 (restores the OpenRouter block's original)
+# structured-list experience from a model flattens to readable dated text
+def _cap2_urlopen(req, timeout=0):
+    return _FakeHTTP({"choices": [{"message": {"content": json.dumps(
+        {"experience": [{"job_title": "Treasury Accountant", "employer": "Fargo",
+                         "dates": "July 2025 - July 2026", "duties": ["treasury operations", "reconciliations"]}],
+         "skills": ["SAP ECC", "Excel"]})}}]})
+llm.urllib.request.urlopen = _cap2_urlopen
+try:
+    _ext2 = llm.extract_profile(_or_pool, "CV text")
+    assert "Treasury Accountant" in _ext2["experience"] and "July 2025 - July 2026" in _ext2["experience"], _ext2
+    assert "job_title" not in _ext2["experience"] and _ext2["skills"] == "SAP ECC, Excel", _ext2
 finally:
     llm.urllib.request.urlopen = _orig_uopen
 
@@ -601,5 +731,25 @@ try:
 finally:
     _mailer.imaplib.IMAP4_SSL = _orig_imap
 assert _search_seen and _re.fullmatch(r"\(SINCE \d{2}-[A-Z][a-z]{2}-\d{4}\)", _search_seen[0]), _search_seen
+
+# Scan workers must (re)score already-applied jobs too: after a profile/scope
+# change their match must flip to excluded instead of staying stale forever.
+_job_row = db.row("SELECT * FROM jobs WHERE id=?", (jid,))
+assert _job_row and app1["id"]
+def _fake_fetch_applied():
+    return [{k: _job_row.get(k, "") for k in ("title", "company", "description", "requirements",
+            "location", "arrangement", "salary", "url", "apply_email", "source", "published_at")}]
+_orig_fetcher = _agent_mod.discovery.FETCHERS["remotive"]
+_agent_mod.discovery.FETCHERS["remotive"] = _fake_fetch_applied
+db.set_settings({"sources": "remotive", "automation_mode": "hybrid"})
+db.update_profile({"apply_scope": "restricted", "locations_pref": "Nowhereville"})
+try:
+    _agent_mod.AGENT.scan_once("test-rescore-applied")
+finally:
+    _agent_mod.discovery.FETCHERS["remotive"] = _orig_fetcher
+    db.update_profile({"apply_scope": "all", "locations_pref": "Nairobi, Remote"})
+_m = db.row("SELECT * FROM matches WHERE job_id=?", (jid,))
+assert _m["recommendation"] == "exclude" and _m["band"] == "Below threshold", _m
+assert db.row("SELECT COUNT(*) c FROM applications WHERE job_id=?", (jid,))["c"] == 1  # no duplicate draft
 
 print("ALL CORE TESTS PASSED")

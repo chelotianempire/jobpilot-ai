@@ -195,6 +195,36 @@ try:
         cloudsync._gh_request = _orig_gh2
         cloudsync._sched_cache.update(at=0.0, state="unknown")
 
+    # --- cloud review band (55-69) sends at threshold 55; locally only drafts ----
+    from jobpilot import agent as agent_mod
+    db.update_profile({"full_name": "Test User", "email": "t@example.com", "skills": "Excel, QuickBooks, Accounting",
+                       "target_titles": "Accountant", "home_country": "Kenya", "apply_scope": "all"})
+    db.set_settings({"match_threshold": "55", "automation_mode": "hybrid"})
+    _jid, _ = db.upsert_job({"title": "Accountant", "company": "Acme", "description": "accountant role excel",
+                             "url": "https://example.com/review-job", "apply_email": "hr@acme.com", "source": "test"})
+    _calls = []
+    _orig_score, _orig_prep, _orig_gate = agent_mod.score_job, agent_mod.prepare_application, agent_mod._cloud_requirements_met
+    agent_mod.score_job = lambda profile, job: {"score": 60, "band": "Review", "recommendation": "review",
+                                                "explanation": [], "missing": []}
+    agent_mod.prepare_application = lambda job_id, profile, auto_approve=False: (
+        _calls.append(bool(auto_approve)), {"id": "app-test", "method": "email", "status": "Prepared"})[1]
+    agent_mod._cloud_requirements_met = lambda job, res, profile: (True, [])
+    _AG.enqueue_send = lambda app_id: None
+    _orig_cloud_env = os.environ.get("JOBPILOT_CLOUD")
+    try:
+        os.environ["JOBPILOT_CLOUD"] = "1"
+        _res = _AG._score_and_maybe_apply(_jid, db.get_profile(), db.get_settings())
+        assert _calls == [True] and ( _res or {}).get("_app"), (_calls, _res)
+        _calls.clear()
+        os.environ.pop("JOBPILOT_CLOUD", None)
+        _res = _AG._score_and_maybe_apply(_jid, db.get_profile(), db.get_settings())
+        assert _calls == [False], f"local review band must stay a draft: {_calls}"
+    finally:
+        agent_mod.score_job, agent_mod.prepare_application, agent_mod._cloud_requirements_met = _orig_score, _orig_prep, _orig_gate
+        del _AG.__dict__["enqueue_send"]
+        if _orig_cloud_env is None: os.environ.pop("JOBPILOT_CLOUD", None)
+        else: os.environ["JOBPILOT_CLOUD"] = _orig_cloud_env
+
     print("ALL REMOTE TESTS PASSED")
 finally:
     _set_host(_orig_host)

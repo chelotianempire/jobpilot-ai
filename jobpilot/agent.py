@@ -505,7 +505,10 @@ class Agent:
         #  approval = never self-approve; drafts wait for the user's Approve button
         #  hybrid   = auto-approve (+queue send) at 85+ eligible
         #  auto     = auto-approve (+queue send) at your threshold when eligible
-        eligible = res["recommendation"] == "eligible"
+        # Cloud mode also sends the review band (55-69, no hard fail) when the
+        # user's threshold is lowered into it — the strict requirements gate
+        # below still decides. Locally, review jobs only become drafts.
+        eligible = res["recommendation"] == "eligible" or (cloud and res["recommendation"] == "review")
         auto_approve = bool(eligible and (
             (mode == "hybrid" and res["score"] >= max(threshold, 85)) or
             (mode == "auto" and res["score"] >= threshold)))

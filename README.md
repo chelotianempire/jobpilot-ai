@@ -183,8 +183,9 @@ Locally, the app still binds `127.0.0.1` only (override with
 `JOBPILOT_HOST` / `JOBPILOT_PORT`; `PORT` is also honoured for
 Render/Railway/Fly).
 
-**Cloud mode (`JOBPILOT_CLOUD=1` — set by the Dockerfile/compose/Render
-blueprint and `--headless-scan`):** the unattended pipeline for running
+**Cloud mode (`JOBPILOT_CLOUD=1` — set by `--headless-scan`; the live
+Docker/app deployment defaults to interactive `JOBPILOT_CLOUD=0`, see
+below):** the unattended pipeline for running
 while your own machine is off. It is **email-only at the fetch stage** —
 the cloud run's work is sending applications, so for each listing it
 searches for an employer-listed application email (the listing, a
@@ -256,6 +257,41 @@ scan interval (publishes the cron change to `main`), and see recent runs,
 from anywhere. One-time setup: create a fine-grained GitHub token limited
 to this repo (Actions + Contents read/write), paste it into the page
 (stored only in your browser). See `cloud-command/README.md`.
+
+### Entire app online (24/7 live server) instead of the desktop app
+
+The same Docker image can serve the **full app** at your own URL — sign in
+from anywhere, edit profile/settings, upload CVs, approve applications —
+with the in-process agent scanning on your Settings interval around the
+clock (approval policy in Settings still decides what auto-sends). Set
+`JOBPILOT_CLOUD=1` instead for the unattended email-only auto-send
+pipeline. Honest trade-offs vs desktop: **Assist form** (Playwright
+browser) and the Gmail OAuth *connect* flow need a desktop/browser on this
+PC (handoffs still work, completed manually; SMTP app-password sending
+works online), and Windows toasts/installer updates are desktop-only.
+
+Migration (pick **one** executor — never run the live app and the
+GitHub Actions schedule at the same time, or their databases diverge and
+applications can duplicate):
+
+1. **Pick a host with a persistent disk/volume** for `data/`:
+   VPS + Docker (cheapest; Hetzner/Oracle Free/…) or Render blueprint
+   (`render.yaml`, paid disk) / Fly / Railway. Free ephemeral tiers lose
+   `data/` on redeploy.
+2. **Seed the data** with your real profile/SMTP/CV — either copy the
+   installed app's data folder (`%LOCALAPPDATA%\JobPilotAI\data`) to the
+   server volume, or set env `JOBPILOT_DATA_KEY` (from that folder's
+   `cloud-data.key`): an empty volume boot-seeds itself from the encrypted
+   `cloud-data` bundle (`entrypoint.sh`).
+3. **Put HTTPS + auth in front**: `docker compose --profile tunnel up -d`
+   with `CLOUDFLARE_TUNNEL_TOKEN` (remotely-managed tunnel → hostname →
+   `http://jobpilot:8765`, ideally with a Cloudflare Access email policy),
+   or your own reverse proxy. Keep the app password **required** and strong.
+4. Sign in at your URL, verify Settings (SMTP ready, profile present).
+5. **Pause the GitHub Actions schedule** on the Cloud Command page, then
+   close/uninstall the desktop app — the server is now the only executor.
+   Scheduled *reports* now come from the live app's daily report (cloud
+   mode) or your Settings; the Actions daily report stops with the schedule.
 
 **No domain?** Two free routes: (1) the Quick Tunnel above — no account/domain, temporary URL; or
 (2) a free subdomain (e.g. DuckDNS `you.duckdns.org`) + a Named Tunnel: sign in via

@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased — Entire app online (24/7 live server) + Cloudflare command page
+- **Live-server deployment is now first-class:** the Docker image defaults
+  to the full interactive app (`JOBPILOT_CLOUD=0`; set `1` for unattended
+  email-only auto-send), installs `cryptography` (encrypted credentials at
+  rest in the container), and `entrypoint.sh` boot-seeds an empty data
+  volume from the encrypted `cloud-data` bundle when `JOBPILOT_DATA_KEY`
+  is set. `docker-compose.yml` gains an optional `cloudflared` tunnel
+  service (profile `tunnel`) for HTTPS custom domains with no open ports;
+  `main.py` no longer tries to open a local browser on a server bind.
+  Desktop-only limitations online: form-assist browser and Gmail OAuth
+  connect flow (see README migration notes).
+- **Cloudflare command page** (`cloud-command/`, live at
+  `jobpilot-command.quickserviceslqs.workers.dev`): run/pause/resume and
+  reschedule the GitHub Actions cloud runs from any browser using a
+  repo-scoped GitHub token stored only locally.
+
 ## Unreleased — Scheduled cloud runs move to GitHub Actions (encrypted data)
 - **Cloud Hub page completed** (nav → Cloud Hub): schedule, cloud-mode and
   readiness status (SMTP/AI), last scan, specialist agents, and commands

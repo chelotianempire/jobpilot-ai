@@ -19,6 +19,10 @@ import json, os
 HOST = os.environ.get("JOBPILOT_HOST", "127.0.0.1")
 PORT = int(os.environ.get("JOBPILOT_PORT") or os.environ.get("PORT") or "8765")
 URL = f"http://{HOST}:{PORT}/"
+# Live cloud server (Docker/PaaS, binds 0.0.0.0): there is no local browser
+# to open — and attempting it in a slim container is pointless noise.
+_OPEN_BROWSER = HOST in ("127.0.0.1", "localhost", "::1") and \
+    os.environ.get("JOBPILOT_CLOUD", "").strip().lower() not in ("1", "true", "yes")
 
 def _browser_url():
     h = "127.0.0.1" if HOST in ("0.0.0.0", "::") else HOST
@@ -108,11 +112,11 @@ def main():
         print("Stop: close the JobPilot window / use Stop JobPilot.bat, or end pythonw running main.py")
         return
     if already_running():
-        webbrowser.open(_browser_url())
+        if _OPEN_BROWSER: webbrowser.open(_browser_url())
         print(f"JobPilot already running — opened {_browser_url()}")
         return
     if not acquire_instance_lock():
-        webbrowser.open(_browser_url())
+        if _OPEN_BROWSER: webbrowser.open(_browser_url())
         print(f"JobPilot already running — opened {_browser_url()}")
         return
     from jobpilot.api import serve
@@ -121,7 +125,7 @@ def main():
     except OSError:
         # Lost a simultaneous-launch race on the port: the other instance won.
         if already_running():
-            webbrowser.open(_browser_url())
+            if _OPEN_BROWSER: webbrowser.open(_browser_url())
             print(f"JobPilot already running — opened {_browser_url()}")
             return
         raise
@@ -130,7 +134,7 @@ def main():
         _release_instance_lock()
         raise
     print(f"JobPilot AI running at {_browser_url()}  (agent works in the background — close the browser anytime)")
-    webbrowser.open(_browser_url())
+    if _OPEN_BROWSER: webbrowser.open(_browser_url())
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

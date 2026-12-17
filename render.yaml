@@ -11,7 +11,11 @@ services:
     healthCheckPath: /api/health
     envVars:
       - key: JOBPILOT_CLOUD
-        value: "1"
+        # 0 = full interactive app online (sign in anywhere). Set "1" for
+        # unattended email-only auto-send instead. JOBPILOT_DATA_KEY can be
+        # added in the dashboard to boot-seed the disk from the encrypted
+        # cloud bundle (Settings -> Environment).
+        value: "0"
       - key: JOBPILOT_HOST
         value: "0.0.0.0"
       # PORT is injected by Render automatically (10000 by default);

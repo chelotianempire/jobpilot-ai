@@ -1,8 +1,12 @@
 data/
 build/
 dist/
+release/
 __pycache__/
 *.pyc
+*.exe
 .idea/
 .git/
+.wrangler/
 *.spec
+cloud-command/

@@ -8,15 +8,35 @@ services:
       # Bind inside the container; publish only via the port mapping below.
       JOBPILOT_HOST: "0.0.0.0"
       JOBPILOT_PORT: "8765"
-      # Cloud mode: unattended email-only pipeline (eligible matches
-      # auto-approved + sent; daily report emailed/saved). Remove to run
-      # in normal interactive mode inside the container.
-      JOBPILOT_CLOUD: "1"
+      # Full interactive app online (0, default) — or 1 for the unattended
+      # email-only auto-send pipeline. See Dockerfile.
+      JOBPILOT_CLOUD: "${JOBPILOT_CLOUD:-0}"
       TZ: "Africa/Nairobi"
+      # Optional: boot-seeds an EMPTY data volume from the encrypted
+      # cloud-data bundle (same key as the GitHub Actions secret; found in
+      # your installed app's data\cloud-data.key). Leave unset if you copy
+      # a data folder onto the volume yourself.
+      JOBPILOT_DATA_KEY: "${JOBPILOT_DATA_KEY:-}"
     ports:
-      # Localhost-only by default. For remote access put it behind your own
-      # HTTPS reverse proxy / VPN — never expose plain HTTP publicly with
-      # mail credentials stored. Set a password in the setup wizard first.
+      # Localhost-only by default. For remote access use the cloudflared
+      # service below (profile "tunnel") or your own HTTPS reverse proxy —
+      # never expose plain HTTP publicly with mail credentials stored.
+      # Set/re​quire a strong app password first (setup wizard / Settings).
       - "127.0.0.1:${JOBPILOT_PORT:-8765}:8765"
     volumes:
       - ./data:/app/data
+
+  # Optional: Cloudflare Tunnel -> your domain, no open ports.
+  #   1. Cloudflare dashboard -> Zero Trust -> Networks -> Tunnels ->
+  #      create a remotely-managed tunnel, copy its token.
+  #   2. Add a public hostname route: your-domain -> http://jobpilot:8765
+  #      (recommended: also add a Cloudflare Access policy for your email).
+  #   3. Run:  CLOUDFLARE_TUNNEL_TOKEN=... docker compose --profile tunnel up -d
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: jobpilot-tunnel
+    restart: unless-stopped
+    profiles: ["tunnel"]
+    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN:?set CLOUDFLARE_TUNNEL_TOKEN for the tunnel profile}
+    depends_on:
+      - jobpilot

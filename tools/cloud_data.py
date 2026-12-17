@@ -264,7 +264,7 @@ def cmd_push(args):
 def cmd_seed(args):
     """Local one-time (or after-settings-change) seed: key + secret + pack + push."""
     key, created = ensure_local_key(args.data)
-    print(f"cloud-data key: {'created data/cloud-data.key' if created else 'reusing data/cloud-data.key'}")
+    print(f"cloud-data key: {'created' if created else 'reusing'} {Path(args.data) / 'cloud-data.key'} (source data: {args.data})")
     # Publish the key to GitHub Actions secrets (value never printed).
     t = _run(["gh", "secret", "set", KEY_ENV, "--body", key.decode()])
     if t.returncode == 0:

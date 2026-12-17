@@ -5,8 +5,13 @@ const fmtDate = iso => { if(!iso) return "—"; try{ return new Date(iso).toLoca
 const fmtAt = iso => { if(!iso) return "—"; try{ return new Date(iso).toLocaleString(undefined,{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"});}catch(e){return iso;} };
 
 async function api(path, opts={}){
-  const r = await fetch(path, {headers:{"Content-Type":"application/json","X-JobPilot":"1"}, ...opts});
-  const t = await r.text(); let j = {}; try{ j = JSON.parse(t); }catch(e){ j = {error:t}; }
+  let r, t;
+  try{
+    r = await fetch(path, {headers:{"Content-Type":"application/json","X-JobPilot":"1"}, ...opts});
+    t = await r.text();  /* a dropped connection can also surface here, not just in fetch() */
+  }
+  catch(e){ throw new Error("JobPilot server is not responding — the app may have been closed or is restarting. Reopen JobPilot AI and try again; your saved settings and data are safe."); }
+  let j = {}; try{ j = JSON.parse(t); }catch(e){ j = {error:t}; }
   if(r.status===401){ const ls=$("#lockScreen"); if(ls) ls.style.display="grid"; }
   if(!r.ok) throw new Error(j.error || ("Request failed ("+r.status+")"));
   return j;
@@ -767,7 +772,7 @@ async function uploadAvatarFile(file){
 }
 async function saveSettingsForm(form){
   const fd = new FormData(form); const body = {};
-  for(const [k,v] of fd.entries()){ if(v!=="" || ["smtp_host","imap_host","ai_base_url","cloud_url"].includes(k)) body[k]=v; }
+  for(const [k,v] of fd.entries()){ if(v!=="" || ["smtp_host","imap_host","ai_base_url","cloud_url","update_manifest_url","update_local_installer","tesseract_cmd","form_browser_path"].includes(k)) body[k]=v; }
   form.querySelectorAll('input[name^="agent_ai_"]').forEach(c=>{ body[c.name] = c.checked ? "true" : "false"; });
   if(form.dataset.group === "AI agents") body.ai_models_pool = JSON.stringify(collectAiPool());
   const nc = form.querySelector('[name="notifications"]'); if(nc) body.notifications = nc.checked ? "true" : "false";
@@ -1068,7 +1073,9 @@ async function checkOnline(){
     el.innerHTML = r.online
       ? "🌐 Internet: <b style='color:var(--accent)'>Connected</b> — live jobs &amp; AI parsing available."
       : "⚠ <b style='color:var(--red)'>No internet detected.</b> JobPilot needs a connection for live jobs and AI features — setup can still finish with the built-in CV parser; features activate when reconnected.";
-  }catch(e){ el.textContent = "Could not check connection — JobPilot is an online app (live jobs need internet)."; }
+  }catch(e){ el.textContent = (e.message && e.message.includes("not responding"))
+    ? e.message
+    : "Could not check connection — JobPilot is an online app (live jobs need internet)."; }
 }
 async function loadWizPresets(){
   try{

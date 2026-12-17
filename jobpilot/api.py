@@ -414,9 +414,15 @@ class Handler(BaseHTTPRequestHandler):
             db.log_activity("profile", "Profile saved", "Career profile updated")
             return self._ok(p)
         if path == "/api/settings":
-            patch = {k: v for k, v in (body or {}).items() if v not in (None, "") or k in ("smtp_host","imap_host")}
-            # empty string clears a field when explicitly sent as ""
-            for k in ("smtp_host","smtp_user","smtp_from","imap_host","imap_user"):
+            # empty string clears a field when explicitly sent as "" — but only
+            # for these clearable host/path/URL fields (the settings UI sends
+            # "" for them when the input is emptied). Secret fields (passwords,
+            # keys) are NOT clearable this way; they use their clear_* flags.
+            _clearable = ("smtp_host","smtp_user","smtp_from","imap_host","imap_user",
+                          "ai_base_url","cloud_url","update_manifest_url",
+                          "update_local_installer","tesseract_cmd","form_browser_path")
+            patch = {k: v for k, v in (body or {}).items() if v not in (None, "") or k in _clearable}
+            for k in _clearable:
                 if k in (body or {}): patch[k] = body[k]
             if (body or {}).get("clear_smtp_pass"): patch["smtp_pass"] = ""
             if (body or {}).get("clear_ai_key"): patch["ai_api_key"] = ""
@@ -642,7 +648,7 @@ class Handler(BaseHTTPRequestHandler):
             if not llm.configured(settings):
                 return self._err("AI not configured — add API key, base URL and model in Settings")
             try:
-                out, entry = llm.chat_auto(settings, "generation", "Reply with exactly: OK", "ping", max_tokens=64, timeout=30)
+                out, entry = llm.chat_auto(settings, "generation", "Reply with exactly: OK", "ping", max_tokens=256, timeout=30)
                 return self._ok({"ok": True, "reply": out[:120], "model": entry["model"]})
             except Exception as e:
                 return self._err(f"AI connection failed: {type(e).__name__}: {e}")

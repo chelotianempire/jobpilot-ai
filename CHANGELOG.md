@@ -1,5 +1,27 @@
 # Changelog
 
+## v1.1.3 — Crash logging, clearer server errors, clearable settings fields
+
+### Highlights
+- **Crash logging (`data\app-error.log`):** startup/server crashes are now
+  appended to `data\app-error.log` with a timestamped traceback. The windowed
+  .exe previously died silently — if the UI ever just shows a connection
+  error, this log says why.
+- **Clearer “server not responding” message:** when the backend is closed or
+  restarting, the UI now says so (and that saved data is safe) instead of a
+  raw “Failed to fetch” — including when the connection drops mid-response.
+- **Settings fields can be cleared again:** emptying the AI base URL, cloud
+  URL, update manifest URL / local installer path, Tesseract path or form
+  browser path now actually clears the saved value (the backend `/api/settings`
+  handler previously discarded the empty strings the UI sent). Secret fields
+  (passwords/keys) are still never cleared by an empty submit.
+- **AI “Test AI connection” now shows the real provider error:** HTTP failures
+  (401 bad key, 404 unknown model, 429 rate limit) surface the provider’s own
+  message instead of a bare “HTTP Error 401”, the test ping allows a larger
+  token budget for reasoning models, and multi-model pools fall through to the
+  next model on failure. Online checks (`/api/online`) verified against the
+  live job sources.
+
 ## v1.1.2 — Automatic update checks
 
 ### Highlights

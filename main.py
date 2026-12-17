@@ -61,6 +61,20 @@ def acquire_instance_lock():
     except Exception:
         return True  # never block startup on lock errors
 
+def _log_crash(exc):
+    """Append a traceback to data\\app-error.log (best-effort). The windowed
+    .exe otherwise dies silently and the UI just shows 'Failed to fetch'."""
+    try:
+        import traceback
+        from jobpilot.db import DATA_DIR
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        with open(DATA_DIR / "app-error.log", "a", encoding="utf-8") as f:
+            f.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} ---\n")
+            traceback.print_exception(exc, file=f)
+        return True
+    except Exception:
+        return False
+
 def _release_instance_lock():
     try:
         from jobpilot.db import DATA_DIR
@@ -102,12 +116,19 @@ def main():
             print(f"JobPilot already running — opened {_browser_url()}")
             return
         raise
+    except Exception as e:
+        _log_crash(e)
+        _release_instance_lock()
+        raise
     print(f"JobPilot AI running at {_browser_url()}  (agent works in the background — close the browser anytime)")
     webbrowser.open(_browser_url())
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         srv.shutdown()
+    except Exception as e:
+        _log_crash(e)
+        raise
     finally:
         _release_instance_lock()
 

@@ -450,4 +450,92 @@ try:
 finally:
     _upd.check, _upd.download_installer, _upd.launch_installer = _orig_check, _orig_dl, _orig_launch
 assert db.get_settings()["auto_update_mode"] == "notify"  # safe default
+
+# settings clearing via the API handler: sending "" must clear the clearable
+# host/path/URL fields (what the settings UI sends when an input is emptied),
+# but must NOT wipe secret fields (those need their explicit clear_* flags)
+from jobpilot.api import Handler as _Handler
+_h = _Handler.__new__(_Handler)
+_captured = {}
+_h._ok = lambda obj, code=200: _captured.update(obj)
+_clearable = ["ai_base_url", "cloud_url", "update_manifest_url",
+              "update_local_installer", "tesseract_cmd", "form_browser_path"]
+db.set_settings({k: "https://example.com/x" for k in _clearable} | {"smtp_pass": "keep-me"})
+_h._post("/api/settings", {k: "" for k in _clearable} | {"smtp_pass": ""})
+_s = db.get_settings()
+assert all(_s[k] == "" for k in _clearable), {k: _s[k] for k in _clearable}
+assert _s["smtp_pass"] == "keep-me", _s["smtp_pass"]  # secrets stay put on plain ""
+
+# crash logging: the windowed .exe must leave a traceback in app-error.log
+import main as _main_entry
+assert _main_entry._log_crash(ValueError("boom-test"))
+_log_text = (tmp / "app-error.log").read_text(encoding="utf-8")
+assert "ValueError: boom-test" in _log_text, _log_text
+
+# AI integration: multi-model fallthrough + HTTPError detail surfaces, and the
+# /api/ai/test + /api/online endpoints behave end-to-end (mocked transport —
+# no key/network needed; live checks are done against the real providers)
+import io as _io
+import urllib.error as _urlerr
+class _FakeHTTP2:
+    def __init__(self, payload): self._p = payload
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def read(self, n=-1): return json.dumps(self._p).encode()
+_orig_uopen2 = llm.urllib.request.urlopen
+_fallback_pool = {"ai_models_pool": json.dumps([
+    {"id": "a", "base_url": "https://provider.example/v1", "api_key": "k", "model": "model-a", "enabled": True},
+    {"id": "b", "base_url": "https://provider.example/v1", "api_key": "k", "model": "model-b", "enabled": True}])}
+def _flaky_urlopen(req, timeout=0):
+    _model = json.loads(req.data.decode())["model"]
+    if _model == "model-a":
+        return _FakeHTTP2({"error": {"message": "model-a unavailable"}})
+    return _FakeHTTP2({"choices": [{"message": {"content": "OK"}}]})
+try:
+    llm.urllib.request.urlopen = _flaky_urlopen
+    _out, _entry = llm.chat_auto(_fallback_pool, "generation", "s", "u")
+    assert _out == "OK" and _entry["model"] == "model-b", (_out, _entry)  # fell through to next model
+    def _http401(req, timeout=0):
+        raise _urlerr.HTTPError(req.full_url, 401, "Unauthorized", {},
+                                 _io.BytesIO(b'{"error":{"message":"Invalid API key"}}'))
+    llm.urllib.request.urlopen = _http401
+    try:
+        llm.chat_auto(_fallback_pool, "generation", "s", "u"); assert False, "expected RuntimeError"
+    except RuntimeError as _e:
+        assert "401" in str(_e) and "Invalid API key" in str(_e), _e  # provider body, not bare "HTTP Error 401"
+finally:
+    llm.urllib.request.urlopen = _orig_uopen2
+
+from jobpilot import api as _api_mod
+_h2 = _api_mod.Handler.__new__(_api_mod.Handler)
+_cap2 = {}
+def _capture_ok(obj, code=200): _cap2.clear(); _cap2.update(obj); _cap2["_code"] = code
+_h2._ok = _capture_ok
+db.set_settings({"ai_models_pool": json.dumps([
+    {"id": "or", "base_url": "https://openrouter.ai/api/v1", "api_key": "sk-test",
+     "model": "openrouter/free", "enabled": True}])})
+try:
+    llm.urllib.request.urlopen = lambda req, timeout=0: _FakeHTTP2(
+        {"choices": [{"message": {"content": "OK"}}]})
+    _h2._post("/api/ai/test", {})
+    assert _cap2.get("ok") is True and _cap2.get("reply") == "OK" and _cap2.get("model") == "openrouter/free", _cap2
+finally:
+    llm.urllib.request.urlopen = _orig_uopen2
+db.set_settings({"ai_models_pool": json.dumps([
+    {"id": "off", "base_url": "https://x/v1", "api_key": "k", "model": "m", "enabled": False}])})
+_h2._post("/api/ai/test", {})
+assert "AI not configured" in _cap2.get("error", ""), _cap2  # clean error, no crash/no network
+
+# /api/online: reachable provider -> online True; transport failure -> online False
+try:
+    _api_mod._urlreq.urlopen = lambda req, timeout=0: _FakeHTTP2({"results": []})
+    _h2._get("/api/online", {})
+    assert _cap2.get("online") is True and _cap2.get("via", "").startswith("https://remoteok.com"), _cap2
+    def _offline(req, timeout=0): raise _urlerr.URLError("no route to host")
+    _api_mod._urlreq.urlopen = _offline
+    _h2._get("/api/online", {})
+    assert _cap2.get("online") is False and "URLError" in _cap2.get("detail", ""), _cap2
+finally:
+    _api_mod._urlreq.urlopen = _orig_uopen2
+
 print("ALL CORE TESTS PASSED")

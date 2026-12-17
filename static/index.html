@@ -238,7 +238,7 @@
         <form class="settings-group card" data-group="App updates"><div class="row-between"><h3>App updates</h3><span class="pill grey" id="updateCurrent">v—</span></div>
           <p class="hint mb mt">Check looks for a newer installer next to the app / in the project <span class="kbd">release\</span> folder, and — if you set a manifest URL below — online (GitHub <span class="kbd">releases/latest</span> API URL or a JSON <span class="kbd">{"version": "…", "installer_url": "…"}</span>). Upgrading replaces only program files: your data folder is kept, the app closes during install, reopens automatically, and shows an <b>“Upgrade successful ✓”</b> message.</p>
           <div class="grid2">
-            <div class="field"><label>Update manifest URL (optional, online)</label><input class="inp" name="update_manifest_url" placeholder="Leave blank = local installers only"></div>
+            <div class="field"><label>Update manifest URL (optional, online)</label><input class="inp" name="update_manifest_url" placeholder="e.g. https://api.github.com/repos/<you>/<repo>/releases/latest — blank = local only"></div>
             <div class="field"><label>Local installer path (optional override)</label><input class="inp" name="update_local_installer" placeholder="Leave blank = auto-detect release folder"></div>
           </div>
           <div class="field mt"><label>Automatic updates</label><select class="inp" name="auto_update_mode">

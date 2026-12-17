@@ -9,7 +9,7 @@ Failures fall through to the next-best available model, then to the
 built-in local agents. Prompts contain ONLY confirmed profile facts /
 the user's own document text; outputs are shape-validated.
 """
-import json, time, urllib.request
+import json, time, urllib.error, urllib.request
 
 AGENTS = ["generation", "document", "matching", "inbox"]
 AGENT_LABELS = {"generation": "Generation Agent", "document": "Document Agent",
@@ -152,8 +152,27 @@ def chat(settings, system, user, max_tokens=900, timeout=45, model=None, base_ur
         "Content-Type": "application/json",
         "Authorization": f"Bearer {api_key if api_key is not None else settings.get('ai_api_key','')}",
     })
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        data = json.loads(r.read().decode("utf-8", "ignore"))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+    except urllib.error.HTTPError as e:
+        # Real provider failures (401 bad key, 404 unknown model, 429 rate
+        # limit) arrive as HTTPError with the explanation in the body —
+        # surface it so "Test AI connection" tells the user what to fix.
+        detail = ""
+        try: detail = e.read().decode("utf-8", "ignore")
+        except Exception: pass
+        msg = (detail or "").strip()
+        try:
+            j = json.loads(detail)
+            err = j.get("error") if isinstance(j, dict) else None
+            if err: msg = err.get("message") if isinstance(err, dict) else str(err)
+        except Exception:
+            pass
+        raise RuntimeError(f"provider HTTP {e.code}: {msg or e.reason}"[:300]) from None
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"connection failed: {e.reason}") from None
+    data = json.loads(raw.decode("utf-8", "ignore"))
     # Provider error payloads (OpenRouter etc.) arrive as a top-level "error"
     # even with HTTP 200 — surface the message instead of a KeyError.
     if isinstance(data, dict) and data.get("error"):

@@ -216,11 +216,21 @@ pyinstaller --onefile --windowed --name JobPilotAI --add-data "static;static" ma
 is the recommended path — same app, faster startup, no unpacking delay.)
 
 **Windows installer (Inno Setup):** `installer\JobPilotAI.iss` builds
-`release\JobPilotAI-v1.1.0-Setup.exe` (per-user install, Start Menu +
+`release\JobPilotAI-v1.1.1-Setup.exe` (per-user install, Start Menu +
 optional desktop shortcuts, brand icon from `installer\jobpilot.ico`):
 ```powershell
 & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\JobPilotAI.iss
 ```
+**Upgrading:** Settings → **App updates** → *Check for updates*, then
+*Upgrade now*. It finds newer installers in the local `release\` folder
+(or next to the app), or online via an optional manifest URL (GitHub
+latest-release API or simple JSON — set it in the same card), downloads
+when needed, launches the installer, and closes the app; the installer
+reopens the upgraded app, which confirms **“Upgrade successful ✓
+(old → new)”** with your data untouched. (First upgrade to the version
+that introduced this module is manual: run the new Setup.exe once — it
+upgrades in place.)
+
 The build is **unsigned** until you sign it with your own code-signing
 certificate (signing cannot be done without one): `installer\sign-exe.ps1`
 signs `dist\JobPilotAI.exe` + the Setup .exe when a thumbprint/PFX is

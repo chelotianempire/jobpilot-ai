@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.1.1 — In-app upgrades + OpenRouter reliability fix
+
+### Highlights
+- **App upgrade module (Settings → App updates):** one click checks for a newer
+  installer (local `release\` folder / next-to-app, or an online manifest/GitHub
+  releases URL you configure), downloads it when needed, launches the installer,
+  closes the app cleanly, and — after the installer relaunches the upgraded app —
+  shows an **“Upgrade successful ✓”** message with old → new versions (activity
+  log + notification + toast). Data folder is untouched by upgrades. The first
+  upgrade to v1.1.1 is manual (run the new Setup.exe over the old install — it
+  upgrades in place and shows the success message); upgrades after that work
+  from the button.
+- **AI test fix:** OpenRouter/reasoning-model replies with `content: null` no
+  longer crash with `AttributeError: 'NoneType' object has no attribute 'strip'`;
+  provider error payloads now show their real message, empty replies fall
+  through to the next model, and the connection-test token budget was raised.
+
 ## v1.1.0 — Assisted forms, OCR, encrypted credentials, Gmail OAuth2
 
 ### Highlights

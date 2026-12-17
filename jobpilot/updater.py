@@ -1,0 +1,207 @@
+"""In-app upgrades: check for a newer installer, download it when needed,
+launch it, and confirm success on the next launch.
+
+Sources (checked in order):
+  1. A local installer — Settings override path, else the newest
+     ``*Setup.exe`` next to the app (frozen) or in the project's
+     ``release\\`` folder (source runs).
+  2. An online manifest URL from Settings — either a GitHub
+     ``releases/latest`` API response or a simple JSON document
+     ``{"version": "1.2.0", "installer_url": "https://…/Setup.exe", "notes": "…"}``.
+
+The installer replaces only program files (the data folder is untouched),
+relaunches the app afterwards (Inno [Run] postinstall), and on startup
+``note_version_change`` records/logs/notifies the successful upgrade
+(old → new version) the first time the new version runs.
+"""
+import json, re, shutil, subprocess, sys, urllib.request
+from pathlib import Path
+
+from . import __version__ as _VERSION
+
+
+def current_version():
+    return _VERSION
+
+
+def parse_version(v):
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", str(v or ""))
+    return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
+
+
+def _ver_str(t):
+    return ".".join(str(x) for x in t)
+
+
+def is_newer(candidate, current):
+    return parse_version(candidate) > parse_version(current)
+
+
+def _version_from_name(name):
+    m = re.search(r"[vV](\d+\.\d+\.\d+)", name or "")
+    return _ver_str(parse_version(m.group(1))) if m else ""
+
+
+def _local_candidates(settings):
+    out = []
+    override = ((settings or {}).get("update_local_installer") or "").strip()
+    if override:
+        out.append(Path(override))
+    roots = []
+    if getattr(sys, "frozen", False):
+        roots.append(Path(sys.executable).resolve().parent)
+    roots.append(Path(__file__).resolve().parent.parent / "release")
+    for r in roots:
+        try:
+            out.extend(r.glob("*Setup.exe"))
+        except Exception:
+            continue
+    seen, uniq = set(), []
+    for p in out:
+        try:
+            if p.is_file() and str(p) not in seen:
+                seen.add(str(p)); uniq.append(p)
+        except Exception:
+            continue
+    return uniq
+
+
+def _best_local(settings):
+    """(path, version_str) of the newest local installer, or (None, '')."""
+    best, best_key = None, None
+    for p in _local_candidates(settings):
+        ver = _version_from_name(p.name)
+        key = (parse_version(ver), p.stat().st_mtime if p.exists() else 0)
+        if best_key is None or key > best_key:
+            best, best_key = p, key
+    return best, (_version_from_name(best.name) if best else "")
+
+
+def _fetch_manifest(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "JobPilotAI", "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        data = json.loads(r.read().decode("utf-8", "ignore"))
+    if isinstance(data, dict) and ("tag_name" in data or "assets" in data):
+        # GitHub releases API shape
+        assets = data.get("assets") or []
+        pick = None
+        for a in assets:
+            n = (a.get("name") or "").lower()
+            if n.endswith("setup.exe"):
+                pick = a; break
+        if not pick:
+            for a in assets:
+                if (a.get("name") or "").lower().endswith(".exe"):
+                    pick = a; break
+        return {"version": _ver_str(parse_version(data.get("tag_name", ""))),
+                "installer_url": (pick or {}).get("browser_download_url", "") if pick else "",
+                "notes": (data.get("body") or "")[:600]}
+    data = data if isinstance(data, dict) else {}
+    return {"version": _ver_str(parse_version(data.get("version", ""))),
+            "installer_url": data.get("installer_url") or data.get("url") or "",
+            "notes": str(data.get("notes") or "")[:600]}
+
+
+def check(settings=None):
+    """Latest-version check. Returns a JSON-safe dict; never raises."""
+    from . import db
+    settings = settings if settings is not None else db.get_settings()
+    cur = current_version()
+    res = {"current": cur, "latest": "", "notes": "", "installer_url": "",
+           "local_installer": "", "update_available": False, "error": ""}
+    try:
+        path, ver = _best_local(settings)
+        if path:
+            res["local_installer"] = str(path)
+            if ver:
+                res["latest"] = ver
+                res["update_available"] = is_newer(ver, cur)
+    except Exception:
+        pass
+    url = ((settings or {}).get("update_manifest_url") or "").strip()
+    if url:
+        try:
+            man = _fetch_manifest(url)
+            if man["version"] and (not res["latest"] or is_newer(man["version"], res["latest"])):
+                res["latest"] = man["version"]
+                res["installer_url"] = man["installer_url"]
+                res["notes"] = man["notes"]
+                res["update_available"] = is_newer(man["version"], cur)
+            elif man["version"] and not res["latest"]:
+                res["latest"] = man["version"]
+        except Exception as e:
+            res["error"] = f"online update check failed: {type(e).__name__}: {e}"[:300]
+    return res
+
+
+def download_installer(url, version):
+    """Download an installer into data/updates/ and return its path."""
+    from . import db
+    dest_dir = db.DATA_DIR / "updates"
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    name = Path(urllib.parse.urlparse(url).path).name or f"JobPilotAI-v{version}-Setup.exe"
+    if not name.lower().endswith(".exe"):
+        name = f"JobPilotAI-v{version}-Setup.exe"
+    dest = dest_dir / name
+    if dest.exists() and dest.stat().st_size > 0:
+        return str(dest)
+    db.log_activity("update", f"Downloading upgrade v{version}",
+                    f"From {url} — the app will confirm when the download finishes.")
+    req = urllib.request.Request(url, headers={"User-Agent": "JobPilotAI"})
+    tmp = dest.with_suffix(".exe.download")
+    with urllib.request.urlopen(req, timeout=600) as r, open(tmp, "wb") as f:
+        shutil.copyfileobj(r, f, length=1024 * 256)
+    tmp.replace(dest)
+    db.log_activity("update", f"Upgrade v{version} downloaded", f"Saved to {dest} — launching installer next.")
+    return str(dest)
+
+
+def launch_installer(installer_path):
+    """Launch the (visible) Inno installer detached. The app shuts itself
+    down right after (see API) so files are unlocked; the installer's
+    postinstall step relaunches the upgraded app."""
+    p = Path(installer_path)
+    if not p.is_file():
+        return False, f"installer not found: {p}"
+    subprocess.Popen([str(p)], close_fds=True)
+    return True, (f"Installer launched (v{_version_from_name(p.name) or 'new version'}): "
+                  "follow its steps — JobPilot will close now, your data is kept, "
+                  "and the upgraded app reopens automatically with a success message.")
+
+
+def note_version_change():
+    """Startup hook: if the running version differs from the last seen one,
+    record + notify the successful upgrade. Returns info dict or None."""
+    from . import db, notify
+    cur = current_version()
+    seen = ((db.get_settings().get("app_version_seen") or "").strip())
+    db.set_settings({"app_version_seen": cur})
+    if not seen:
+        # No tracking row yet: either a fresh install (empty DB -> silent) or
+        # a manual upgrade from a pre-updater version (existing data -> tell
+        # the user the upgrade landed and their data was kept).
+        try:
+            prior = (db.row("SELECT COUNT(*) AS c FROM activity") or {}).get("c", 0) or \
+                    (db.row("SELECT COUNT(*) AS c FROM jobs") or {}).get("c", 0)
+        except Exception:
+            prior = 0
+        if prior and parse_version(cur) >= (1, 1, 1):
+            title = "Upgrade successful ✓"
+            detail = (f"JobPilot AI v{cur} is running and your data was kept. "
+                      "Future upgrades can be done from Settings → App updates.")
+            db.log_activity("update", title, detail)
+            try: notify.push("update", title, detail, "settings")
+            except Exception: pass
+            return {"old": "", "new": cur, "upgraded": True}
+        return None
+    if seen != cur:
+        upgraded = is_newer(cur, seen)
+        title = "Upgrade successful ✓" if upgraded else f"JobPilot AI updated to v{cur}"
+        detail = f"JobPilot AI is now v{cur} (was v{seen}). Your data was kept."
+        db.log_activity("update", title, detail)
+        try:
+            notify.push("update", title, detail, "settings")
+        except Exception:
+            pass
+        return {"old": seen, "new": cur, "upgraded": upgraded}
+    return None

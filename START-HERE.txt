@@ -1,4 +1,4 @@
-JobPilot AI v1.1.0 — quick start
+JobPilot AI v1.1.1 — quick start
 ================================
 
 1. Double-click JobPilotAI.exe
@@ -35,3 +35,8 @@ v1.1.0 adds: "Assist form" on manual handoffs (Playwright fills known
 fields in a browser it leaves open for you — it never submits), OCR for
 scanned CVs when Tesseract is installed, encrypted credential storage,
 and optional Gmail OAuth2 in Settings -> Email sending.
+
+v1.1.1 adds in-app upgrades (Settings -> App updates): check, download
+and install newer versions from the app, with an "Upgrade successful"
+message afterwards (your data is kept). Run this Setup.exe once over any
+older install to upgrade in place.

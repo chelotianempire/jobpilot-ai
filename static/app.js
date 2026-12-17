@@ -630,6 +630,8 @@ async function loadSettings(){
   if(cs){ const d = state.dash||{}; if(d.cloud_ready){ cs.className="pill green"; cs.textContent="Cloud-ready (Docker)"; }
     else { cs.className="pill grey"; cs.textContent="Local only — Dockerfile included"; } }
   $("#smtpPassState").textContent = s.smtp_pass_set ? "A password is saved — leave blank to keep it." : "No password saved yet.";
+  const uc = $("#updateCurrent");
+  if(uc && s.app_version){ uc.className = "pill violet"; uc.textContent = "v" + s.app_version; }
   const gs = $("#gmailState");
   if(gs){ if(s.gmail_connected){ gs.className="pill green"; gs.textContent="Connected ✓ XOAUTH2"; }
     else { gs.className="pill grey"; gs.textContent="Not connected"; } }
@@ -660,6 +662,36 @@ async function loadSettings(){
     const d = await api("/api/dashboard");
     $("#dbCounts").innerHTML = `<b style="color:var(--text)">Live counts from SQLite queries:</b> ${d.jobs_total} jobs · ${d.apps_total} applications (${d.apps_submitted} sent) · ${d.documents} documents · ${d.responses} employer responses · ${d.handoffs_pending} pending handoffs · agent ${d.agent_enabled?"running":"paused"}. Last scan: ${esc(d.last_result||"never yet")}`;
   }catch(e){ const c=$("#dbCounts"); if(c) c.textContent="Could not load counts: "+e.message; }
+}
+let updateCheckCache = null;
+function renderUpdateCheck(r){
+  const out = $("#updateOut"), btn = $("#updateApplyBtn");
+  updateCheckCache = r;
+  if(btn) btn.style.display = r && r.update_available ? "" : "none";
+  if(!out) return;
+  if(!r){ out.textContent = ""; return; }
+  let t = `Current v${r.current}`;
+  if(r.update_available) t += ` — ✓ v${r.latest} available!${r.local_installer ? " Installer: " + r.local_installer.split(/[\\/]/).pop() : " (will download during upgrade)"}`;
+  else if(r.latest) t += ` — newest found v${r.latest} (you're up to date).`;
+  else t += " — no newer installer found locally.";
+  if(r.error) t += " ⚠ " + r.error;
+  if(r.notes) t += " · " + r.notes;
+  out.textContent = t;
+}
+async function checkUpdates(){
+  const out = $("#updateOut"); if(out) out.textContent = "Checking for updates…";
+  try{ renderUpdateCheck(await api("/api/updates/check")); }
+  catch(e){ if(out) out.textContent = "✕ " + e.message; }
+}
+async function applyUpdate(){
+  if(updateCheckCache && updateCheckCache.update_available &&
+     !confirm(`Upgrade JobPilot AI to v${updateCheckCache.latest}?\n\nThe installer will open, this app will close, your data is kept, and the upgraded app will reopen with a success message.`)) return;
+  const out = $("#updateOut"); if(out) out.textContent = "Preparing upgrade…";
+  try{
+    const r = await api("/api/updates/apply",{method:"POST",body:"{}"});
+    if(out) out.textContent = (r.applied ? "✓ " : "") + (r.detail || "");
+    toast(r.detail || "Upgrade started", !r.applied);
+  }catch(e){ if(out) out.textContent = "✕ " + e.message; toast(e.message,true); }
 }
 async function gmailConnect(){
   const out = $("#gmailOut");
@@ -1158,7 +1190,10 @@ async function bootApp(){
   wireCloudButtons();
   refreshCloudStatus();
   const ait = $("#aiTestBtn"); if(ait) ait.onclick = testAI;
+  const ucb = $("#updateCurrent");
   const gcb = $("#gmailConnectBtn"); if(gcb) gcb.onclick = gmailConnect;
+  const upb = $("#updateCheckBtn"); if(upb) upb.onclick = checkUpdates;
+  const upa = $("#updateApplyBtn"); if(upa) upa.onclick = applyUpdate;
   const gdb = $("#gmailDisconnectBtn"); if(gdb) gdb.onclick = gmailDisconnect;
   const aab2 = $("#aiAddBtn"); if(aab2) aab2.onclick = ()=>{
     const box = $("#aiPoolList"); if(!box) return;

@@ -235,6 +235,19 @@
           <div class="field mt"><label>OCR.space API key (online OCR — alternative to installing Tesseract)</label><input class="inp" name="ocr_space_key" type="password" autocomplete="new-password" placeholder="Leave blank to keep saved / not use online OCR"><span class="hint" id="ocrSpaceState">Free key: ocr.space. Only used when local Tesseract isn't installed — page images are then sent to OCR.space for reading (your originals stay local; nothing is sent without a key here).</span></div>
           <div class="mt"><button class="btn sm" type="submit">Save optional tools</button></div>
         </form>
+        <form class="settings-group card" data-group="App updates"><div class="row-between"><h3>App updates</h3><span class="pill grey" id="updateCurrent">v—</span></div>
+          <p class="hint mb mt">Check looks for a newer installer next to the app / in the project <span class="kbd">release\</span> folder, and — if you set a manifest URL below — online (GitHub <span class="kbd">releases/latest</span> API URL or a JSON <span class="kbd">{"version": "…", "installer_url": "…"}</span>). Upgrading replaces only program files: your data folder is kept, the app closes during install, reopens automatically, and shows an <b>“Upgrade successful ✓”</b> message.</p>
+          <div class="grid2">
+            <div class="field"><label>Update manifest URL (optional, online)</label><input class="inp" name="update_manifest_url" placeholder="Leave blank = local installers only"></div>
+            <div class="field"><label>Local installer path (optional override)</label><input class="inp" name="update_local_installer" placeholder="Leave blank = auto-detect release folder"></div>
+          </div>
+          <div class="mt" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <button class="btn ghost sm" type="button" id="updateCheckBtn">Check for updates</button>
+            <button class="btn sm" type="button" id="updateApplyBtn" style="display:none">Upgrade now</button>
+            <span class="hint" id="updateOut"></span>
+          </div>
+          <div class="mt"><button class="btn sm" type="submit">Save update settings</button></div>
+        </form>
         <form class="settings-group card" data-group="AI agents"><div class="row-between"><h3>AI agents (optional)</h3><span class="pill grey" id="aiStatus">Local agents only</span></div>
           <p class="hint mb mt"><b>You only paste keys — JobPilot delegates automatically.</b> Popular free/open providers are preconfigured below: paste your key into a row and Save (Ollama needs none). Add any other OpenAI-compatible endpoint with “+ Add a model”. For each task the app picks the best available model by ability — strongest writer for applications, fastest for extraction/summaries/classification — and falls through to the next model, then local rules, if one fails. Keys stay only in your local SQLite database and are never shown again.</p>
           <div id="aiPoolList"></div>

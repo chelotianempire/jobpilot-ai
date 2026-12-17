@@ -396,4 +396,37 @@ try:
         assert "empty reply" in str(_e), _e
 finally:
     llm.urllib.request.urlopen = _orig_uopen
+
+# updater: version math, local-installer detection, manifest parsing,
+# and the startup "Upgrade successful" hook
+from jobpilot import updater as _upd
+assert _upd.parse_version("v1.2.3") == (1, 2, 3) and _upd.is_newer("1.1.1", "1.1.0")
+assert not _upd.is_newer("1.1.1", "1.1.1") and not _upd.is_newer("1.0.9", "1.1.0")
+_fake_setup = tmp / "JobPilotAI-v9.9.9-Setup.exe"; _fake_setup.write_bytes(b"MZ")
+_res = _upd.check({"update_local_installer": str(_fake_setup), "update_manifest_url": ""})
+assert _res["update_available"] and _res["latest"] == "9.9.9" and _res["local_installer"] == str(_fake_setup), _res
+_orig_upopen = _upd.urllib.request.urlopen
+_upd.urllib.request.urlopen = lambda req, timeout=0: _FakeHTTP(
+    {"tag_name": "v8.8.8", "body": "notes here",
+     "assets": [{"name": "JobPilotAI-v8.8.8-Setup.exe", "browser_download_url": "https://example.com/s.exe"},
+                {"name": "other.txt", "browser_download_url": "https://example.com/o.txt"}]})
+try:
+    _res2 = _upd.check({"update_local_installer": "", "update_manifest_url": "https://api.github.com/repos/x/y/releases/latest"})
+    assert _res2["latest"] == "8.8.8" and _res2["installer_url"].endswith("s.exe") and _res2["update_available"], _res2
+finally:
+    _upd.urllib.request.urlopen = _orig_upopen
+_before = len(db.rows("SELECT id FROM activity WHERE kind='update'"))
+db.set_settings({"app_version_seen": "1.0.0"})
+_info = _upd.note_version_change()
+assert _info and _info["old"] == "1.0.0" and _info["new"] == _upd.current_version() and _info["upgraded"], _info
+_after = db.rows("SELECT id,title FROM activity WHERE kind='update'")
+assert _before + 1 <= len(_after) <= _before + 2, (_before, _after)  # activity log + notification
+assert any(r["title"].startswith("Upgrade successful") for r in _after), _after
+assert _upd.note_version_change() is None  # same version again -> no duplicate message
+assert db.get_settings()["app_version_seen"] == _upd.current_version()
+# manual upgrade from a pre-updater version: no seen-row but existing data
+db.set_settings({"app_version_seen": ""})
+_info2 = _upd.note_version_change()
+assert _info2 and _info2["old"] == "" and _info2["upgraded"], _info2
+assert _upd.note_version_change() is None
 print("ALL CORE TESTS PASSED")

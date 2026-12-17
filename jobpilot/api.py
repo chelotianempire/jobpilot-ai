@@ -8,7 +8,7 @@ import secrets as _secrets
 from . import account as account_mod
 from . import blockers as blockers_mod
 from . import cloudflare as cf_mod
-from . import db, documents as docs_mod, formfill, llm, mailer, notify, places
+from . import db, documents as docs_mod, formfill, llm, mailer, notify, places, updater
 
 _SESSIONS = set()
 def _session_token(headers):
@@ -34,6 +34,7 @@ def _pub_settings(s):
     out["ai_key_set"] = bool(s.get("ai_api_key"))
     out["gmail_client_secret_set"] = bool(s.get("gmail_client_secret"))
     out["gmail_connected"] = bool(s.get("gmail_refresh_token") and s.get("gmail_client_id"))
+    out["app_version"] = updater.current_version()
     out["ocr_available"] = docs_mod.ocr_available()
     out["ocr_online_available"] = docs_mod.ocr_online_available()
     out["ocr_space_key_set"] = bool(s.get("ocr_space_key"))
@@ -307,6 +308,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._ok({"online": False, "detail": last})
         if path == "/api/cloud/status":
             return self._ok(cf_mod.status())
+        if path == "/api/updates/check":
+            return self._ok(updater.check(db.get_settings()))
         if path == "/api/documents":
             return self._ok(db.rows("""SELECT id,filename,category,mime,size,extraction_status,verified,issuer,
                 issue_date,expiry_date,created_at,substr(extracted_text,1,240) AS excerpt FROM documents ORDER BY created_at DESC"""))
@@ -570,6 +573,34 @@ class Handler(BaseHTTPRequestHandler):
                 db.add_event(aid, cat, subj)
             db.log_activity("inbox", f"Response logged: {cat}", subj)
             return self._ok({"ok": True, "category": cat}, 201)
+        if path == "/api/updates/apply":
+            res = updater.check(db.get_settings())
+            if not res.get("update_available"):
+                detail = (res.get("error") or
+                          f"Already on the latest version (v{res['current']}) — no newer installer found.")
+                return self._ok({"applied": False, "detail": detail, "check": res})
+            installer = res.get("local_installer") or ""
+            try:
+                if not installer:
+                    if not res.get("installer_url"):
+                        return self._err("update found but no installer URL/path is available — set an update manifest URL or local installer path in Settings → App updates")
+                    installer = updater.download_installer(res["installer_url"], res["latest"])
+            except Exception as e:
+                return self._err(f"update download failed: {type(e).__name__}: {e}"[:400])
+            started, detail = updater.launch_installer(installer)
+            if not started: return self._err(detail)
+            db.log_activity("update", f"Upgrading to v{res['latest']}", detail)
+            notify.push("update", f"Upgrading to v{res['latest']}…",
+                        "The installer is open — follow its steps. JobPilot closes now and reopens upgraded with a success message.", "settings")
+            srv = self.server
+            def _shutdown():
+                time.sleep(4)
+                try: AGENT.request_stop()
+                except Exception: pass
+                try: srv.shutdown()
+                except Exception: pass
+            threading.Thread(target=_shutdown, daemon=True).start()
+            return self._ok({"applied": True, "detail": detail, "version": res["latest"], "installer": installer})
         if path == "/api/gmail/auth-url":
             patch = {}
             if (body or {}).get("gmail_client_id"): patch["gmail_client_id"] = body["gmail_client_id"]
@@ -772,6 +803,8 @@ class Handler(BaseHTTPRequestHandler):
 
 def serve(host="127.0.0.1", port=8765):
     db.connect()
+    try: updater.note_version_change()  # "Upgrade successful ✓" run after an in-app/manual upgrade
+    except Exception: pass
     AGENT.start_thread()
     cf_mod.ensure_persisted(port)
     srv = ThreadingHTTPServer((host, port), Handler)

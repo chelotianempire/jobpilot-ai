@@ -286,6 +286,8 @@ def cmd_seed(args):
 
 
 def main(argv=None):
+    try: sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception: pass
     ap = argparse.ArgumentParser(description="Encrypted cloud-data sync for scheduled runs")
     sub = ap.add_subparsers(dest="cmd", required=True)
 

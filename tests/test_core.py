@@ -364,4 +364,36 @@ assert not _docs.ocr_online_available()
 # cloudflared: existing binary is reused as-is (no download triggered)
 if cf_mod.cloudflared_path():
     assert cf_mod.ensure_cloudflared() == cf_mod.cloudflared_path()
+
+# OpenRouter-style responses: content=None (reasoning models), list content,
+# top-level provider errors — none may crash with AttributeError/KeyError
+class _FakeHTTP:
+    def __init__(self, payload): self._p = payload
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def read(self): return json.dumps(self._p).encode()
+_orig_uopen = llm.urllib.request.urlopen
+_or_pool = {"ai_models_pool": json.dumps([{"id": "or", "base_url": "https://openrouter.ai/api/v1",
+                                            "api_key": "sk-test", "model": "openrouter/free", "enabled": True}])}
+try:
+    llm.urllib.request.urlopen = lambda req, timeout=0: _FakeHTTP(
+        {"choices": [{"message": {"content": None, "reasoning_content": "OK"}}]})
+    _out, _entry = llm.chat_auto(_or_pool, "generation", "Reply OK", "ping", max_tokens=64)
+    assert _out == "OK", _out
+    llm.urllib.request.urlopen = lambda req, timeout=0: _FakeHTTP(
+        {"choices": [{"message": {"content": [{"type": "text", "text": "Hel"}, {"type": "text", "text": "lo"}]}}]})
+    assert llm.chat_auto(_or_pool, "generation", "s", "u")[0] == "Hello"
+    llm.urllib.request.urlopen = lambda req, timeout=0: _FakeHTTP(
+        {"error": {"message": "No endpoints found for model", "code": 404}})
+    try:
+        llm.chat_auto(_or_pool, "generation", "s", "u"); assert False, "expected RuntimeError"
+    except RuntimeError as _e:
+        assert "No endpoints found" in str(_e), _e
+    llm.urllib.request.urlopen = lambda req, timeout=0: _FakeHTTP({"choices": [{"message": {"content": ""}}]})
+    try:
+        llm.chat_auto(_or_pool, "generation", "s", "u"); assert False, "expected RuntimeError on empty reply"
+    except RuntimeError as _e:
+        assert "empty reply" in str(_e), _e
+finally:
+    llm.urllib.request.urlopen = _orig_uopen
 print("ALL CORE TESTS PASSED")

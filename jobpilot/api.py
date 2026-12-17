@@ -611,7 +611,7 @@ class Handler(BaseHTTPRequestHandler):
             if not llm.configured(settings):
                 return self._err("AI not configured — add API key, base URL and model in Settings")
             try:
-                out, entry = llm.chat_auto(settings, "generation", "Reply with exactly: OK", "ping", max_tokens=10, timeout=30)
+                out, entry = llm.chat_auto(settings, "generation", "Reply with exactly: OK", "ping", max_tokens=64, timeout=30)
                 return self._ok({"ok": True, "reply": out[:120], "model": entry["model"]})
             except Exception as e:
                 return self._err(f"AI connection failed: {type(e).__name__}: {e}")

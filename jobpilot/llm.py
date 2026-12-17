@@ -154,7 +154,24 @@ def chat(settings, system, user, max_tokens=900, timeout=45, model=None, base_ur
     })
     with urllib.request.urlopen(req, timeout=timeout) as r:
         data = json.loads(r.read().decode("utf-8", "ignore"))
-    return data["choices"][0]["message"]["content"].strip()
+    # Provider error payloads (OpenRouter etc.) arrive as a top-level "error"
+    # even with HTTP 200 — surface the message instead of a KeyError.
+    if isinstance(data, dict) and data.get("error"):
+        err = data["error"]
+        msg = err.get("message") if isinstance(err, dict) else str(err)
+        raise RuntimeError(f"provider error: {msg}"[:300])
+    choices = (data or {}).get("choices") or []
+    if not choices:
+        raise RuntimeError("provider returned no choices: " + json.dumps(data)[:200])
+    message = choices[0].get("message") or {}
+    content = message.get("content")
+    # Some providers return content as a list of parts; reasoning/free models
+    # may return content=None with the text only in reasoning_content.
+    if isinstance(content, list):
+        content = "".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in content)
+    if not content:
+        content = message.get("reasoning_content") or message.get("reasoning") or ""
+    return (content or "").strip()
 
 
 def chat_auto(settings, task, system, user, max_tokens=900, timeout=45):
@@ -165,8 +182,11 @@ def chat_auto(settings, task, system, user, max_tokens=900, timeout=45):
     last = None
     for e in ranked[:4]:
         try:
-            return chat(settings, system, user, max_tokens=max_tokens, timeout=timeout,
-                        model=e["model"], base_url=e["base_url"], api_key=e["api_key"]), e
+            text = chat(settings, system, user, max_tokens=max_tokens, timeout=timeout,
+                        model=e["model"], base_url=e["base_url"], api_key=e["api_key"])
+            if text:
+                return text, e
+            last = RuntimeError(f"model {e['model']} returned an empty reply")
         except Exception as ex:
             last = ex
     raise last

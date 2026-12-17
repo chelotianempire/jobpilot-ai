@@ -780,7 +780,7 @@ def build_report(since_iso="", cloud_only=None):
     _prep_f = " AND origin='cloud'" if cloud_only else ""
     _msg_f = " AND origin='cloud'" if cloud_only else ""
     since = since_iso or (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
-    runs = db.rows(f"SELECT started_at, detail FROM agent_runs WHERE started_at>=?{_run_f} ORDER BY started_at", (since,))
+    runs = db.rows(f"SELECT started_at, detail, jobs_found FROM agent_runs WHERE started_at>=?{_run_f} ORDER BY started_at", (since,))
     fetched = sum(r.get("jobs_found") or 0 for r in runs)
     sent_rows = db.rows(f"""SELECT a.recipient, a.provider_ref, a.submitted_at, j.title, j.company
                            FROM applications a JOIN jobs j ON j.id=a.job_id

@@ -1134,6 +1134,8 @@ db.execute("INSERT INTO agent_runs(id,started_at,status,mode,detail,jobs_found) 
 _rep_cloud = _agent_mod.build_report(since_iso="2000-01-01T00:00:00+00:00", cloud_only=True)
 _rep_local = _agent_mod.build_report(since_iso="2000-01-01T00:00:00+00:00", cloud_only=False)
 assert "LocalOnlyCo" not in _rep_cloud and "local-probe-run" not in _rep_cloud, _rep_cloud  # local work never in cloud report
+_exp_fetched = sum(r["jobs_found"] or 0 for r in db.rows("SELECT jobs_found FROM agent_runs WHERE mode='cloud' AND started_at>='2000-01-01T00:00:00+00:00'"))
+assert f"jobs fetched: {_exp_fetched}" in _rep_cloud, _rep_cloud
 assert "LocalOnlyCo" in _rep_local and "local-probe-run" in _rep_local, _rep_local
 # A board service address in the listing excerpt is NOT the employer's listed
 # email: prepare must ignore it and use the address listed on the posting.

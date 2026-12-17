@@ -53,7 +53,34 @@ prompt_secret() { # $1=varname $2=prompt -> prints value
   printf '%s' "${!var:-$val}"
 }
 DATA_KEY="$(prompt_secret JOBPILOT_DATA_KEY 'JOBPILOT_DATA_KEY (blank = empty first-run wizard)')"
-TUNNEL_TOKEN="$(prompt_secret CLOUDFLARE_TUNNEL_TOKEN 'CLOUDFLARE_TUNNEL_TOKEN (blank = skip tunnel)')"
+# Existing named-tunnel credentials copied to ./cloudflared/ (the .json whose
+# filename is the tunnel UUID + cert.pem) take precedence over a token:
+# the SAME tunnel/hostname moves to this server, no dashboard changes.
+TUNNEL_CREDS="$(ls cloudflared/*.json 2>/dev/null | head -n1 || true)"
+TUNNEL_TOKEN=""
+if [ -z "$TUNNEL_CREDS" ]; then
+  TUNNEL_TOKEN="$(prompt_secret CLOUDFLARE_TUNNEL_TOKEN 'CLOUDFLARE_TUNNEL_TOKEN (blank = skip tunnel)')"
+else
+  TUNNEL_UUID="$(basename "$TUNNEL_CREDS" .json)"
+  HOSTNAME_CFG="$(grep -m1 '^  - hostname:' cloudflared/config.yml 2>/dev/null | awk '{print $3}' || true)"
+  echo "Using existing tunnel credentials (tunnel $TUNNEL_UUID${HOSTNAME_CFG:+, hostname $HOSTNAME_CFG})"
+  cat > cloudflared/config.yml <<EOF
+tunnel: $TUNNEL_UUID
+credentials-file: /etc/cloudflared/$TUNNEL_UUID.json
+ingress:
+  - hostname: ${HOSTNAME_CFG:-jobpilot.example.com}
+    service: http://jobpilot:8765
+  - service: http_status:404
+EOF
+  cat > docker-compose.override.yml <<EOF
+services:
+  cloudflared:
+    volumes:
+      - ./cloudflared:/etc/cloudflared:ro
+    command: tunnel --no-autoupdate --config /etc/cloudflared/config.yml run $TUNNEL_UUID
+EOF
+  echo "Wrote cloudflared/config.yml + docker-compose.override.yml (tunnel-creds mode)"
+fi
 
 umask 077
 {
@@ -75,7 +102,7 @@ if command -v ufw >/dev/null 2>&1; then
 fi
 
 # --- Start ---------------------------------------------------------------------
-if [ -n "$TUNNEL_TOKEN" ]; then
+if [ -n "${TUNNEL_CREDS:-}" ] || [ -n "$TUNNEL_TOKEN" ]; then
   docker compose --profile tunnel up -d --build
 else
   docker compose up -d --build
@@ -105,5 +132,8 @@ Next steps:
   2. Sign in (your existing password). Verify Settings: SMTP ready, profile present.
   3. ONLY after that works: pause the GitHub Actions schedule on the
      Cloud Command page, so only this server executes scans/sends.
+     If you moved an existing named tunnel here: stop the old connector
+     (local PC tunnel/app) right after verifying — never run both, or
+     requests split between two databases.
   Updates later:  cd $APP_DIR && git pull && docker compose up -d --build
 EOF

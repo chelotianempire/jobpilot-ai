@@ -270,7 +270,13 @@ def _facts(profile):
 
 GEN_SYSTEM = ("You are JobPilot's Generation Agent. Write a job application using ONLY the "
   "confirmed facts supplied. Never invent skills, years, qualifications, employers or achievements. "
-  "If a fact is absent, omit it. Reply with ONLY a JSON object: "
+  "If a fact is absent, omit it. Structure the email body with real paragraphs, never a dumped CV: "
+  "greeting; one short paragraph saying you apply for the role and why you fit (1-2 sentences, do not paste the whole summary); "
+  "a 'Recent highlights:' block of at most 3 short bullet points using only metrics/facts given; "
+  "one 'Relevant skills:' line (max 8); one 'Education:' line; a brief closing offering an interview. "
+  "Body total 150-230 words. Do NOT add any sign-off/contact block (no name/email/phone signature — one is appended separately). "
+  "Write the cover_letter similarly structured as a letter (it may end with Kind regards and the name). "
+  "Reply with ONLY a JSON object: "
   '{"subject": "...", "body": "...", "cover_letter": "..."}')
 
 def _strip_signoff(body, profile=None):
@@ -300,14 +306,20 @@ def _strip_signoff(body, profile=None):
         lines.pop()
     return "\n".join(lines).strip() + "\n"
 
-def generate_application(settings, profile, job, attachments=()):
+_STYLE_GUIDANCE = {
+    "short": "STYLE SHORT: body 100-140 words, one-sentence intro, max 2 highlight bullets, no certifications block.",
+    "detailed": "STYLE DETAILED: body 240-300 words, up to 3 intro sentences, up to 4 highlight bullets, include a certifications line when facts are given.",
+}
+
+def generate_application(settings, profile, job, attachments=(), style="standard"):
     """Returns validated dict or None (caller falls back to local template)."""
     if not configured_for(settings, "generation"): return None
     user = json.dumps({"confirmed_facts": _facts(profile),
                        "job": {k: job.get(k, "") for k in ("title","company","location","description")},
                        "attachments": list(attachments)}, ensure_ascii=False)[:9000]
+    system = GEN_SYSTEM + ((" " + _STYLE_GUIDANCE[style]) if style in _STYLE_GUIDANCE else "")
     try:
-        text, _entry = chat_auto(settings, "generation", GEN_SYSTEM, user, max_tokens=1400)
+        text, _entry = chat_auto(settings, "generation", system, user, max_tokens=1400)
         obj = _parse_json_obj(text)
     except Exception:
         return None

@@ -464,7 +464,7 @@ async function loadJobs(){
       <div class="row-between"><span class="pill">${esc(j.source||"")}</span>${bandPill(j.band,j.score)}</div>
       <h4>${esc(j.title)}</h4><div class="co">${esc(j.company||"")} ${j.location?"· "+esc(j.location):""}</div>
       ${j.excerpt?`<p class="hint mt" style="display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden">${esc(j.excerpt.replace(/<[^>]+>/g,""))}</p>`:""}
-      <div class="meta"><span class="pill grey">${esc(j.arrangement||"—")}</span>${scopePill(j.scope)}${j.salary?`<span class="pill grey">${esc(j.salary)}</span>`:""}${j.apply_email?`<span class="pill green">Email apply</span>`:`<span class="pill amber">Online form</span>`}${j.app_status?statusPill(j.app_status):""}</div>
+      <div class="meta"><span class="pill grey">${esc(j.arrangement||"—")}</span>${scopePill(j.scope)}${j.salary?`<span class="pill grey">${esc(j.salary)}</span>`:""}${j.apply_email?`<span class="pill green">Email apply</span>`:`<span class="pill amber">Online form</span>`}${j.app_status?statusPill(j.app_status):""}${j.status==="discarded"?`<span class="pill red">Discarded</span>`:""}</div>
       <div class="foot"><div class="score">${scoreRing(j.score)}</div><div class="muted">${fmtDate(j.published_at||j.discovered_at)}</div></div>
     </article>`).join("");
 }
@@ -479,6 +479,7 @@ async function openJob(id){
       <div style="display:flex;gap:8px;flex-wrap:wrap">
         ${j.url?`<a class="btn ghost sm" href="${esc(j.url)}" target="_blank" rel="noopener">Open original listing ↗</a>`:""}
         ${j.application?`<button class="btn sm" onclick="closeModal('jobModal');openApp('${j.application.id}')">View application</button>`
+          : j.status==="discarded" ? `<span class="pill red">Discarded</span><button class="btn sm" onclick="restoreJob('${j.id}')">Restore job</button>`
           :`<button class="btn sm" onclick="prepareJob('${j.id}')">Prepare application</button>`}
       </div></div>
       ${j.apply_email?`<p class="mb"><span class="pill green">Employer-published email:</span> <b>${esc(j.apply_email)}</b></p>`:`<p class="mb"><span class="pill amber">No published email</span> <span class="muted">Preparing this creates a manual handoff with the direct link — never a fake “sent”.</span></p>`}
@@ -547,6 +548,7 @@ ${esc(displayBody)}</pre>
         ${a.method==="email" && a.status==="Prepared" ? (emailOk
           ? `<button class="btn" onclick="submitApp('${a.id}')">Send application</button>`
           : `<span class="pill amber">Approved — email setup required to send</span><button class="btn" disabled title="Configure email in Settings first">Send locked</button><button class="btn ghost sm" onclick="closeModal('appModal');go('settings')">Set up email now</button><span class="hint">Missing: ${esc(emailMissing.join(", ")||"SMTP settings")}</span>`) : ""}
+        ${(a.status==="Awaiting approval"||a.status==="Prepared"||a.status==="Manual action required")?`<span style="display:flex;gap:6px;align-items:center"><select id="regenStyle" class="inp" style="width:auto" title="Draft style"><option value="standard">Standard</option><option value="short">Shorter</option><option value="detailed">More detail</option></select><button class="btn ghost sm" onclick="regenerateApp('${a.id}')">↻ Regenerate draft</button></span>`:""}
         ${(a.status==="Awaiting approval"||a.status==="Prepared")?`<button class="btn danger sm" onclick="discardApp('${a.id}')">Discard draft</button>`:""}
         ${a.job_url?`<a class="btn ghost sm" href="${esc(a.job_url)}" target="_blank" rel="noopener">Original listing ↗</a>`:""}
         <select class="inp" style="width:auto" onchange="setAppStatus('${a.id}',this.value)">${STATUSES.map(s=>`<option ${s===a.status?"selected":""}>${s}</option>`).join("")}</select>
@@ -561,10 +563,25 @@ async function discardApp(id){
   if(!confirm("Discard this pending application?\n\nThe draft will be deleted permanently (this cannot be undone). The job itself stays in Jobs, so you can prepare it again later if you change your mind.")) return;
   try{
     await api(`/api/applications/${id}`,{method:"DELETE"});
-    toast("Pending application discarded");
+    toast("Discarded — this job won't be rediscovered (restore it anytime from Jobs → Discarded)");
     if($("#appModal").classList.contains("open")) closeModal('appModal');
     if(state.view==="handoffs") loadHandoffs();
     loadApps(); refreshDashMeta();
+  }catch(e){ toast(e.message,true); }
+}
+async function regenerateApp(id){
+  const style = ($("#regenStyle")||{}).value || "standard";
+  try{
+    await api(`/api/applications/${id}/regenerate`,{method:"POST",body:JSON.stringify({style})});
+    toast("Draft regenerated ("+style+") — review it before approving");
+    if($("#appModal").classList.contains("open")) openApp(id); else loadApps();
+  }catch(e){ toast(e.message,true); }
+}
+async function restoreJob(id){
+  try{
+    await api(`/api/jobs/${id}/restore`,{method:"POST",body:"{}"});
+    toast("Job restored — it can be prepared again");
+    closeModal('jobModal'); loadJobs(); refreshDashMeta();
   }catch(e){ toast(e.message,true); }
 }
 async function approveOnlyApp(id){
@@ -632,7 +649,8 @@ async function loadHandoffs(){
       ${h.url?`<a class="btn" href="${esc(h.url)}" target="_blank" rel="noopener">Continue application ↗</a>
       <button class="btn sm" onclick="handoffAssist('${h.id}')">✦ Assist form — fill it for me</button>`:""}
       <button class="btn ghost sm" onclick="handoffAct('${h.id}','complete')">I submitted it</button>
-      <button class="btn danger sm" onclick="handoffAct('${h.id}','skip')">Not pursuing</button></div>`:""}
+      <button class="btn danger sm" onclick="handoffAct('${h.id}','skip')">Not pursuing</button>
+      ${h.application_id?`<button class="btn danger sm" title="Discard this handoff and its draft permanently — the job won't be rediscovered again" onclick="discardApp('${h.application_id}')">Discard</button>`:""}</div>`:""}
     </div>`).join("");
 }
 async function handoffAct(id, act){ await api(`/api/handoffs/${id}/${act}`,{method:"POST",body:"{}"}); toast(act==="complete"?"Marked submitted — nice one":"Handoff closed"); loadHandoffs(); refreshDashMeta(); }

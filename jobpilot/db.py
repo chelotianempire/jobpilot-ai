@@ -263,7 +263,17 @@ def _is_same_listing(old, new):
         return _jaccard(od, nd) >= 0.45 or bool(loc_same)
     return False
 
+_UPSERT_LOCK = threading.Lock()
+
 def upsert_job(job):
+    """Serialized wrapper: scan producers fetch from several boards in
+    parallel threads — without the lock, the same listing arriving from two
+    boards at once races check-then-insert and lands as two job rows (and
+    eventually two applications)."""
+    with _UPSERT_LOCK:
+        return _upsert_job_impl(job)
+
+def _upsert_job_impl(job):
     """Returns (job_id, is_new). Cross-site duplicates resolve to the
     existing job row, so one listing can never become two applications."""
     key = dedupe_key(job)

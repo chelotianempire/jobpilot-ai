@@ -10,10 +10,10 @@ _PREPARE_LOCK = threading.RLock()  # serialize draft creation (idempotency under
 from . import cleanup, db, discovery, generator, llm, mailer, notify, places
 from .matching import score_job
 
-def _generate_smart(settings, profile, job, attachments):
+def _generate_smart(settings, profile, job, attachments, style="standard"):
     """Generation Agent: AI model when delegated+configured, local template otherwise."""
     if llm.configured_for(settings, "generation"):
-        got = llm.generate_application(settings, profile, job, attachments)
+        got = llm.generate_application(settings, profile, job, attachments, style=style)
         _on, model = llm.agent_cfg(settings, "generation")
         if got:
             db.log_activity("ai", "Generation Agent (AI) drafted application",
@@ -21,7 +21,33 @@ def _generate_smart(settings, profile, job, attachments):
             return got
         db.log_activity("ai", "Generation Agent fell back to local template",
                         "AI generation failed or returned nothing usable")
-    return generator.generate(profile, job, attachments)
+    return generator.generate(profile, job, attachments, style=style)
+
+_REGEN_BLOCKED = {"Submitted", "Acknowledged", "Interview", "Assessment requested", "Offer received",
+                  "Accepted", "Declined", "Rejected", "Withdrawn", "Failed / expired"}
+
+def regenerate_application(app_id, style="standard"):
+    """Re-cut a pending draft's text (standard/short/detailed) before approval.
+    Keeps recipient/method/status/attachments; honours a quoted subject when
+    the posting demands one. Returns (application_row, "") or (None, error)."""
+    if style not in ("standard", "short", "detailed"): style = "standard"
+    app = db.row("SELECT * FROM applications WHERE id=?", (app_id,))
+    if not app: return None, "application not found"
+    if (app.get("status") or "") in _REGEN_BLOCKED:
+        return None, f"cannot regenerate a {app['status']} application"
+    job = db.row("SELECT * FROM jobs WHERE id=?", (app["job_id"],))
+    if not job: return None, "job not found"
+    if (job.get("status") or "") == "discarded": return None, "job was discarded — restore it first"
+    settings = db.get_settings(); profile = db.get_profile()
+    try: atts = json.loads(app.get("attachments") or "[]")
+    except Exception: atts = []
+    gen = _generate_smart(settings, profile, job, atts, style=style)
+    quote = discovery.find_subject_quote(job.get("description", "") or "")
+    if quote: gen = {**gen, "subject": quote[:200]}
+    db.execute("UPDATE applications SET subject=?, body=?, cover_letter=?, updated_at=? WHERE id=?",
+               (gen["subject"], gen["body"], gen["cover_letter"], db.now_iso(), app_id))
+    db.add_event(app_id, "Draft regenerated", f"Style: {style} — review the new draft before approving.")
+    return db.row("SELECT * FROM applications WHERE id=?", (app_id,)), ""
 
 class Agent:
     def __init__(self):
@@ -226,8 +252,10 @@ class Agent:
         _before_jobs = db.row("SELECT COUNT(*) c FROM jobs")["c"]
         _before_matches = db.row("SELECT COUNT(*) c FROM matches")["c"]
         _kept = db.row(f"SELECT COUNT(*) c FROM jobs WHERE id IN ({_keep})")["c"]
-        db.execute(f"DELETE FROM matches WHERE job_id NOT IN ({_keep})")
-        db.execute(f"DELETE FROM jobs WHERE id NOT IN ({_keep})")
+        # Discarded tombstones survive rediscovery too — otherwise the next
+        # scan would resurrect listings the user explicitly threw away.
+        db.execute(f"DELETE FROM matches WHERE job_id NOT IN ({_keep}) AND job_id NOT IN (SELECT id FROM jobs WHERE status='discarded')")
+        db.execute(f"DELETE FROM jobs WHERE id NOT IN ({_keep}) AND COALESCE(status,'') <> 'discarded'")
         _removed_jobs = _before_jobs - db.row("SELECT COUNT(*) c FROM jobs")["c"]
         _removed_matches = _before_matches - db.row("SELECT COUNT(*) c FROM matches")["c"]
         db.log_activity("agent", "Rediscover: found pool wiped",
@@ -367,6 +395,7 @@ class Agent:
         threshold = int(settings.get("match_threshold") or profile.get("match_threshold") or 70)
         existing = db.row("SELECT id FROM applications WHERE job_id=?", (job_id,))
         if existing: return res
+        if (job.get("status") or "") == "discarded": return res  # tombstoned by the user — never re-prepare
         # Approval policy:
         #  approval = never self-approve; drafts wait for the user's Approve button
         #  hybrid   = auto-approve (+queue send) at 85+ eligible
@@ -542,6 +571,7 @@ def _prepare_application_impl(job_id, profile, auto_approve=False):
     Form jobs -> Manual handoff."""
     job = db.row("SELECT * FROM jobs WHERE id=?", (job_id,))
     if not job: return None
+    if (job.get("status") or "") == "discarded": return None  # user threw this listing away — stays thrown away
     existing = db.row("SELECT * FROM applications WHERE job_id=?", (job_id,))
     if existing: return existing  # idempotent: no duplicate drafts/handoffs/events
     settings = db.get_settings()

@@ -161,6 +161,15 @@ gen = generate(profile, job, ["Jane_CV.pdf"])
 assert "Jane Doe" in gen["subject"] and "Accountant" in gen["body"]
 assert "jane@example.com" not in gen["body"] and gen["body"].rstrip().endswith("Thank you for your consideration.")  # no sign-off block in emails
 assert "Jane Doe" in gen["cover_letter"]  # cover letters keep their sign-off
+assert "Recent highlights:" in gen["body"] and "•" in gen["body"] and gen["body"].count("\n\n") >= 3  # structured paragraphs + bullets
+assert "Relevant skills:" in gen["body"] and "Education:" in gen["body"]
+_long_exp = ("Managed accounts payable and reconciliations across many branches and offices. " * 12) + "Reduced processing time by 40% through automation of bank statements."
+_gen2 = generate(dict(profile, experience=_long_exp), job, [])
+assert "Reduced processing time by 40% through automation of bank statements." in _gen2["body"]  # complete metric sentence survives
+assert "branches and offices. Managed accounts payable and reconciliations across many branches" not in _gen2["body"]  # no dumped-CV wall / mid-word cuts
+assert "…branches and offices. Managed" not in _gen2["body"] and len(_gen2["body"]) < 2500
+_rich_prof = dict(profile, experience=_long_exp + " Reduced processing time by 40% through automation.")
+assert len(generate(_rich_prof, job, [], style="short")["body"]) < len(generate(_rich_prof, job, [])["body"]) < len(generate(_rich_prof, job, [], style="detailed")["body"])
 from jobpilot.llm import _strip_signoff as _llm_strip
 assert _llm_strip("Dear team,\nPlease consider me.\n\nKind regards,\nJane Doe\njane@example.com\n+254700000000", profile).endswith("Please consider me.\n")
 assert _llm_strip("Dear team,\nPlease consider me.\nJane Doe\njane@example.com", profile).endswith("Please consider me.\n")
@@ -934,6 +943,16 @@ _h._delete(f"/api/applications/{_dup_app['id']}")
 assert db.row("SELECT id FROM applications WHERE id=?", (_dup_app["id"],)) is None
 assert db.row("SELECT COUNT(*) c FROM app_events WHERE application_id=?", (_dup_app["id"],))["c"] == 0
 assert db.row("SELECT id FROM jobs WHERE id=?", (_dup_job_id,)) is not None
+# ...but the job is tombstoned: never re-prepared, hidden from lists, and it
+# survives a Rediscover wipe until explicitly restored
+assert db.row("SELECT status FROM jobs WHERE id=?", (_dup_job_id,))["status"] == "discarded"
+assert _agent_mod.prepare_application(_dup_job_id, db.get_profile()) is None
+_h2._get("/api/jobs", {})
+assert _dup_job_id not in [j["id"] for j in _cap_list]
+_h2._get("/api/jobs", {"band": ["discarded"]})
+assert _dup_job_id in [j["id"] for j in _cap_list]
+_agent_mod.AGENT.rediscover()
+assert db.row("SELECT id FROM jobs WHERE id=?", (_dup_job_id,)) is not None
 
 # Board service addresses are not employer application emails; the posting's
 # own apply section wins over page-chrome contacts
@@ -971,5 +990,14 @@ assert "Kind regards," in _txt and _txt.rstrip().endswith("+254700000000"), _txt
 _msg2 = _mailer.build_message({"smtp_from": "me@gmail.com"}, {},
                               {"recipient": "hr@acme.com", "subject": "Application", "body": "Dear team,\nHi.\n"}, [])
 assert "+254700000000" not in _msg2.get_content()
+
+# Regenerate a pending draft in a chosen style; submitted/closed ones refuse
+_orig_status = db.row("SELECT status FROM applications WHERE id=?", (app1["id"],))["status"]
+_h._post(f"/api/applications/{app1['id']}/regenerate", {"style": "short"})
+assert _captured.get("status") == _orig_status and "Dear Hiring Team" in _captured.get("body", ""), _captured.get("status")
+db.execute("UPDATE applications SET status='Submitted' WHERE id=?", (app1["id"],))
+_none, _rerr = _agent_mod.regenerate_application(app1["id"])
+assert _none is None and "Submitted" in _rerr, _rerr
+db.execute("UPDATE applications SET status=? WHERE id=?", (_orig_status, app1["id"]))
 
 print("ALL CORE TESTS PASSED")

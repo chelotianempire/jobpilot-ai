@@ -1,5 +1,23 @@
 # Changelog
 
+## v1.1.10 — Structured application emails
+
+### Highlights
+- **Rebuilt email/cover-letter template:** greeting, short applying-for
+  paragraph, 1–2 summary sentences, metric-backed “Recent highlights”
+  bullets, a skills line and one education line — instead of dumping the
+  whole CV into one truncated paragraph (the old template cut facts
+  mid-word). AI drafts follow the same structure via the generation prompt.
+- **Duplicate listings fixed at the source:** job upserts are now serialized,
+  so the same role arriving from two boards in parallel during one scan can
+  no longer race into two job rows (and two applications).
+- **Regenerate any pending draft:** in the application detail view, re-cut
+  the email/cover text in Standard, Shorter or More-detail style before
+  approving (recipient, method and status are preserved; submitted/closed
+  applications refuse). Discard now also exists on manual handoffs, and
+  discarded jobs are tombstoned — hidden from lists, never re-prepared or
+  resurrected by Rediscover, until explicitly Restored.
+
 ## v1.1.9 — Your email signature, applied at send time
 
 ### Highlights
@@ -25,6 +43,13 @@
 - **No generated sign-off in application emails:** email bodies no longer
   append a name/contact sign-off block (your own email signature follows the
   message — duplicating it showed twice). Cover letters keep theirs.
+- **Discard works everywhere, permanently:** pending approvals *and* manual
+  handoffs now have Discard (list, detail and handoff cards). Discarding
+  tombstones the job (`status='discarded'`): it is hidden from job lists
+  (find it under Match band → Discarded to Restore), never re-prepared on
+  later scans, and survives a Rediscover wipe — discarded means discarded,
+  with no duplicate applications resurrecting it. Restoring clears the
+  tombstone.
 
 ## v1.1.7 — Local-only scans in Restricted mode, experience limit, inbox hygiene
 

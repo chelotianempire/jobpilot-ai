@@ -16,7 +16,7 @@ def _session_token(headers):
         kv = part.strip().split("=", 1)
         if len(kv) == 2 and kv[0] == "jp_session": return kv[1]
     return ""
-from .agent import AGENT, prepare_application, submit_application
+from .agent import AGENT, prepare_application, regenerate_application, submit_application
 from .discovery import find_apply_email
 from .matching import score_job
 
@@ -328,7 +328,11 @@ class Handler(BaseHTTPRequestHandler):
             args = []
             if search:
                 sql += " AND (lower(j.title) LIKE ? OR lower(j.company) LIKE ? OR lower(j.description) LIKE ?)"; args += [f"%{search}"]*3
-            if band: sql += " AND m.band=?"; args.append(band)
+            if band == "discarded":
+                sql += " AND j.status='discarded'"
+            else:
+                sql += " AND COALESCE(j.status,'') <> 'discarded'"  # tombstoned jobs stay out of every list until restored
+                if band: sql += " AND m.band=?"; args.append(band)
             if source: sql += " AND j.source=?"; args.append(source)
             if only_strong: sql += " AND m.score>=85"
             if min_score is not None: sql += " AND COALESCE(m.score,-1) >= ?"; args.append(min_score)
@@ -521,6 +525,13 @@ class Handler(BaseHTTPRequestHandler):
             res = score_job(db.get_profile(), db.row("SELECT * FROM jobs WHERE id=?", (jid,)))
             AGENT._score_and_maybe_apply(jid, db.get_profile(), db.get_settings())
             return self._ok({"id": jid, "is_new": is_new, "match": res}, 201)
+        m = re.match(r"^/api/jobs/([\w-]+)/restore$", path)
+        if m:
+            _job = db.row("SELECT * FROM jobs WHERE id=?", (m.group(1),))
+            if not _job: return self._err("job not found", 404)
+            db.execute("UPDATE jobs SET status='discovered' WHERE id=?", (m.group(1),))
+            db.log_activity("agent", f"Job restored: {_job.get('title','')}", "Discarded tombstone cleared — the job can be prepared and rescanned again.")
+            return self._ok(db.row("SELECT * FROM jobs WHERE id=?", (m.group(1),)))
         m = re.match(r"^/api/jobs/([\w-]+)/prepare$", path)
         if m:
             app = prepare_application(m.group(1), db.get_profile())
@@ -530,6 +541,11 @@ class Handler(BaseHTTPRequestHandler):
         if m:
             AGENT._score_and_maybe_apply(m.group(1), db.get_profile(), db.get_settings())
             return self._ok(db.row("SELECT * FROM matches WHERE job_id=?", (m.group(1),)))
+        m = re.match(r"^/api/applications/([\w-]+)/regenerate$", path)
+        if m:
+            _app2, _err = regenerate_application(m.group(1), ((body or {}).get("style") or "standard"))
+            if not _app2: return self._err(_err or "could not regenerate", 400)
+            return self._ok(_app2)
         m = re.match(r"^/api/applications/([\w-]+)/(approve|submit|status)$", path)
         if m:
             aid, action = m.group(1), m.group(2)
@@ -842,6 +858,8 @@ class Handler(BaseHTTPRequestHandler):
             db.execute("DELETE FROM handoffs WHERE application_id=?", (m.group(1),))
             db.execute("DELETE FROM app_events WHERE application_id=?", (m.group(1),))
             db.execute("DELETE FROM applications WHERE id=?", (m.group(1),))
+            if app.get("job_id"):  # tombstone: never rediscover/re-prepare this listing again (until restored)
+                db.execute("UPDATE jobs SET status='discarded' WHERE id=?", (app["job_id"],))
             db.log_activity("apply", "Application discarded",
                             f"{app.get('subject','')} — draft removed by user (job kept in Jobs for re-preparing).")
             return self._ok({"ok": True})

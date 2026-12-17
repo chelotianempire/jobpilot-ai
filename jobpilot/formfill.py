@@ -44,6 +44,16 @@ def available():
         return False
 
 
+def _launch_kwargs(settings):
+    """Chromium launch kwargs: always headed (the user must be able to act);
+    a custom browser path from Settings → Optional tools wins when set."""
+    kw = {"headless": False}
+    path = ((settings or {}).get("form_browser_path") or "").strip()
+    if path:
+        kw["executable_path"] = path
+    return kw
+
+
 def detect_blockers(text):
     """Human-action blockers visible on the page (reported, never bypassed)."""
     t = (text or "").lower()
@@ -163,10 +173,15 @@ def _assist_thread(url, profile, application, cv_path, handoff_id, job_title):
         from playwright.sync_api import sync_playwright
         with sync_playwright() as pw:
             try:
-                browser = pw.chromium.launch(headless=False)
+                launch_kw = _launch_kwargs(db.get_settings())
+            except Exception:
+                launch_kw = {"headless": False}
+            try:
+                browser = pw.chromium.launch(**launch_kw)
             except Exception as e:
                 db.log_activity("handoff", "Assisted form could not open a browser",
-                                f"{job_title}: {type(e).__name__} — install the browser once with: playwright install chromium")
+                                f"{job_title}: {type(e).__name__} — install the browser once with: playwright install chromium "
+                                "(or set an existing Chrome/Chromium path under Settings → Optional tools)")
                 return
             page = browser.new_page()
             page.goto(url, wait_until="domcontentloaded", timeout=45000)

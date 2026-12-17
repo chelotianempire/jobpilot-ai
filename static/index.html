@@ -227,6 +227,13 @@
           </div>
           <div class="mt"><button class="btn sm" type="submit">Save inbox settings</button></div>
         </form>
+        <form class="settings-group card" data-group="Optional tools"><div class="row-between"><h3>Optional tools — OCR &amp; form browser</h3></div><p class="hint mb mt">Everything here is optional and only wires up external programs you install yourself. Leave blank to auto-detect.</p>
+          <div class="grid2">
+            <div class="field"><label>Tesseract OCR path (scanned CVs)</label><input class="inp" name="tesseract_cmd" placeholder="Leave blank = auto-detect"><span class="hint" id="ocrState">Install: Tesseract OCR + <span class="kbd">pip install pytesseract</span>, then set the tesseract.exe path here if it isn't found automatically.</span></div>
+            <div class="field"><label>Chromium / Chrome path (form assist)</label><input class="inp" name="form_browser_path" placeholder="Leave blank = Playwright browser"><span class="hint" id="formBrowserState">Install once with <span class="kbd">playwright install chromium</span>, or point this at an existing chrome.exe.</span></div>
+          </div>
+          <div class="mt"><button class="btn sm" type="submit">Save optional tools</button></div>
+        </form>
         <form class="settings-group card" data-group="AI agents"><div class="row-between"><h3>AI agents (optional)</h3><span class="pill grey" id="aiStatus">Local agents only</span></div>
           <p class="hint mb mt"><b>You only paste keys — JobPilot delegates automatically.</b> Popular free/open providers are preconfigured below: paste your key into a row and Save (Ollama needs none). Add any other OpenAI-compatible endpoint with “+ Add a model”. For each task the app picks the best available model by ability — strongest writer for applications, fastest for extraction/summaries/classification — and falls through to the next model, then local rules, if one fails. Keys stay only in your local SQLite database and are never shown again.</p>
           <div id="aiPoolList"></div>

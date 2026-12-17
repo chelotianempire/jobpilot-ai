@@ -635,6 +635,10 @@ async function loadSettings(){
     else { gs.className="pill grey"; gs.textContent="Not connected"; } }
   const gsec = $("#gmailSecretState");
   if(gsec) gsec.textContent = s.gmail_client_secret_set ? "A client secret is saved — leave blank to keep it." : "";
+  const os_ = $("#ocrState");
+  if(os_) os_.innerHTML = (s.ocr_available ? "✓ <b>OCR ready</b> — scanned CVs will be read. " : "OCR not detected yet. ") + 'Install: Tesseract OCR + <span class="kbd">pip install pytesseract</span>, then set the tesseract.exe path above if needed.';
+  const fbs = $("#formBrowserState");
+  if(fbs) fbs.innerHTML = (s.form_browser_available ? "✓ <b>Playwright found</b> — form assist can open a browser (install its Chromium once if the first assist says the browser is missing). " : "Playwright not detected. ") + 'One-time: <span class="kbd">playwright install chromium</span>, or set a chrome.exe path above.';
   $("#imapPassState").textContent = s.imap_pass_set ? "A password is saved — leave blank to keep it." : "No password saved yet.";
   const ss = $("#smtpStatus");
   if(ss){ if(s.email_configured){ ss.className="pill green"; ss.textContent="Configured ✓ sending enabled"; }

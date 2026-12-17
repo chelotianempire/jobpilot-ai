@@ -307,4 +307,12 @@ try:
     assert not _submitted, "form-filler must NEVER submit"
 except Exception as _e:  # no browser in this environment -> mapping tests above still ran
     print("formfill browser smoke skipped:", type(_e).__name__)
+
+# optional-tools settings: tesseract path + browser path come from Settings
+assert _ff._launch_kwargs({}) == {"headless": False}
+assert _ff._launch_kwargs({"form_browser_path": "C:/Chrome/chrome.exe"}) == \
+    {"headless": False, "executable_path": "C:/Chrome/chrome.exe"}
+db.set_settings({"tesseract_cmd": "C:/Tools/tesseract.exe"})
+assert _docs._tesseract_cmd() == "C:/Tools/tesseract.exe"
+db.set_settings({"tesseract_cmd": ""})
 print("ALL CORE TESTS PASSED")

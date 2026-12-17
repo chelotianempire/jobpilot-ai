@@ -34,6 +34,8 @@ def _pub_settings(s):
     out["ai_key_set"] = bool(s.get("ai_api_key"))
     out["gmail_client_secret_set"] = bool(s.get("gmail_client_secret"))
     out["gmail_connected"] = bool(s.get("gmail_refresh_token") and s.get("gmail_client_id"))
+    out["ocr_available"] = docs_mod.ocr_available()
+    out["form_browser_available"] = formfill.available()
     out["email_configured"] = mailer.smtp_ready(s)
     out["email_missing"] = mailer.smtp_missing(s)
     out["ai_configured"] = llm.configured(s)

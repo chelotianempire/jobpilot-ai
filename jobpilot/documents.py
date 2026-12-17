@@ -23,7 +23,20 @@ def classify(filename, text=""):
     return "Other"
 
 OCR_INSTALL_HINT = ("install Tesseract OCR and run: pip install pytesseract "
-                    "(or set TESSERACT_CMD to the tesseract executable)")
+                    "(or set its path under Settings → Optional tools)")
+
+def _tesseract_cmd():
+    """Tesseract executable: Settings (Optional tools) → TESSERACT_CMD env →
+    PATH lookup. Consults settings only when the DB is already connected
+    (no side-effect connects from document handling)."""
+    try:
+        from . import db as _db
+        if getattr(_db, "_conn", None) is not None:
+            v = (_db.get_settings().get("tesseract_cmd") or "").strip()
+            if v: return v
+    except Exception:
+        pass
+    return os.environ.get("TESSERACT_CMD") or shutil.which("tesseract") or "tesseract"
 
 def ocr_available():
     """True when pytesseract + a tesseract binary are usable."""
@@ -31,7 +44,8 @@ def ocr_available():
         import pytesseract  # noqa: F401
     except Exception:
         return False
-    return bool(os.environ.get("TESSERACT_CMD") or shutil.which("tesseract"))
+    cmd = _tesseract_cmd()
+    return bool(os.path.isfile(cmd) or shutil.which(cmd))
 
 def _ocr_image_bytes(data):
     """OCR one image (PNG/JPG bytes) -> text ('' when OCR unavailable/fails)."""
@@ -40,8 +54,7 @@ def _ocr_image_bytes(data):
     try:
         import pytesseract
         from PIL import Image
-        if os.environ.get("TESSERACT_CMD"):
-            pytesseract.pytesseract.tesseract_cmd = os.environ["TESSERACT_CMD"]
+        pytesseract.pytesseract.tesseract_cmd = _tesseract_cmd()
         return pytesseract.image_to_string(Image.open(io.BytesIO(data))).strip()
     except Exception:
         return ""

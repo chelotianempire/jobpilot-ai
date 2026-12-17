@@ -128,7 +128,7 @@ DEFAULT_SETTINGS = {
     "career_pages": "",
     "smtp_host": "", "smtp_port": "587", "smtp_user": "", "smtp_pass": "", "smtp_from": "",
     "smtp_tls": "true", "imap_host": "", "imap_port": "993", "imap_user": "", "imap_pass": "",
-    "imap_watermark": "",
+    "imap_watermark": "", "last_cleanup_at": "",
     "notifications": "true",
     "ai_base_url": "https://api.openai.com/v1", "ai_api_key": "", "ai_model": "gpt-4o-mini",
     # Specialist-agent delegation: per-agent AI on/off + optional model override

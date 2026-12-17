@@ -22,7 +22,9 @@ def generate(profile, job, attachments=()):
     bg = " ".join(background) or "Please refer to my attached CV for details of my background."
     contact_line = " · ".join(_lines(profile.get("email",""), profile.get("phone","")))
     contact = " ".join(_lines(profile.get("email",""), profile.get("phone",""), profile.get("location","")))
-    signoff = "\n".join(_lines(name, contact_line, profile.get("location","")))
+    # No sign-off block in the email body: the sender's own email signature
+    # (in their mail app/account) follows the message — duplicating it here
+    # would show the name/contact twice. Cover letters keep theirs below.
     attach_note = ""
     if attachments:
         attach_note = "\nAttached: " + ", ".join(attachments) + "\n"
@@ -37,8 +39,7 @@ I am writing to apply for the {title} position{_addr(job)}.
 
 I would welcome the opportunity to discuss how my background fits this role. I am available for an interview at your convenience.{_avail(profile)}
 {attach_note}
-{'Thank you for your consideration.'}
-{signoff}
+Thank you for your consideration.
 """.strip() + "\n"
 
     cover = f"""{name}

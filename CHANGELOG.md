@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.1.8 — Upgrade wizard flow
+
+### Highlights
+- **Auto-detect → prompt → wizard, in one click:** update notifications now
+  land directly on the App updates card (their Review button maps to it and
+  the card scrolls into view), opening Settings auto-checks for updates
+  (cached for an hour), and the Upgrade button appears as soon as a newer
+  release is found — confirm, and the installer runs and relaunches the app.
+  Published releases: https://github.com/chelotianempire/jobpilot-ai/releases
+- **No generated sign-off in application emails:** email bodies no longer
+  append a name/contact sign-off block (your own email signature follows the
+  message — duplicating it showed twice). Cover letters keep theirs.
+
 ## v1.1.7 — Local-only scans in Restricted mode, experience limit, inbox hygiene
 
 ### Highlights

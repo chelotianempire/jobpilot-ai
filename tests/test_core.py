@@ -159,6 +159,11 @@ assert _cp[0]["company"] == "Example" and _cp[0]["location"] == "Nairobi, Kenya"
 
 gen = generate(profile, job, ["Jane_CV.pdf"])
 assert "Jane Doe" in gen["subject"] and "Accountant" in gen["body"]
+assert "jane@example.com" not in gen["body"] and gen["body"].rstrip().endswith("Thank you for your consideration.")  # no sign-off block in emails
+assert "Jane Doe" in gen["cover_letter"]  # cover letters keep their sign-off
+from jobpilot.llm import _strip_signoff as _llm_strip
+assert _llm_strip("Dear team,\nPlease consider me.\n\nKind regards,\nJane Doe\njane@example.com\n+254700000000", profile).endswith("Please consider me.\n")
+assert _llm_strip("Dear team,\nPlease consider me.\nJane Doe\njane@example.com", profile).endswith("Please consider me.\n")
 assert "QuickBooks" in gen["body"]
 # blank fields are omitted, never invented
 gen2 = generate({}, {"title":"Clerk","company":"X"}, [])
@@ -878,5 +883,77 @@ try:
     assert db.row("SELECT COUNT(*) c FROM handoffs WHERE job_id=?", (_xjob_id,))["c"] == 0
 finally:
     _agent_mod.discovery._fetch_html_browser = _orig_detail_fetch
+
+# Role alignment: generic seniority words alone must not score full marks —
+# a Junior/Senior Music Teacher is not a match for a Junior Accountant target
+_mt_prof = dict(profile, target_titles="Junior Accountant, Treasury Accountant, Accountant, Finance Officer")
+_mt = score_job(_mt_prof, dict(job, title="JUNIOR & SENIOR SCHOOL MUSIC TEACHER",
+                               description="Music teacher required to teach music to classes.",
+                               requirements="", salary=""))
+assert _mt["components"]["role"] == 3 and _mt["score"] < 55, _mt
+assert score_job(_mt_prof, job)["components"]["role"] == 15  # Accountant title still aligns fully
+
+# Rediscover: unlinked found jobs/matches wiped, applied jobs kept
+_keep_id, _ = db.upsert_job({"title": "Rediscover Keep Probe", "company": "KeepCo",
+    "url": "", "description": "accountant role", "location": "Nairobi, Kenya", "source": "Probe"})
+_wipe_id, _ = db.upsert_job({"title": "Rediscover Wipe Probe", "company": "WipeCo",
+    "url": "", "description": "accountant role", "location": "Nairobi, Kenya", "source": "Probe"})
+db.execute("INSERT INTO matches(id,job_id,score,band,recommendation,created_at) VALUES(?,?,?,?,?,?)",
+           (db.new_id(), _wipe_id, 60, "Review", "review", db.now_iso()))
+_agent_mod.prepare_application(_keep_id, db.get_profile())
+_rr = _agent_mod.AGENT.rediscover()
+assert _rr["ok"] and _rr["removed_jobs"] >= 1, _rr
+assert db.row("SELECT id FROM jobs WHERE id=?", (_wipe_id,)) is None
+assert db.row("SELECT id FROM matches WHERE job_id=?", (_wipe_id,)) is None
+assert db.row("SELECT id FROM jobs WHERE id=?", (_keep_id,)) is not None
+assert db.row("SELECT COUNT(*) c FROM applications WHERE job_id=?", (_keep_id,))["c"] == 1
+
+# Manual-queue recheck: a posting whose detail page publishes an application
+# email converts its handoff into an awaiting-approval email draft
+_agent_mod.discovery._fetch_html_browser = lambda url, timeout=15: (
+    "<html><body><p>Send your application to vacancies@probe.co.ke. "
+    'Please quote "Accounts Clerk" in the email subject line.</p></body></html>')
+try:
+    _rc = _agent_mod.AGENT.recheck_manual_queue()
+finally:
+    _agent_mod.discovery._fetch_html_browser = _orig_detail_fetch
+assert _rc["converted"] >= 1, _rc
+_dup_app = db.row("SELECT * FROM applications WHERE job_id=?", (_dup_job_id,))
+assert _dup_app["method"] == "email" and _dup_app["recipient"] == "vacancies@probe.co.ke", _dup_app
+assert _dup_app["status"] == "Awaiting approval" and _dup_app["subject"] == "Accounts Clerk", _dup_app
+assert db.row("SELECT COUNT(*) c FROM handoffs WHERE job_id=?", (_dup_job_id,))["c"] == 0
+
+# Send-pending sweep: approved (Prepared) drafts are attempted now; with SMTP
+# unconfigured in the test DB they are reported not-sent, never silently dropped
+db.execute("UPDATE applications SET status='Prepared' WHERE id=?", (_dup_app["id"],))
+_sp = _agent_mod.AGENT.send_pending()
+assert _sp["checked"] >= 1 and _sp["sent"] == 0 and _sp["failed"] >= 1, _sp
+
+# Board service addresses are not employer application emails; the posting's
+# own apply section wins over page-chrome contacts
+assert _agent_mod._usable_board_email("services@myjobmag.co.ke") == ""
+assert _agent_mod._usable_board_email("vacancies@brookshine.ac.ke") == "vacancies@brookshine.ac.ke"
+assert _agent_mod._apply_section_email("Send your application to hr@acme.co.ke today. Footer: services@myjobmag.co.ke") == "hr@acme.co.ke"
+assert _agent_mod._apply_section_email("Footer contact services@myjobmag.co.ke for help") == ""
+
+# Auto-cleaner: old builds/installers/partials/orphans go, newest + user data stay
+import os as _os
+from jobpilot import cleanup as _cleanup_mod
+_croot = tmp / "projroot"; (_croot / "build" / "sub").mkdir(parents=True)
+(_croot / "build" / "sub" / "x.bin").write_bytes(b"x" * 100)
+(_croot / "release").mkdir(parents=True)
+_old_setup = _croot / "release" / "JobPilotAI-v1.0.0-Setup.exe"; _old_setup.write_bytes(b"old")
+_new_setup = _croot / "release" / "JobPilotAI-v9.9.9-Setup.exe"; _new_setup.write_bytes(b"new")
+_os.utime(_old_setup, (1000000000, 1000000000))
+_cdata = tmp / "cdata"; (_cdata / "updates").mkdir(parents=True); (_cdata / "generated").mkdir(parents=True)
+(_cdata / "updates" / "partial.exe.download").write_bytes(b"partial")
+(_cdata / "generated" / "deadbeef305059ba.txt").write_bytes(b"orphan")
+(_cdata / "generated" / f"{app1['id']}.txt").write_bytes(b"keep me")
+(_cdata / "jobpilot.db").write_bytes(b"USER DATA")
+_cst = _cleanup_mod.cleanup_artifacts(root=_croot, data_dir=_cdata, keep_releases=1)
+assert not (_croot / "build").exists() and _new_setup.exists() and not _old_setup.exists(), _cst
+assert not (_cdata / "updates" / "partial.exe.download").exists()
+assert not (_cdata / "generated" / "deadbeef305059ba.txt").exists() and (_cdata / "generated" / f"{app1['id']}.txt").exists()
+assert (_cdata / "jobpilot.db").exists() and _cst["items"] >= 4, _cst
 
 print("ALL CORE TESTS PASSED")

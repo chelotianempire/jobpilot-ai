@@ -144,15 +144,15 @@ def extract(filename, data):
             if text.strip():
                 return text.strip()[:60000], "extracted (partial text layer)"
             if ocr_available():
-                return "", "no-text-found (OCR read no text from this scanned PDF)"
-            return "", f"no-text-found (scanned PDF needs OCR — {OCR_INSTALL_HINT})"
+                return "", "needs OCR (scanned PDF — OCR read no text)"
+            return "", "needs OCR (scanned PDF)"
         if low.endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff")):
             ocr = _ocr_image_bytes(data)
             if ocr:
                 return ocr[:60000], "extracted (OCR)"
             if ocr_available():
-                return "", "no-text-found (OCR read no text from this image)"
-            return "", f"stored (image file — OCR unavailable: {OCR_INSTALL_HINT})"
+                return "", "needs OCR (image — OCR read no text)"
+            return "", "stored — needs OCR (image file)"
         if low.endswith(".docx"):
             import docx
             d = docx.Document(io.BytesIO(data))

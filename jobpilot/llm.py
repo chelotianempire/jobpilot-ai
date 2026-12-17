@@ -9,7 +9,7 @@ Failures fall through to the next-best available model, then to the
 built-in local agents. Prompts contain ONLY confirmed profile facts /
 the user's own document text; outputs are shape-validated.
 """
-import json, time, urllib.error, urllib.request
+import json, re, time, urllib.error, urllib.request
 
 AGENTS = ["generation", "document", "matching", "inbox"]
 AGENT_LABELS = {"generation": "Generation Agent", "document": "Document Agent",
@@ -273,6 +273,33 @@ GEN_SYSTEM = ("You are JobPilot's Generation Agent. Write a job application usin
   "If a fact is absent, omit it. Reply with ONLY a JSON object: "
   '{"subject": "...", "body": "...", "cover_letter": "..."}')
 
+def _strip_signoff(body, profile=None):
+    """Remove a trailing sign-off/contact block from an AI-drafted email body
+    (the sender's own email signature follows the message — never duplicate
+    it). Cuts from a salutation line (Kind regards, …) near the end, else
+    drops trailing lines that are just the profile name/email/phone/location."""
+    if not body: return body
+    lines = body.rstrip().splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    def _salute(l):
+        return bool(re.match(r"^(kind regards|best regards|warm regards|regards|sincerely|yours sincerely|yours faithfully|thank you|thanks|cheers),?$", l.strip().lower()))
+    for i in range(len(lines) - 1, max(-1, len(lines) - 7), -1):
+        if _salute(lines[i]):
+            lines = lines[:i]; break
+    else:
+        bits = {(profile or {}).get(k, "").strip().lower() for k in ("full_name", "email", "phone", "location")}
+        bits.discard("")
+        while lines:
+            t = lines[-1].strip().lower()
+            if t in bits or any(b and ("@" in b or len(re.sub(r"\D", "", b)) >= 9) and b in t for b in bits):
+                lines.pop()
+            else:
+                break
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return "\n".join(lines).strip() + "\n"
+
 def generate_application(settings, profile, job, attachments=()):
     """Returns validated dict or None (caller falls back to local template)."""
     if not configured_for(settings, "generation"): return None
@@ -286,7 +313,7 @@ def generate_application(settings, profile, job, attachments=()):
         return None
     if not obj or not str(obj.get("body") or "").strip(): return None
     return {"subject": str(obj.get("subject") or f"Application for {job.get('title','the role')}").strip()[:200],
-            "body": str(obj["body"]).strip()[:8000] + "\n",
+            "body": _strip_signoff(str(obj["body"]).strip()[:8000], profile),
             "cover_letter": str(obj.get("cover_letter") or obj["body"]).strip()[:8000]}
 
 

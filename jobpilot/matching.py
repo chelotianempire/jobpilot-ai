@@ -333,16 +333,32 @@ def score_job(profile, job):
     else:
         edu_pts = 3; missing.append("Listing mentions a qualification — add your education to verify")
 
-    # Role alignment (15)
-    targets = _words(profile.get("target_titles",""))
-    title_words = _words(job.get("title",""))
-    if not targets:
+    # Role alignment (15) — phrase/significant-word based. Generic seniority
+    # words (junior/senior/officer/assistant...) alone must NOT score full
+    # marks, or "Junior & Senior School Music Teacher" would match a
+    # "Junior Accountant" target. Full marks need a target phrase in the
+    # title; significant-word overlap (accountant, finance, treasury...) in
+    # the title scores partial; text-only overlap scores less.
+    _GENERIC_ROLE = {"junior","senior","assistant","associate","officer","manager","lead","principal",
+                     "executive","clerk","trainee","head","chief","staff","team","global","international",
+                     "general","deputy","the","and","of"}
+    _phrases = [re.sub(r"\s+", " ", s.strip().lower().replace("-", " "))
+                for s in re.split(r"[,;]", profile.get("target_titles", "")) if s.strip()]
+    _title_l = re.sub(r"\s+", " ", (job.get("title", "") or "").lower().replace("-", " "))
+    _title_words = _words(job.get("title", ""))
+    _sig_targets = set()
+    for _ph in _phrases:
+        _sig_targets |= {w for w in _words(_ph) if len(w) > 2 and w not in _GENERIC_ROLE}
+    if not _phrases:
         role_pts = 7; missing.append("Add target job titles to score role alignment")
+    elif any(re.search(r"(?<![a-z])" + re.escape(_ph) + r"(?![a-z])", _title_l) for _ph in _phrases):
+        role_pts = 15; evidence.append("Role title aligns with your target titles")
+    elif _sig_targets & _title_words:
+        role_pts = 9; evidence.append("Role title shares your target keywords")
+    elif _sig_targets & _words(job_text):
+        role_pts = 6; missing.append("Target keywords appear in the text but not the job title")
     else:
-        overlap = targets & (title_words | _words(job_text))
-        role_pts = 15 if title_words & targets else (9 if overlap else 3)
-        if title_words & targets: evidence.append("Role title aligns with your target titles")
-        elif not overlap: missing.append("Role text does not overlap your target titles")
+        role_pts = 3; missing.append("Role text does not overlap your target titles")
 
     # Location / eligibility (10) — hard constraint for remote-only
     remote_pref = (profile.get("remote_pref") or "").lower()

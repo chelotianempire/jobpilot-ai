@@ -229,6 +229,14 @@ async function scanNow(){
   try{ await api("/api/agent/scan-now",{method:"POST",body:"{}"}); toast("Scanning live job sources and matching against your CV…"); pollScan(); }
   catch(e){ setScanUI(false); toast(e.message,true); }
 }
+async function agentRediscover(){
+  if(!confirm("Wipe everything found so far and start a fresh scan?\n\nPreviously discovered jobs and their scores are deleted. Jobs you have already applied to — and all your applications, handoffs, documents and profile — are kept. Then all sources are scanned again.")) return;
+  setScanUI(true);
+  try{ const r = await api("/api/agent/rediscover",{method:"POST",body:"{}"});
+    toast(`Fresh start — removed ${r.removed_jobs} old job(s), kept ${r.kept_jobs} applied. Scanning now…`);
+    pollScan();
+  }catch(e){ setScanUI(false); toast(e.message,true); }
+}
 let scanPolling = false;
 function setScanUI(scanning){
   const btn = $("#scanJobsBtn");
@@ -510,7 +518,7 @@ async function loadApps(){
       <td><div class="score">${scoreRing(a.score)}</div></td>
       <td>${a.method==="email"?'<span class="pill green">Email</span>':'<span class="pill amber">Manual form</span>'}</td>
       <td>${statusPill(a.status)}</td><td class="muted">${fmtAt(a.updated_at)}</td>
-      <td style="white-space:nowrap">${a.status==="Awaiting approval"?`<button class="btn sm" onclick="event.stopPropagation();approveApp('${a.id}')">Approve</button> `:""}<button class="btn ghost sm">Open</button></td></tr>`).join("");
+      <td style="white-space:nowrap">${a.status==="Awaiting approval"?`<button class="btn sm" title="Approving sends the email immediately when email setup is complete" onclick="event.stopPropagation();approveApp('${a.id}')">Approve &amp; send</button> `:""}<button class="btn ghost sm">Open</button></td></tr>`).join("");
 }
 async function openApp(id){
   try{
@@ -530,8 +538,8 @@ ${esc(a.body||"")}</pre>
       <details class="mt"><summary style="cursor:pointer;font-weight:700">Cover letter</summary><pre class="wrap mt">${esc(a.cover_letter||"")}</pre></details>
       <div class="mt" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
         ${a.method==="email" && a.status==="Awaiting approval" ? (emailOk
-          ? `<button class="btn" onclick="approveAndSend('${a.id}')">Approve &amp; send</button><button class="btn ghost" onclick="approveApp('${a.id}')">Approve only</button>`
-          : `<button class="btn" onclick="approveApp('${a.id}')">Approve draft</button><span class="pill amber">Email setup required to send</span><button class="btn ghost sm" onclick="closeModal('appModal');go('settings')">Set up email now</button><span class="hint">Missing: ${esc(emailMissing.join(", ")||"SMTP settings")}</span>`) : ""}
+          ? `<button class="btn" onclick="approveAndSend('${a.id}')">Approve &amp; send</button><button class="btn ghost" onclick="approveOnlyApp('${a.id}')">Approve only</button>`
+          : `<button class="btn" onclick="approveOnlyApp('${a.id}')">Approve draft</button><span class="pill amber">Email setup required to send</span><button class="btn ghost sm" onclick="closeModal('appModal');go('settings')">Set up email now</button><span class="hint">Missing: ${esc(emailMissing.join(", ")||"SMTP settings")}</span>`) : ""}
         ${a.method==="email" && a.status==="Prepared" ? (emailOk
           ? `<button class="btn" onclick="submitApp('${a.id}')">Send application</button>`
           : `<span class="pill amber">Approved — email setup required to send</span><button class="btn" disabled title="Configure email in Settings first">Send locked</button><button class="btn ghost sm" onclick="closeModal('appModal');go('settings')">Set up email now</button><span class="hint">Missing: ${esc(emailMissing.join(", ")||"SMTP settings")}</span>`) : ""}
@@ -544,20 +552,46 @@ ${esc(a.body||"")}</pre>
     openModal("appModal");
   }catch(e){ toast(e.message,true); }
 }
-async function approveApp(id){
+async function approveOnlyApp(id){
   await api(`/api/applications/${id}/approve`,{method:"POST",body:"{}"});
   toast("Approved — ready to send");
   if($("#appModal").classList.contains("open")) openApp(id); else { loadApps(); refreshDashMeta(); }
 }
-async function approveAndSend(id){
+/* Approval sends immediately: approving an email draft also submits it in
+   the same action (SMTP is mandatory — if missing it stays approved-unsent
+   with a clear message, never silently dropped). */
+async function approveApp(id){
   try{
-    await api(`/api/applications/${id}/approve`,{method:"POST",body:"{}"});
-    const r = await api(`/api/applications/${id}/submit`,{method:"POST",body:"{}"});
-    if(r.ok) toast("Approved and sent ✓");
-    else if(r.detail==="smtp-not-configured") toast("Approved, but NOT sent — email setup is mandatory. Complete SMTP in Settings.");
-    else toast("Approved, but not sent: "+r.detail, true);
-    openApp(id); loadApps(); refreshDashMeta();
+    const a = await api(`/api/applications/${id}/approve`,{method:"POST",body:"{}"});
+    if(a && a.method === "email"){
+      const r = await api(`/api/applications/${id}/submit`,{method:"POST",body:"{}"});
+      if(r.ok) toast("Approved and sent ✓");
+      else if(r.detail==="smtp-not-configured") toast("Approved, but NOT sent — email setup is mandatory. Complete SMTP in Settings.");
+      else toast("Approved, but not sent: "+r.detail, true);
+    } else toast("Approved — ready to send");
+    if($("#appModal").classList.contains("open")) openApp(id); else { loadApps(); refreshDashMeta(); }
   }catch(e){ toast(e.message,true); }
+}
+async function approveAndSend(id){ return approveApp(id); }
+async function sendPendingApps(btn){
+  const old = btn ? btn.innerHTML : "";
+  if(btn){ btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Sending…'; }
+  try{
+    const r = await api("/api/agent/send-pending",{method:"POST",body:"{}"});
+    toast(`Pending sweep done: ${r.sent} sent, ${r.failed} not sent (${r.checked} approved draft(s) checked)`, r.failed>0);
+    loadApps(); refreshDashMeta();
+  }catch(e){ toast(e.message,true); }
+  if(btn){ btn.disabled = false; btn.innerHTML = old; }
+}
+async function recheckManual(btn){
+  const old = btn ? btn.innerHTML : "";
+  if(btn){ btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Rechecking posting pages…'; }
+  try{
+    const r = await api("/api/agent/recheck-manual",{method:"POST",body:"{}"});
+    toast(`Recheck done: ${r.converted} converted to email drafts, ${r.expired} expired, ${r.still_manual} remain manual (checked ${r.checked})`);
+    if(state.view==="handoffs") loadHandoffs(); if(state.view==="applications") loadApps(); refreshDashMeta();
+  }catch(e){ toast(e.message,true); }
+  if(btn){ btn.disabled = false; btn.innerHTML = old; }
 }
 async function submitApp(id){
   try{ const r = await api(`/api/applications/${id}/submit`,{method:"POST",body:"{}"});
@@ -733,11 +767,12 @@ async function loadSettings(){
     const d = await api("/api/dashboard");
     $("#dbCounts").innerHTML = `<b style="color:var(--text)">Live counts from SQLite queries:</b> ${d.jobs_total} jobs · ${d.apps_total} applications (${d.apps_submitted} sent) · ${d.documents} documents · ${d.responses} employer responses · ${d.handoffs_pending} pending handoffs · agent ${d.agent_enabled?"running":"paused"}. Last scan: ${esc(d.last_result||"never yet")}`;
   }catch(e){ const c=$("#dbCounts"); if(c) c.textContent="Could not load counts: "+e.message; }
+  checkUpdates(); /* opening Settings auto-checks for updates (cached 1h) and surfaces the Upgrade button */
 }
-let updateCheckCache = null;
+let updateCheckCache = null, lastUpdateCheckAt = 0;
 function renderUpdateCheck(r){
   const out = $("#updateOut"), btn = $("#updateApplyBtn");
-  updateCheckCache = r;
+  updateCheckCache = r; if(r) lastUpdateCheckAt = Date.now();
   if(btn) btn.style.display = r && r.update_available ? "" : "none";
   if(!out) return;
   if(!r){ out.textContent = ""; return; }
@@ -749,10 +784,23 @@ function renderUpdateCheck(r){
   if(r.notes) t += " · " + r.notes;
   out.textContent = t;
 }
-async function checkUpdates(){
+async function checkUpdates(force){
+  /* Auto-called when Settings opens: reuse a fresh (<1h) result instead of
+     hitting the release API on every visit; the Check button forces (it
+     passes the click event, which is truthy). */
+  if(!force && updateCheckCache && Date.now() - lastUpdateCheckAt < 3600000){ renderUpdateCheck(updateCheckCache); return; }
   const out = $("#updateOut"); if(out) out.textContent = "Checking for updates…";
   try{ renderUpdateCheck(await api("/api/updates/check")); }
   catch(e){ if(out) out.textContent = "✕ " + e.message; }
+}
+async function runCleanup(btn){
+  const old = btn ? btn.innerHTML : "";
+  if(btn){ btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Cleaning…'; }
+  try{
+    const r = await api("/api/agent/cleanup",{method:"POST",body:"{}"});
+    toast(r.items ? `Cleanup done — removed ${r.items} artefact(s), freed ~${(r.bytes/1048576).toFixed(1)} MB` : "Cleanup done — nothing to remove, already tidy");
+  }catch(e){ toast(e.message,true); }
+  if(btn){ btn.disabled = false; btn.innerHTML = old; }
 }
 async function applyUpdate(){
   if(updateCheckCache && updateCheckCache.update_available &&
@@ -858,7 +906,7 @@ let notifSeen = new Set(), notifSeeded = false;
 function kindToView(kind){
   return {"scan":"applications","email":"applications","apply":"applications","followup":"applications",
           "handoff":"handoffs","inbox":"inbox","ai":"settings","document":"vault","profile":"profile",
-          "agent":"overview","blocker":"overview","account":"settings","test":"overview"}[kind] || "overview";
+          "agent":"overview","blocker":"overview","account":"settings","test":"overview","update":"settings"}[kind] || "overview";
 }
 async function checkNewNotifications(){
   try{
@@ -867,7 +915,7 @@ async function checkNewNotifications(){
     for(const a of acts){
       if(notifSeen.has(a.id)) continue;
       notifSeen.add(a.id);
-      if(["scan","email","inbox"].includes(a.kind) && "Notification" in window && Notification.permission === "granted"){
+      if(["scan","email","inbox","update"].includes(a.kind) && "Notification" in window && Notification.permission === "granted"){
         try{ new Notification(a.title, {body: a.detail || "", icon: location.origin + (userHasAvatar ? "/api/account/avatar" : "/jobpilot-avatar.png")}); }catch(e){}
       }
     }
@@ -899,6 +947,10 @@ async function reviewNotif(view){
   await markAllRead().catch(()=>{});
   $("#notifPanel").style.display = "none";
   go(view);
+  if(view === "settings"){ /* update notifications land on the upgrade wizard itself */
+    setTimeout(()=>{ const c = $("#appUpdatesCard"); if(c) c.scrollIntoView({behavior:"smooth", block:"start"});
+      checkUpdates(true); }, 250);
+  }
 }
 async function enableBrowserNotif(){
   if(!("Notification" in window)){ toast("Browser notifications not supported here — in-app + Windows toasts still work.", true); return; }
@@ -1266,6 +1318,7 @@ async function bootApp(){
   const ucb = $("#updateCurrent");
   const gcb = $("#gmailConnectBtn"); if(gcb) gcb.onclick = gmailConnect;
   const upb = $("#updateCheckBtn"); if(upb) upb.onclick = checkUpdates;
+  const clb = $("#cleanupBtn"); if(clb) clb.onclick = ()=>runCleanup(clb);
   const upa = $("#updateApplyBtn"); if(upa) upa.onclick = applyUpdate;
   const gdb = $("#gmailDisconnectBtn"); if(gdb) gdb.onclick = gmailDisconnect;
   const aab2 = $("#aiAddBtn"); if(aab2) aab2.onclick = ()=>{
@@ -1308,6 +1361,9 @@ async function bootApp(){
 
   ["jobSearch","jobBand","jobSource","jobScope","jobStrong"].forEach(id=> $("#"+id).addEventListener("input", loadJobs));
   const scanBtnTop = $("#scanJobsBtn"); if(scanBtnTop) scanBtnTop.onclick = scanNow;
+  const rdbtn = $("#rediscoverBtn"); if(rdbtn) rdbtn.onclick = agentRediscover;
+  const spb = $("#sendPendingBtn"); if(spb) spb.onclick = ()=>sendPendingApps(spb);
+  const rmb = $("#recheckManualBtn"); if(rmb) rmb.onclick = ()=>recheckManual(rmb);
   $("#rescoreBtn").onclick = async ()=>{ await api("/api/agent/rescore",{method:"POST",body:"{}"}); toast("All jobs rescored"); loadJobs(); };
   $("#addJobBtn").onclick = ()=>openModal("manualJobModal");
   $("#manualJobForm").addEventListener("submit", async e=>{

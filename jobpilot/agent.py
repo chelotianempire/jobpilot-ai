@@ -7,7 +7,7 @@ from pathlib import Path
 
 _PREPARE_LOCK = threading.RLock()  # serialize draft creation (idempotency under concurrency)
 
-from . import db, discovery, generator, llm, mailer, notify, places
+from . import cleanup, db, discovery, generator, llm, mailer, notify, places
 from .matching import score_job
 
 def _generate_smart(settings, profile, job, attachments):
@@ -157,6 +157,83 @@ class Agent:
         t.start()
         return t
 
+    def recheck_manual_queue(self):
+        """Re-examine every manual-handoff application against its posting's
+        detail page: convert to an email draft when an employer-published
+        application email was missed in the listing excerpt, expire the job
+        when its deadline has passed, otherwise leave the handoff as-is.
+        Converted drafts land in Awaiting approval (Approve sends at once)."""
+        settings = db.get_settings(); profile = db.get_profile()
+        converted = expired = still = 0
+        apps = db.rows("SELECT id, job_id FROM applications WHERE method='manual'")
+        for a in apps:
+            job = db.row("SELECT * FROM jobs WHERE id=?", (a["job_id"],))
+            if not job: continue
+            email, closing, quote = _enrich_job_listing(job)
+            if closing and closing < datetime.now(timezone.utc).date().isoformat():
+                db.execute("UPDATE jobs SET status='expired', closing_at=? WHERE id=?", (closing, job["id"]))
+                db.execute("DELETE FROM handoffs WHERE application_id=?", (a["id"],))
+                db.execute("DELETE FROM app_events WHERE application_id=?", (a["id"],))
+                db.execute("DELETE FROM applications WHERE id=?", (a["id"],))
+                expired += 1
+                continue
+            if not email:
+                still += 1; continue
+            job = {**job, "apply_email": email}
+            _att_bytes, att_names = _cv_attachments()
+            gen = _generate_smart(settings, profile, job, att_names)
+            if quote: gen = {**gen, "subject": quote[:200]}
+            db.execute("""UPDATE applications SET method='email', recipient=?, status='Awaiting approval',
+                subject=?, body=?, cover_letter=?, attachments=?, updated_at=? WHERE id=?""",
+                (email, gen["subject"], gen["body"], gen["cover_letter"], json.dumps(att_names), db.now_iso(), a["id"]))
+            art = db.GENERATED_DIR / f"{a['id']}.txt"
+            try:
+                art.write_text(f"Subject: {gen['subject']}\nTo: {email}\n\n{gen['body']}\n\n--- COVER LETTER ---\n{gen['cover_letter']}", encoding="utf-8")
+                db.execute("UPDATE applications SET artifact_path=? WHERE id=?", (str(art), a["id"]))
+            except Exception:
+                pass
+            db.execute("DELETE FROM handoffs WHERE application_id=?", (a["id"],))
+            db.add_event(a["id"], "Manual → Email converted",
+                         f"Recheck found employer email {email} on the posting — draft regenerated and awaiting your approval (Approve sends immediately).")
+            converted += 1
+        db.log_activity("apply", "Manual queue rechecked",
+                        f"{converted} converted to email drafts, {expired} expired (deadline passed), {still} remain manual handoffs.")
+        return {"ok": True, "converted": converted, "expired": expired, "still_manual": still, "checked": len(apps)}
+
+    def send_pending(self, limit=25):
+        """Send already-approved email drafts (status Prepared) right now.
+        Awaiting-approval drafts are deliberately NOT auto-sent."""
+        rows = db.rows("""SELECT id, recipient, subject FROM applications
+                          WHERE status='Prepared' AND method='email' AND recipient<>''
+                          ORDER BY prepared_at ASC LIMIT ?""", (limit,))
+        sent = failed = 0
+        for r in rows:
+            ok, detail = submit_application(r["id"])
+            if ok: sent += 1
+            else: failed += 1
+        if rows:
+            db.log_activity("email", f"Pending send sweep: {sent} sent, {failed} not sent",
+                            f"Checked {len(rows)} approved draft(s).")
+        return {"ok": True, "sent": sent, "failed": failed, "checked": len(rows)}
+
+    def rediscover(self):
+        """Wipe the previously discovered pool for a fresh scan. Jobs already
+        applied to (applications/handoffs exist) and everything else —
+        applications, documents, messages, profile — are kept untouched."""
+        if self.scanning:
+            return {"ok": False, "detail": "a scan is already running — wait for it to finish, then rediscover"}
+        _keep = ("SELECT job_id FROM applications UNION SELECT job_id FROM handoffs")
+        _before_jobs = db.row("SELECT COUNT(*) c FROM jobs")["c"]
+        _before_matches = db.row("SELECT COUNT(*) c FROM matches")["c"]
+        _kept = db.row(f"SELECT COUNT(*) c FROM jobs WHERE id IN ({_keep})")["c"]
+        db.execute(f"DELETE FROM matches WHERE job_id NOT IN ({_keep})")
+        db.execute(f"DELETE FROM jobs WHERE id NOT IN ({_keep})")
+        _removed_jobs = _before_jobs - db.row("SELECT COUNT(*) c FROM jobs")["c"]
+        _removed_matches = _before_matches - db.row("SELECT COUNT(*) c FROM matches")["c"]
+        db.log_activity("agent", "Rediscover: found pool wiped",
+                        f"Removed {_removed_jobs} job(s) and {_removed_matches} match(es); kept {_kept} applied job(s) plus all applications, handoffs and documents. Fresh scan started.")
+        return {"ok": True, "removed_jobs": _removed_jobs, "removed_matches": _removed_matches, "kept_jobs": _kept}
+
     # -- one scan cycle: pipelined bucket --------------------------------------
     # Fetchers fill the bucket while Matching/Generation workers convert jobs
     # to applications and the Email Agent sends approved ones — all at once,
@@ -259,6 +336,8 @@ class Agent:
                             f"Scan complete — {snap['applications_created']} application(s) ready to review",
                             f"{snap['sent']} sent · {snap['auto_approved']} auto-approved · {snap['duplicates_skipped']} duplicates skipped",
                             "applications")
+            try: cleanup.maybe_cleanup()
+            except Exception: pass
             return {"ok": True, "detail": detail, "found": snap["fetched"], "new": snap["new_jobs"],
                     "errors": snap["errors"], "pipeline": snap}
         except Exception as e:
@@ -406,6 +485,27 @@ def _cv_attachments():
     if not p.exists(): return [], []
     return [(doc["filename"], p.read_bytes())], [doc["filename"]]
 
+_BOARD_DOMAINS = ("myjobmag.co.ke", "myjobmag.com", "brightermonday.co.ke", "jobwebkenya.com")
+
+def _usable_board_email(email):
+    """Board service addresses (services@myjobmag.co.ke in page chrome) are NOT
+    the employer's application email — exclude the boards' own domains."""
+    if not email: return ""
+    dom = email.rsplit("@", 1)[-1].lower()
+    return "" if any(dom == d or dom.endswith("." + d) for d in _BOARD_DOMAINS) else email
+
+def _apply_section_email(text):
+    """Prefer an email in the posting's apply/method section over page chrome
+    (headers/footers full of board contact addresses near 'Apply' nav links)."""
+    low = (text or "").lower()
+    for marker in ("method of application", "how to apply", "send your application",
+                   "submit your application", "applications should be sent", "to apply"):
+        i = low.find(marker)
+        if i >= 0:
+            e = _usable_board_email(discovery.find_apply_email(text[i:i + 700]))
+            if e: return e
+    return ""
+
 def _enrich_job_listing(job):
     """Fetch the posting's detail page once (cached onto the job row) for the
     application email / deadline / quoted subject that listing excerpts omit —
@@ -413,12 +513,16 @@ def _enrich_job_listing(job):
     subject. Deadline: …' at the end of the posting. Returns (email, closing, quote)."""
     url = (job.get("url") or "").strip()
     if not url: return "", "", ""
+    _desc = job.get("description") or ""
+    if len(_desc) >= 4000:  # detail page already enriched and cached on the row — don't refetch every scan
+        return (_apply_section_email(_desc) or _usable_board_email(discovery.find_apply_email(_desc)),
+                discovery.find_deadline(_desc), discovery.find_subject_quote(_desc))
     try:
         raw = discovery._fetch_html_browser(url, timeout=15)
     except Exception:
         return "", "", ""
     text = discovery.strip_html(raw)
-    email = discovery.find_apply_email(text)
+    email = _apply_section_email(text) or _usable_board_email(discovery.find_apply_email(text))
     closing = discovery.find_deadline(text)
     quote = discovery.find_subject_quote(text)
     if email or closing:

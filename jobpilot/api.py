@@ -456,6 +456,23 @@ class Handler(BaseHTTPRequestHandler):
             AGENT.set_enabled(False); return self._ok({"enabled": False})
         if path == "/api/agent/scan-now":
             AGENT.scan_async("manual scan now"); return self._ok({"scanning": True})
+        if path == "/api/agent/rediscover":
+            _rr = AGENT.rediscover()
+            if not _rr.get("ok"): return self._err(_rr.get("detail", "cannot rediscover right now"))
+            AGENT.scan_async("fresh rediscover")
+            return self._ok({**_rr, "scanning": True})
+        if path == "/api/agent/recheck-manual":
+            return self._ok(AGENT.recheck_manual_queue())
+        if path == "/api/agent/send-pending":
+            return self._ok(AGENT.send_pending())
+        if path == "/api/agent/cleanup":
+            from . import cleanup as _cleanup_mod
+            from datetime import datetime as _dtc, timezone as _tzc
+            _st = _cleanup_mod.cleanup_artifacts()
+            db.set_settings({"last_cleanup_at": _dtc.now(_tzc.utc).isoformat()})
+            db.log_activity("agent", "Manual cleanup",
+                            f"Removed {_st['items']} artefact(s), freed ~{_st['bytes'] / 1048576:.1f} MB (old builds/installers only — no user data).")
+            return self._ok(_st)
         if path == "/api/agent/rescore":
             AGENT.rescore_all(); return self._ok({"ok": True})
         if path == "/api/activity/read":

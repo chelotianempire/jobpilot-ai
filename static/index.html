@@ -134,7 +134,10 @@
       <div class="card" style="padding:14px;margin-bottom:16px">
         <div class="row-between">
           <div><h3>Live job scan — matched to your CV</h3><p class="hint mt" id="scanStatusText">The agent fetches live openings from Remotive, RemoteOK, Arbeitnow and MyJobMag (Kenya), then scores every job against your CV/profile. Jobs scoring 55+ (Review and up) are shown here by default — good-enough matches are also prepared as drafts for your approval.</p></div>
-          <button class="btn" id="scanJobsBtn">⟳ Scan for jobs matching my CV</button>
+          <span style="display:flex;gap:8px;flex-wrap:wrap;flex:none">
+            <button class="btn" id="scanJobsBtn">⟳ Scan for jobs matching my CV</button>
+            <button class="btn ghost" type="button" id="rediscoverBtn" title="Delete everything found so far (jobs you already applied to are kept), then scan fresh">↺ Rediscover fresh</button>
+          </span>
         </div>
         <div class="scanbar" id="scanBar"><i id="scanBarFill"></i></div>
         <div class="muted" id="scanCounters">Idle — press the scan button, or wait for the next automatic scan (every few minutes while the agent is on).</div>
@@ -157,6 +160,7 @@
     <section class="view" id="view-applications">
       <div class="filters">
         <div class="field"><label>Status</label><select class="inp" id="appStatusFilter"><option value="">All statuses</option></select></div>
+        <button class="btn sm" type="button" id="sendPendingBtn" title="Send every already-approved email draft (status Prepared) right now">Send pending approved</button>
         <span class="muted" id="appCount"></span>
       </div>
       <div class="tblwrap" id="appTableWrap"><table><thead><tr><th>Role / Company</th><th>Match</th><th>Method</th><th>Status</th><th>Updated</th><th></th></tr></thead><tbody id="appRows"></tbody></table></div>
@@ -166,6 +170,8 @@
     <!-- HANDOFFS -->
     <section class="view" id="view-handoffs">
       <p class="hint mb">When a form needs a human (CAPTCHA, login, tests, sensitive questions), JobPilot stops safely and gives you the exact link — it never marks these as submitted for you. <b>✦ Assist form</b> opens the form in a browser and fills the fields it can map to your verified profile (plus your CV upload) — it leaves passwords, salary, work-authorisation and assessment questions blank, <b>never submits</b>, and leaves the browser open for you to finish.</p>
+      <div class="mb"><button class="btn sm" type="button" id="recheckManualBtn" title="Re-open each manual job's posting page to look for an application email (or a past deadline) that the listing excerpt missed">↺ Recheck handoffs for missed emails</button>
+      <span class="hint">Found emails become ready-to-approve email drafts; past-deadline jobs are expired and removed.</span></div>
       <div id="handoffList" class="stack"></div>
       <div class="empty" id="handoffsEmpty" style="display:none"><b>No manual handoffs</b>Forms that can’t be emailed will appear here with a direct continue link.</div>
     </section>
@@ -254,7 +260,7 @@
           <div class="field mt"><label>OCR.space API key (online OCR — alternative to installing Tesseract)</label><input class="inp" name="ocr_space_key" type="password" autocomplete="new-password" placeholder="Leave blank to keep saved / not use online OCR"><span class="hint" id="ocrSpaceState">Free key: ocr.space. Only used when local Tesseract isn't installed — page images are then sent to OCR.space for reading (your originals stay local; nothing is sent without a key here).</span></div>
           <div class="mt"><button class="btn sm" type="submit">Save optional tools</button></div>
         </form>
-        <form class="settings-group card" data-group="App updates"><div class="row-between"><h3>App updates</h3><span class="pill grey" id="updateCurrent">v—</span></div>
+        <form class="settings-group card" data-group="App updates" id="appUpdatesCard"><div class="row-between"><h3>App updates</h3><span class="pill grey" id="updateCurrent">v—</span></div>
           <p class="hint mb mt">Check looks for a newer installer next to the app / in the project <span class="kbd">release\</span> folder, and — if you set a manifest URL below — online (GitHub <span class="kbd">releases/latest</span> API URL or a JSON <span class="kbd">{"version": "…", "installer_url": "…"}</span>). Upgrading replaces only program files: your data folder is kept, the app closes during install, reopens automatically, and shows an <b>“Upgrade successful ✓”</b> message.</p>
           <div class="grid2">
             <div class="field"><label>Update manifest URL (optional, online)</label><input class="inp" name="update_manifest_url" placeholder="e.g. https://api.github.com/repos/<you>/<repo>/releases/latest — blank = local only"></div>
@@ -269,8 +275,10 @@
           <div class="mt" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
             <button class="btn ghost sm" type="button" id="updateCheckBtn">Check for updates</button>
             <button class="btn sm" type="button" id="updateApplyBtn" style="display:none">Upgrade now</button>
+            <button class="btn ghost sm" type="button" id="cleanupBtn" title="Delete old build folders, old installers, partial downloads and orphan drafts (keeps the newest installer and never touches your data)">Clean up old files</button>
             <span class="hint" id="updateOut"></span>
           </div>
+          <p class="hint mt">Auto-cleanup also runs daily in the background: build caches, superseded installers and partial downloads are removed so only the current version's files pile up — your database, documents and applications are never touched.</p>
           <div class="mt"><button class="btn sm" type="submit">Save update settings</button></div>
         </form>
         <form class="settings-group card" data-group="AI agents"><div class="row-between"><h3>AI agents (optional)</h3><span class="pill grey" id="aiStatus">Local agents only</span></div>

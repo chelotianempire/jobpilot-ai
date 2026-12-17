@@ -239,6 +239,14 @@ latest-release API URL, or JSON `{"version","installer_url","notes"}`
 on any HTTPS host) and upload the new `JobPilotAI-vX.Y.Z-Setup.exe`
 there per release. Silent installs work best with a code-signed build.
 
+**This project's releases:** https://github.com/chelotianempire/jobpilot-ai/releases —
+set the manifest URL to
+`https://api.github.com/repos/chelotianempire/jobpilot-ai/releases/latest`
+(Settings → App updates). With *Notify*, JobPilot checks on startup and daily,
+announces “update available”, and the in-app **Upgrade now** flow downloads
+the Setup.exe from the release, installs it in place (data untouched) and
+confirms “Upgrade successful ✓”.
+
 The build is **unsigned** until you sign it with your own code-signing
 certificate (signing cannot be done without one): `installer\sign-exe.ps1`
 signs `dist\JobPilotAI.exe` + the Setup .exe when a thumbprint/PFX is

@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased — Scheduled cloud runs move to GitHub Actions (encrypted data)
+- **Cloud Hub page completed** (nav → Cloud Hub): schedule, cloud-mode and
+  readiness status (SMTP/AI), last scan, specialist agents, and commands
+  (scan now, send report now, pause/resume, internet check) backed by
+  `GET /api/cloud/hub` + `POST /api/cloud/report-now`.
+- **Scheduled runs no longer need this PC on:** the GitHub Actions workflow
+  (every 30 min) now restores your real `data/` from an encrypted bundle
+  (`data.enc`, Fernet) on the dedicated `cloud-data` branch, runs the cloud
+  pipeline, and saves the bundle back (`tools/cloud_data.py`). Seed/resync
+  anytime with **`Seed Cloud Data.bat`** (sets the `JOBPILOT_DATA_KEY` secret
+  via `gh`, pushes the bundle, dispatches a run). Previously the cloud ran on
+  an empty cache-seeded database (354 fetched, 0 converted). A decrypt
+  failure aborts the save-back so an empty DB can never overwrite the bundle.
+
 ## v1.1.14 — Cloud run mode: email-only, auto-send, daily report
 
 ### Highlights

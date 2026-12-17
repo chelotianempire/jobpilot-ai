@@ -235,6 +235,34 @@
       </div>
     </section>
 
+    <!-- CLOUD HUB -->
+    <section class="view" id="view-cloud">
+      <div class="stack">
+        <div class="card">
+          <div class="row-between"><h3>Scheduled cloud runs</h3><span class="pill grey" id="cloudModePill">Loading…</span></div>
+          <p class="hint mt">GitHub Actions runs the agent <b>every 30 minutes</b> in cloud mode (fetch → score → auto-send eligible email matches → daily report), using your data as an encrypted bundle on the <b>cloud-data</b> branch — this PC can be off. After changing your profile or email settings here, double-click <b>Seed Cloud Data.bat</b> to sync them to the cloud. A live 24/7 web UI needs a server instead (see README → Cloud run).</p>
+          <div class="stats mt" id="cloudStats"></div>
+          <div id="cloudSchedule" class="mt"></div>
+        </div>
+        <div class="card">
+          <h3 class="mb">Commands</h3>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn sm" id="cloudScanBtn" type="button">Run scan now</button>
+            <button class="btn sm" id="cloudReportBtn" type="button">Send report now</button>
+            <button class="btn ghost sm" id="cloudPauseBtn" type="button">Pause agent</button>
+            <button class="btn ghost sm" id="cloudOnlineBtn" type="button">Check internet</button>
+          </div>
+          <div id="cloudCmdOut" class="hint mt">“Run scan now” runs on the server currently serving this page. The scheduled cloud runs on GitHub use the same schedule/settings from the synced data.</div>
+          <div id="cloudLastRun" class="mt"></div>
+        </div>
+        <div class="card">
+          <h3 class="mb">Specialist agents &amp; readiness</h3>
+          <div id="cloudWorkers"></div>
+          <div id="cloudReady" class="mt"></div>
+        </div>
+      </div>
+    </section>
+
     <!-- SETTINGS -->
     <section class="view" id="view-settings">
       <div class="stack">

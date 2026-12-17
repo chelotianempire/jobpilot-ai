@@ -1,5 +1,5 @@
 """HTTP API + static UI server. Stdlib only — binds 127.0.0.1, fast start."""
-import base64, json, mimetypes, re, threading, time, urllib.request as _urlreq
+import base64, json, mimetypes, os, re, threading, time, urllib.request as _urlreq
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -16,7 +16,7 @@ def _session_token(headers):
         kv = part.strip().split("=", 1)
         if len(kv) == 2 and kv[0] == "jp_session": return kv[1]
     return ""
-from .agent import AGENT, prepare_application, regenerate_application, submit_application
+from .agent import AGENT, prepare_application, regenerate_application, send_report, submit_application
 from .discovery import find_apply_email
 from .matching import score_job
 
@@ -394,6 +394,26 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as e:
                     last = f"{type(e).__name__}: {e}"
             return self._ok({"online": False, "detail": last})
+        if path == "/api/cloud/hub":
+            _s = db.get_settings(); _p = db.get_profile(); _d = dashboard()
+            return self._ok({
+                "cloud_mode": os.environ.get("JOBPILOT_CLOUD", "").strip().lower() in ("1", "true", "yes"),
+                "agent": agent_status(),
+                "dashboard": {k: _d.get(k) for k in ("jobs_live", "matches_live", "jobs_total", "apps_total", "apps_submitted", "handoffs_pending", "responses", "documents")},
+                "schedule": {"interval_min": _s.get("agent_interval") or "300",
+                             "daily_report_time": _s.get("daily_report_time") or "18:00",
+                             "report_email": (_s.get("report_email") or _s.get("smtp_from") or _s.get("smtp_user") or ""),
+                             "report_enabled": (_s.get("cloud_report_enabled") or "true") != "false",
+                             "last_report_date": _s.get("last_report_date") or ""},
+                "scope": {"apply_scope": _p.get("apply_scope") or "all", "locations_pref": _p.get("locations_pref") or "",
+                          "home_country": _p.get("home_country") or ""},
+                "sources": _s.get("sources") or "",
+                "tunnel": cf_mod.status(),
+                "version": _pub_settings(_s).get("app_version", ""),
+                "auto_update_mode": _s.get("auto_update_mode") or "notify",
+                "manifest_url": _s.get("update_manifest_url") or "",
+                "smtp_ready": mailer.smtp_ready(_s), "ai_configured": llm.configured(_s),
+            })
         if path == "/api/cloud/status":
             return self._ok(cf_mod.status())
         if path == "/api/updates/check":
@@ -848,6 +868,14 @@ class Handler(BaseHTTPRequestHandler):
             if not data: return self._err("empty image")
             account_mod.set_avatar((body or {}).get("filename","avatar.png"), data)
             return self._ok(account_mod.public())
+        if path == "/api/cloud/report-now":
+            _out = send_report()
+            try:
+                from datetime import datetime as _dtc3
+                db.set_settings({"last_report_date": _dtc3.now().date().isoformat()})
+            except Exception:
+                pass
+            return self._ok({k: _out.get(k) for k in ("sent", "detail", "path")})
         if path == "/api/cloud/login/start":
             try: cf_mod.ensure_cloudflared()  # one-time download on first tunnel use
             except Exception as e: return self._err(str(e)[:500])

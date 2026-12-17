@@ -8,12 +8,14 @@ name: JobPilot Agent (scheduled cloud run)
 # that time Africa/Nairobi on the UTC runners).
 # No live web UI (see README for Render/VPS live deployment).
 #
-# REQUIRED: use a PRIVATE repository. The data/ cache below holds your
-# SQLite DB (profile, SMTP/AI settings, documents) — never commit it to git.
-# First run: the workflow starts with whatever data/ is in the repo (none,
-# so do a first local run + commit nothing — instead seed the cache by
-# letting run 1 create it, then configure SMTP/AI from a local run whose
-# data/ you upload to the cache once). Settings live in the DB (data/).
+# DATA: your real data/ travels as ONE encrypted bundle (data.enc, Fernet)
+# on the dedicated `cloud-data` branch — ciphertext only, even on a public
+# repo. The key lives in the JOBPILOT_DATA_KEY secret. Seed it (and re-seed
+# after changing profile/email settings locally) by double-clicking
+# "Seed Cloud Data.bat" on your PC, then the scheduled runs below pick it up
+# automatically and save their updated data back to the same branch.
+# Without the secret/branch the run starts with an empty database and only
+# warns (the previous empty-cache behaviour made every scan find 0 matches).
 
 on:
   schedule:
@@ -21,7 +23,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write  # push the updated encrypted bundle to the cloud-data branch
 
 concurrency:
   group: jobpilot-agent
@@ -31,34 +33,30 @@ jobs:
   scan:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      PYTHONUNBUFFERED: "1"
+      JOBPILOT_CLOUD: "1"
+      TZ: "Africa/Nairobi"
+      JOBPILOT_DATA_KEY: ${{ secrets.JOBPILOT_DATA_KEY }}
     steps:
       - uses: actions/checkout@v4
-
-      - name: Restore JobPilot data (SQLite, vault, account)
-        uses: actions/cache/restore@v4
-        with:
-          path: data
-          key: jobpilot-data-${{ github.run_id }}
-          restore-keys: |
-            jobpilot-data-
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
 
-      - name: Install document parsers
-        run: pip install --no-cache-dir pymupdf python-docx
+      - name: Install document parsers + encryption
+        run: pip install --no-cache-dir pymupdf python-docx cryptography
+
+      - name: Restore cloud data (encrypted bundle from cloud-data branch)
+        run: python tools/cloud_data.py pull --data data
 
       - name: Run one pipeline scan
-        env:
-          PYTHONUNBUFFERED: "1"
-          JOBPILOT_CLOUD: "1"
-          TZ: "Africa/Nairobi"
         run: python main.py --headless-scan
 
-      - name: Save JobPilot data for the next run
+      - name: Save cloud data back (encrypted bundle)
         if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: data
-          key: jobpilot-data-${{ github.run_id }}
+        env:
+          CLOUD_DATA_REMOTE: https://github.com/${{ github.repository }}.git
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python tools/cloud_data.py push --data data --remote "$CLOUD_DATA_REMOTE" --require-marker .cloud-sync-ok

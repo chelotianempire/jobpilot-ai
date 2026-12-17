@@ -208,11 +208,36 @@ Ways to run it away from this machine:
 | **VPS + Docker** (Hetzner, Oracle Free ARM, …) | Live app 24/7 at your URL | Cheapest real option; `docker compose up -d` |
 | **Render** (`render.yaml` blueprint) from GitHub | Live app, managed | Connect repo in Render; persistent disk needs a paid instance |
 | **Railway / Fly.io** from GitHub | Live app, managed | Attach the `data/` volume; set a password first |
-| **GitHub Actions** (`.github/workflows/jobpilot-agent.yml`) | Headless agent every 30 min, no live UI | Private repo only — `data/` is cache-persisted between runs; run `python main.py --headless-scan` |
+| **GitHub Actions** (`.github/workflows/jobpilot-agent.yml`) | Headless agent every 30 min, no live UI | **The scheduled cloud run.** Seed once with `Seed Cloud Data.bat` (below), then your PC can stay off. Works on a public repo — data travels encrypted |
 | **Cloudflare Tunnel** (`start-cloudflare-tunnel.bat`) | Secure public URL to this machine/VPS, no open ports | Free; needs `cloudflared`. Quick tunnels give a temporary `*.trycloudflare.com` URL; Named Tunnels give a stable one. Set a password first! |
 | GitHub Pages / Cloudflare Pages | — | Static hosting only: cannot run this Python + SQLite server |
 | Cloudflare Workers / D1 | — | Would need a JS rewrite (Workers has no filesystem/Python server); possible future port, not included |
 | Cloudflare Containers | Live container on Cloudflare's network | Beta + Workers Paid; Docker image may work, persistence differs — VPS/Render are simpler today |
+
+### Scheduled cloud runs on GitHub Actions (moved off your PC)
+
+The workflow runs unattended every 30 minutes (`python main.py --headless-scan`,
+cloud mode). It cannot see this PC's `data/`, so the data travels as **one
+Fernet-encrypted bundle** (`data.enc`) on a dedicated **`cloud-data` branch** —
+ciphertext only, plus a tiny plaintext `meta.json` (timestamps/sizes). The key
+lives in the `JOBPILOT_DATA_KEY` GitHub Actions secret and locally in
+`data\cloud-data.key` (git-ignored; back it up — losing both means re-seeding
+with a fresh key).
+
+1. **Seed (once, and after any profile/email change):** double-click
+   **`Seed Cloud Data.bat`** — it packs a consistent SQLite snapshot of
+   `data\` (safe even while the app is running), sets the secret via `gh`,
+   force-pushes the bundle, and dispatches a first cloud run. Needs `gh`
+   (logged in) + git.
+2. **Every scheduled run:** restores the bundle → scans/sends/reports →
+   saves the updated bundle back. The **Cloud Hub** page (nav → Cloud Hub)
+   shows the schedule, readiness (SMTP/AI), last scan and commands.
+3. **Your PC can be off afterwards.** Local mode is unaffected; the local app
+   remains the place to change settings — just re-run the seed bat afterwards
+   (the cloud never sees unsynced changes).
+4. No secret/branch yet? The run starts with an empty database and warns in
+   the log — it never overwrites a good bundle with an empty one (a decrypt
+   failure aborts the save-back).
 
 **No domain?** Two free routes: (1) the Quick Tunnel above — no account/domain, temporary URL; or
 (2) a free subdomain (e.g. DuckDNS `you.duckdns.org`) + a Named Tunnel: sign in via

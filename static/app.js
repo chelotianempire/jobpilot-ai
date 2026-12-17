@@ -29,9 +29,10 @@ const ICONS = {
   handoffs:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><path d="m15 3 6 6-6 6"/></svg>',
   inbox:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.5 5.1 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.5-6.9A2 2 0 0 0 16.7 4H7.3a2 2 0 0 0-1.8 1.1z"/></svg>',
   analytics:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><path d="M8 17v-6M13 17V7M18 17v-3"/></svg>',
+  cloud:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/></svg>',
   settings:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3h0a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5h0a1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9v0a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>',
 };
-const NAV = [["overview","Overview"],["vault","Career Vault"],["profile","My Profile"],["jobs","Job Discovery"],["applications","Applications"],["handoffs","Manual Handoffs"],["inbox","Inbox & Responses"],["analytics","Analytics"],["settings","Settings"]];
+const NAV = [["overview","Overview"],["vault","Career Vault"],["profile","My Profile"],["jobs","Job Discovery"],["applications","Applications"],["handoffs","Manual Handoffs"],["inbox","Inbox & Responses"],["analytics","Analytics"],["cloud","Cloud Hub"],["settings","Settings"]];
 
 let state = {view:"overview", dash:null, profile:null, settings:null, jobs:[], docs:[], apps:[], handoffs:[], messages:[]};
 let pendingSuggestion = null;
@@ -46,11 +47,11 @@ function go(view){
   state.view = view;
   $$(".view").forEach(v => v.classList.toggle("active", v.id === "view-"+view));
   $$("#nav .navbtn").forEach(b => b.classList.toggle("active", b.dataset.go === view));
-  const meta = {overview:["Overview","Your job search at a glance"],vault:["Career Vault","CV, certificates & credentials — stored locally"],profile:["My Profile","Verified facts used in every application"],jobs:["Job Discovery","Live openings, scored against your profile"],applications:["Applications","Every draft, send and status in one tracker"],handoffs:["Manual Handoffs","Forms that need you — direct continue links"],inbox:["Inbox & Responses","Employer replies, classified"],analytics:["Analytics","Real numbers from your local database"],settings:["Settings & Integrations","Automation, email delivery, privacy"]};
+  const meta = {overview:["Overview","Your job search at a glance"],vault:["Career Vault","CV, certificates & credentials — stored locally"],profile:["My Profile","Verified facts used in every application"],jobs:["Job Discovery","Live openings, scored against your profile"],applications:["Applications","Every draft, send and status in one tracker"],handoffs:["Manual Handoffs","Forms that need you — direct continue links"],inbox:["Inbox & Responses","Employer replies, classified"],analytics:["Analytics","Real numbers from your local database"],cloud:["Cloud Hub","Scheduled & cloud runs — status, schedule and commands"],settings:["Settings & Integrations","Automation, email delivery, privacy"]};
   $("#pageTitle").textContent = meta[view][0]; $("#pageSub").textContent = meta[view][1];
   if(view==="overview") loadOverview(); if(view==="vault") loadVault(); if(view==="profile") loadProfile();
   if(view==="jobs"){ loadJobs(); refreshDashMeta(); } if(view==="applications") loadApps(); if(view==="handoffs") loadHandoffs();
-  if(view==="inbox") loadInbox(); if(view==="analytics") loadAnalytics(); if(view==="settings") loadSettings();
+  if(view==="inbox") loadInbox(); if(view==="analytics") loadAnalytics(); if(view==="cloud") loadCloudHub(); if(view==="settings") loadSettings();
 }
 function setBadge(id, n){ const b = $("#badge-"+id); if(!b) return; b.style.display = n>0?"":"none"; b.textContent = n; }
 
@@ -790,6 +791,44 @@ async function loadAnalytics(){
     return rows.length? rows.map(r=>`<div class="bar-row"><span>${esc(r[key]||r.status||"—")}</span><div class="bar"><i style="width:${100*(r.c||0)/mx}%"></i></div><b>${r.c}</b></div>`).join("") : '<p class="hint">No data yet.</p>'; };
   $("#anaStatus").innerHTML = bars(a.by_status,"status");
   $("#anaSource").innerHTML = bars(a.by_source,"source");
+}
+
+/* ---------------- Cloud Hub ---------------- */
+async function loadCloudHub(){
+  const h = await api("/api/cloud/hub");
+  const pill = $("#cloudModePill");
+  if(pill){ pill.className = "pill " + (h.cloud_mode ? "green" : "grey");
+    pill.textContent = h.cloud_mode ? "Cloud mode ON — this server runs unattended" : "Interactive mode — scheduled GitHub runs use these settings"; }
+  const d = h.dashboard || {};
+  const statCards = [["Jobs live now", d.jobs_live],["Matching now", d.matches_live],["Jobs discovered (all-time)", d.jobs_total],
+    ["Applications", d.apps_total],["Submitted", d.apps_submitted],["Manual handoffs pending", d.handoffs_pending],
+    ["Employer responses", d.responses],["Documents in vault", d.documents]];
+  const cs = $("#cloudStats"); if(cs) cs.innerHTML = statCards.map(c=>`<div class="card stat"><div class="lbl2">${c[0]}</div><div class="num">${c[1] ?? "—"}</div></div>`).join("");
+  const sch = h.schedule || {};
+  const mins = parseInt(sch.interval_min || "300", 10);
+  const every = isNaN(mins) ? "—" : (mins >= 60 && mins % 60 === 0 ? `every ${mins/60} hour(s)` : `every ${mins} minute(s)`);
+  const a = h.agent || {};
+  const csSched = $("#cloudSchedule");
+  if(csSched) csSched.innerHTML = `
+    <div class="checkitem"><span class="ok">●</span><span>Scheduled scans: <b>${esc(every)}</b> (GitHub Actions cloud runs: every 30 min) — agent ${a.enabled ? "enabled" : "paused"}${a.scanning ? ", scanning now" : ""}${a.next_scan_at ? ` · next local scan ${fmtAt(a.next_scan_at)}` : ""}</span></div>
+    <div class="checkitem"><span class="ok">●</span><span>Daily cloud report at <b>${esc(sch.daily_report_time || "18:00")}</b> (Africa/Nairobi on GitHub runners) — ${sch.report_enabled ? "enabled" : "disabled"}${sch.last_report_date ? ` · last sent ${esc(sch.last_report_date)}` : ""} to <b>${esc(sch.report_email || "not set (falls back to your From address)")}</b></span></div>
+    <div class="checkitem"><span class="${h.smtp_ready ? "ok" : ""}">●</span><span>Email sending: <b>${h.smtp_ready ? "configured — cloud runs can auto-send eligible matches" : "NOT configured — cloud scans prepare but cannot send until SMTP is set in Settings and re-seeded (Seed Cloud Data.bat)"}</b></span></div>
+    <div class="checkitem"><span class="ok">●</span><span>Scope: <b>${esc((h.scope||{}).apply_scope || "all")}</b>${(h.scope||{}).home_country ? ` · home country ${esc(h.scope.home_country)}` : ""} · Sources: ${esc(h.sources || "defaults")}</span></div>`;
+  const lr = a.last_run || {};
+  const cl = $("#cloudLastRun");
+  if(cl) cl.innerHTML = (a.last_scan_at || lr.detail) ? `<b>Last scan:</b> ${fmtAt(a.last_scan_at || lr.started_at)}<br><span class="hint">${esc(a.last_result || lr.detail || "")}</span>` : '<span class="hint">No scan has run yet on this server.</span>';
+  const wk = $("#cloudWorkers");
+  if(wk) wk.innerHTML = (a.workers && a.workers.length) ? a.workers.map(w=>`<div class="checkitem"><span class="${w.status==="blocked"||String(w.status||"").startsWith("blocked") ? "" : "ok"}">●</span><span><b>${esc(w.name)}</b> — ${esc(w.task)}<br><span class="hint">${esc(w.engine)} · ${esc(w.status)}</span></span></div>`).join("") : '<p class="hint">No agent status available.</p>';
+  const rd = $("#cloudReady");
+  if(rd) rd.innerHTML = `<span class="hint">AI configured: <b>${h.ai_configured ? "yes" : "no (local rules agents run instead)"}</b> · App version: ${esc(h.version || "—")} · Auto-updates: ${esc(h.auto_update_mode || "notify")}${h.manifest_url ? ` · manifest ${esc(h.manifest_url)}` : ""}</span>`;
+  const pb = $("#cloudPauseBtn");
+  if(pb) pb.textContent = a.enabled ? "Pause agent" : "Resume agent";
+  const out = msg => { const el = $("#cloudCmdOut"); if(el) el.textContent = msg; };
+  const bind = (id, fn) => { const b = $(id); if(b && !b.dataset.bound){ b.dataset.bound = "1"; b.onclick = fn; } };
+  bind("#cloudScanBtn", async () => { try{ await api("/api/agent/scan-now",{method:"POST",body:"{}"}); toast("Scanning live job sources and matching against your CV…"); out("Scan started on this server — results appear in Job Discovery and here when it finishes."); setTimeout(loadCloudHub, 4000); }catch(e){ toast(e.message, true); } });
+  bind("#cloudReportBtn", async () => { try{ const r = await api("/api/cloud/report-now",{method:"POST",body:"{}"}); out(`Report generated — emailed: ${r.sent ? "yes" : "no"} · ${r.detail || ""} ${r.path ? "· saved to " + r.path : ""}`); toast(r.sent ? "Daily report sent ✓" : "Report saved (email not sent — check Settings)"); loadCloudHub(); }catch(e){ toast(e.message, true); } });
+  bind("#cloudPauseBtn", async () => { try{ const st = await api("/api/agent",{}); await api(st.enabled ? "/api/agent/pause" : "/api/agent/start",{method:"POST",body:"{}"}); toast(st.enabled ? "Agent paused" : "Agent resumed"); loadCloudHub(); }catch(e){ toast(e.message, true); } });
+  bind("#cloudOnlineBtn", async () => { try{ const r = await api("/api/online"); out(r.online ? `Internet OK — reached ${r.via}` : `Internet check failed (${r.detail || "unknown"}) — live sources need internet.`); }catch(e){ toast(e.message, true); } });
 }
 
 /* ---------------- AI model pool (auto-delegation) ---------------- */

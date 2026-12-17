@@ -198,6 +198,7 @@ def dashboard():
         "email_missing": mailer.smtp_missing(db.get_settings()),
         "ai_configured": llm.configured(db.get_settings()),
         "cloud_ready": account_mod.server_exposed(),
+        "cloud_schedule_state": cloudsync_mod.schedule_state_cached(),
         "last_scan_at": AGENT.last_scan_at, "last_result": AGENT.last_result, "next_scan_at": AGENT.next_scan_at,
         "jobs_total": n("SELECT COUNT(*) FROM jobs"),
         "jobs_live": n(f"SELECT COUNT(*) FROM jobs j WHERE {_lfrag}", _largs),
@@ -947,9 +948,16 @@ class Handler(BaseHTTPRequestHandler):
                 elif path == "/api/cloud/gh/dispatch":
                     _r = cloudsync_mod.dispatch_run()
                     db.log_activity("cloud", "Cloud scan dispatched (GitHub Actions)", "One headless cloud run triggered from Cloud Hub")
+                    if AGENT.enabled():  # mutual exclusion: cloud runs → local agent pauses
+                        AGENT.set_enabled(False)
+                        _r["local_agent_paused"] = True
                 elif path == "/api/cloud/gh/schedule":
-                    _r = cloudsync_mod.set_schedule_enabled(bool((body or {}).get("enabled")))
+                    _want = bool((body or {}).get("enabled"))
+                    _r = cloudsync_mod.set_schedule_enabled(_want)
                     db.log_activity("cloud", f"Cloud schedule {'resumed' if _r.get('enabled') else 'paused'} (GitHub Actions)", "")
+                    if _want and AGENT.enabled():  # mutual exclusion: cloud active → local agent pauses
+                        AGENT.set_enabled(False)
+                        _r["local_agent_paused"] = True
                 else:
                     _r = cloudsync_mod.set_cron((body or {}).get("cron", ""))
                     db.log_activity("cloud", f"Cloud scan schedule -> {_r.get('cron')}", "Workflow cron updated on GitHub")
@@ -1088,6 +1096,18 @@ def serve(host="127.0.0.1", port=8765):
     db.connect()
     try: updater.note_version_change()  # "Upgrade successful ✓" run after an in-app/manual upgrade
     except Exception: pass
+    # Mutual exclusion at startup (desktop runs): if the GitHub cloud
+    # schedule is active, the cloud is the executor — keep the local agent
+    # paused so the two can never send duplicates from diverged copies.
+    try:
+        if not account_mod.server_exposed() and cloudsync_mod.guard_enabled() and db.get_settings().get("agent_enabled") == "true":
+            if cloudsync_mod.schedule_state(timeout=15) == "active":
+                db.set_settings({"agent_enabled": "false"})
+                cloudsync_mod.note_schedule_state("active")
+                db.log_activity("cloud", "Local agent auto-paused (cloud schedule active)",
+                                "GitHub Actions is the running executor — pause the cloud schedule in Cloud Hub to run locally instead.")
+    except Exception:
+        pass
     AGENT.start_thread()
     cf_mod.ensure_persisted(port)
     srv = ThreadingHTTPServer((host, port), Handler)

@@ -172,7 +172,24 @@ class Agent:
         db.set_settings(patch)
         db.log_activity("agent", "Agent started" if on else "Agent paused",
                         "Background discovery is ON" if on else "Background discovery is paused")
-        if on: self.scan_async("agent started")
+        if on:
+            # Mutual exclusion (desktop runs only): starting the local agent
+            # pauses the GitHub cloud schedule, so the two executors can
+            # never send duplicate applications from diverged data copies.
+            try:
+                from . import account as _acct
+                from . import cloudsync as _cs
+                if not _acct.server_exposed() and not _cloud_mode() and _cs.guard_enabled():
+                    try:
+                        _cs.set_schedule_enabled(False)
+                        db.log_activity("cloud", "Cloud schedule auto-paused (local agent started)",
+                                        "GitHub Actions runs paused so only this PC sends — resume them from Cloud Hub.")
+                    except Exception as _e:
+                        db.log_activity("cloud", "Cloud schedule could NOT be auto-paused",
+                                        f"{type(_e).__name__}: {_e} — if the GitHub schedule is active, pause it in Cloud Hub to avoid duplicate sends.")
+            except Exception:
+                pass
+            self.scan_async("agent started")
 
     def _run_limit_exceeded(self, settings):
         try: limit = int(settings.get("run_limit_minutes") or 0)
@@ -313,6 +330,22 @@ class Agent:
     def scan_once(self, why="manual"):
         if not self._scan_lock.acquire(blocking=False):
             return {"ok": False, "detail": "scan already running"}
+        # Mutual exclusion: on a desktop (non-server) run, never scan locally
+        # while the GitHub cloud schedule is active — the cloud copy is the
+        # live executor and local sends would duplicate its applications.
+        if not _cloud_mode():
+            try:
+                from . import account as _acct
+                from . import cloudsync as _cs
+                if not _acct.server_exposed() and _cs.guard_enabled():
+                    if _cs.schedule_state_cached() == "active":
+                        _detail = ("Cloud schedule is ACTIVE on GitHub — local scan skipped to prevent "
+                                   "duplicate applications. Pause the cloud schedule in Cloud Hub to run locally.")
+                        self.last_result = _detail
+                        self._scan_lock.release()
+                        return {"ok": False, "detail": _detail, "blocked_by_cloud": True}
+            except Exception:
+                pass  # state unknown (offline/no auth): don't block local work
         self.scanning = True
         with self._pipe_lock:
             self.pipeline = self._fresh_pipeline(); self.pipeline["active"] = True

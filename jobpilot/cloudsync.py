@@ -18,7 +18,7 @@ Two families, both used by the Cloud Hub page:
    runs, read the bundle timestamp. Auth: the encrypted `github_token`
    setting when set, otherwise the signed-in `gh` CLI on this PC.
 """
-import base64, json, os, re, shutil, subprocess, tempfile, threading, urllib.request
+import base64, json, os, re, shutil, subprocess, tempfile, threading, time, urllib.request
 from datetime import datetime
 from pathlib import Path
 
@@ -96,6 +96,7 @@ def dispatch_run():
 def set_schedule_enabled(enabled):
     verb = "enable" if enabled else "disable"
     _gh_request("POST", f"/repos/{repo_slug()}/actions/workflows/{WORKFLOW}/{verb}")
+    _sched_cache.update(at=time.time(), state="active" if enabled else "disabled")
     return {"enabled": bool(enabled)}
 
 
@@ -103,11 +104,38 @@ def _workflow_path():
     return f"/repos/{repo_slug()}/actions/workflows/{WORKFLOW}"
 
 
-def schedule_state():
+_sched_cache = {"at": 0.0, "state": "unknown"}
+
+
+def schedule_state(timeout=20):
     try:
-        return (_gh_request("GET", _workflow_path()) or {}).get("state") or "unknown"
+        return (_gh_request("GET", _workflow_path(), timeout=timeout) or {}).get("state") or "unknown"
     except Exception:
         return "unknown"
+
+
+def guard_enabled():
+    """Mutual-exclusion guards on/off. JOBPILOT_NO_CLOUD_GUARD=1 disables
+    them (tests and offline dev — a developer machine's real GitHub state
+    must not govern test scans)."""
+    return os.environ.get("JOBPILOT_NO_CLOUD_GUARD", "").strip().lower() not in ("1", "true", "yes")
+
+
+def note_schedule_state(state):
+    _sched_cache.update(at=time.time(), state=state)
+
+
+def schedule_state_cached(ttl=300):
+    """Schedule state with a short cache — safe to call from scan loops and
+    the dashboard. Only successful answers are cached; 'unknown' (offline /
+    no auth) is always retried next time."""
+    now = time.time()
+    if _sched_cache["state"] != "unknown" and now - _sched_cache["at"] < ttl:
+        return _sched_cache["state"]
+    st = schedule_state(timeout=12)
+    if st != "unknown":
+        _sched_cache.update(at=now, state=st)
+    return st
 
 
 def last_runs(limit=3):

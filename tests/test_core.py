@@ -1,7 +1,8 @@
 """Core checks — run: python tests/test_core.py  (no pytest needed)"""
-import json, sys, tempfile
+import json, os, sys, tempfile
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+os.environ["JOBPILOT_NO_CLOUD_GUARD"] = "1"  # test scans must not obey this machine's real GitHub schedule state
 
 # isolate DB in a temp dir by monkeypatching db paths before connect
 from jobpilot import db

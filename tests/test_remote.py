@@ -151,6 +151,50 @@ try:
     assert (_dst / "note.txt").read_text(encoding="utf-8") == "hello cloud" and (_dst / "jobpilot.db").is_file(), _info
     assert not (_dst / "cloud-data.key").exists(), "key must never travel inside the bundle"
 
+    # --- mutual exclusion: local ⇄ cloud (no duplicate sends) ---------------------
+    _set_host("127.0.0.1")
+    _orig_gh2 = cloudsync._gh_request
+    _calls = {"n": 0}
+    def _fake_gh(method, path, body=None, timeout=60):
+        _calls["n"] += 1
+        return {"state": "active"}
+    cloudsync._gh_request = _fake_gh
+    cloudsync._sched_cache.update(at=0.0, state="unknown")
+    try:
+        assert cloudsync.schedule_state_cached() == "active"
+        assert cloudsync.schedule_state_cached() == "active"
+        assert _calls["n"] == 1, f"cached state should not re-call GitHub each scan loop: {_calls}"
+        cloudsync.note_schedule_state("disabled")
+        assert cloudsync.schedule_state_cached() == "disabled" and _calls["n"] == 1
+        # dashboard surfaces the (cached) cloud state for the top-bar pill
+        import jobpilot.api as _api
+        assert _api.dashboard().get("cloud_schedule_state") == "disabled"
+        # scan_once refuses while cloud is active (and creates no run row)
+        _orig_cached = cloudsync.schedule_state_cached
+        cloudsync.schedule_state_cached = lambda ttl=300: "active"
+        try:
+            _before = db.row("SELECT COUNT(*) c FROM agent_runs")["c"]
+            _res = _AG.scan_once("test-guard")
+            assert _res.get("ok") is False and _res.get("blocked_by_cloud") is True, _res
+            assert db.row("SELECT COUNT(*) c FROM agent_runs")["c"] == _before
+        finally:
+            cloudsync.schedule_state_cached = _orig_cached
+        # starting the local agent pauses the GitHub schedule
+        _paused = []
+        _orig_pause = cloudsync.set_schedule_enabled
+        cloudsync.set_schedule_enabled = lambda enabled: _paused.append(bool(enabled)) or {"enabled": bool(enabled)}
+        _AG.scan_async = lambda why="manual": None
+        try:
+            _AG.set_enabled(True)
+            assert _paused == [False], _paused
+        finally:
+            cloudsync.set_schedule_enabled = _orig_pause
+            del _AG.__dict__["scan_async"]
+            _AG.set_enabled(False)
+    finally:
+        cloudsync._gh_request = _orig_gh2
+        cloudsync._sched_cache.update(at=0.0, state="unknown")
+
     print("ALL REMOTE TESTS PASSED")
 finally:
     _set_host(_orig_host)

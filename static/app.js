@@ -95,6 +95,15 @@ async function refreshDashMeta(){
     const at = $("#agentToggleTop"); if(at){ at.classList.add("btn"); at.classList.toggle("ghost", d.agent_enabled);
       $("#agentToggleTopLbl").textContent = d.agent_enabled ? (d.scanning ? "Agent scanning… pause" : "Pause agent") : "Start agent";
       $("#agentDotTop").className = "dot" + (d.agent_enabled ? " on" : ""); }
+    const cp = $("#cloudExecPill");
+    if(cp){ const st = d.cloud_schedule_state || "unknown";
+      cp.className = "pill " + (st === "active" ? "green" : "grey");
+      cp.textContent = st === "active" ? "☁ Cloud ACTIVE" : st === "disabled" ? "☁ Cloud paused" : "☁ Cloud ?";
+      cp.title = st === "active"
+        ? "GitHub cloud schedule is ACTIVE — cloud runs are the executor; the local agent is auto-paused so nothing duplicates. Click for Cloud Hub."
+        : st === "disabled"
+        ? "GitHub cloud schedule is PAUSED — this PC's agent is the executor when started. Click for Cloud Hub."
+        : "Could not reach GitHub to check the cloud schedule state. Click for Cloud Hub."; }
     const panel = $("#agentPanel");
     if(panel && panel.style.display !== "none") fetchAgentPanel();
     const np = $("#notifPanel");
@@ -835,8 +844,9 @@ async function loadCloudHub(){
   const gr = h.cloud_run || {};
   const gpill = $("#cloudGhPill");
   if(gpill){ const active = gr.schedule_state === "active";
+    const runningNow = (gr.last_runs && gr.last_runs[0] && gr.last_runs[0].status && gr.last_runs[0].status !== "completed");
     gpill.className = "pill " + (active ? "green" : (gr.schedule_state && gr.schedule_state !== "unknown" ? "amber" : "grey"));
-    gpill.textContent = active ? "Schedule ACTIVE" : (gr.schedule_state && gr.schedule_state !== "unknown" ? "Schedule " + gr.schedule_state : "GitHub status unknown"); }
+    gpill.textContent = runningNow ? "▶ RUNNING NOW" : active ? "Schedule ACTIVE" : (gr.schedule_state && gr.schedule_state !== "unknown" ? "Schedule " + gr.schedule_state : "GitHub status unknown"); }
   const sb = $("#cloudSchedBtn");
   if(sb) sb.textContent = gr.schedule_state === "active" ? "⏸ Pause cloud schedule" : "▶ Resume cloud schedule";
   const gsel = $("#cloudCronSel");
@@ -848,7 +858,7 @@ async function loadCloudHub(){
   if(gsEl){ const b = gr.bundle || {}; const runs = (gr.last_runs || []).map(r =>
       `#${r.number} ${r.conclusion || r.status || ""} · ${r.event || ""} · ${r.created_at ? fmtAt(r.created_at) : ""}`).join("<br>");
     gsEl.innerHTML = `
-    <div class="checkitem"><span class="${gr.schedule_state==="active" ? "ok" : ""}">●</span><span>GitHub schedule: <b>${esc(gr.schedule_state || "unknown")}</b> · cron <b>${esc(gr.cron || "—")}</b> · repo <b>${esc(gr.repo || "—")}</b></span></div>
+    <div class="checkitem"><span class="${gr.schedule_state==="active" ? "ok" : ""}">●</span><span>GitHub schedule: <b>${esc(gr.schedule_state || "unknown")}</b> · cron <b>${esc(gr.cron || "—")}</b> · repo <b>${esc(gr.repo || "—")}</b>${gr.schedule_state==="active" ? ` — <b>cloud is the executor</b>; the local agent auto-pauses and local scans are skipped (no duplicates)` : ""}</span></div>
     <div class="checkitem"><span class="ok">●</span><span>Cloud bundle last updated: <b>${b.updated_at ? esc(fmtAt(b.updated_at)) : "unknown"}</b>${b.files ? ` · ${esc(b.files)} files` : ""}</span></div>
     ${runs ? `<div class="mt"><span class="hint">Recent cloud runs:</span><br><span class="hint">${runs}</span></div>` : ""}`; }
   const gout = msg => { const el = $("#cloudGhOut"); if(el) el.textContent = msg; };

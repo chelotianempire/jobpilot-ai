@@ -1,5 +1,5 @@
 """Local SQLite store for JobPilot AI (standalone, single-user)."""
-import json, sqlite3, sys, threading, uuid
+import json, os, sqlite3, sys, threading, uuid
 from datetime import datetime, timezone
 
 from . import credstore
@@ -13,7 +13,9 @@ if getattr(sys, "frozen", False):
     ROOT = Path(sys.executable).resolve().parent
 else:
     ROOT = Path(__file__).resolve().parent.parent
-DATA_DIR = ROOT / "data"
+# JOBPILOT_DATA_DIR overrides the location (Docker volumes / PaaS disks can
+# mount data anywhere, e.g. /data); default keeps <root>/data next to the app.
+DATA_DIR = Path(os.environ["JOBPILOT_DATA_DIR"]).expanduser() if os.environ.get("JOBPILOT_DATA_DIR") else ROOT / "data"
 DB_PATH = DATA_DIR / "jobpilot.db"
 VAULT_DIR = DATA_DIR / "vault"
 GENERATED_DIR = DATA_DIR / "generated"

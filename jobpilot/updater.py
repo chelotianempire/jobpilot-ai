@@ -24,6 +24,30 @@ def current_version():
     return _VERSION
 
 
+def _is_windows():
+    return sys.platform == "win32"
+
+
+def installer_supported():
+    """The in-app installer flow (download Setup.exe → launch → relaunch) is
+    a DESKTOP feature. On a server deployment (Linux container/VPS/PaaS, or
+    any non-loopback bind) updates arrive by redeploying code —
+    `git pull && docker compose up -d --build` — never by downloading and
+    launching a Windows installer on the server."""
+    if not _is_windows():
+        return False
+    try:
+        from . import account as _acct
+        return not _acct.server_exposed()
+    except Exception:
+        return True
+
+
+SERVER_UPDATE_HINT = ("This is a server deployment — update it by redeploying "
+                      "(git pull && docker compose up -d --build on the VPS/VPS host), "
+                      "not with the Windows installer.")
+
+
 def parse_version(v):
     m = re.search(r"(\d+)\.(\d+)\.(\d+)", str(v or ""))
     return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
@@ -108,7 +132,11 @@ def check(settings=None):
     settings = settings if settings is not None else db.get_settings()
     cur = current_version()
     res = {"current": cur, "latest": "", "notes": "", "installer_url": "",
-           "local_installer": "", "update_available": False, "error": ""}
+           "local_installer": "", "update_available": False, "error": "",
+           "installer_supported": installer_supported(), "server_mode": not installer_supported()}
+    if not res["installer_supported"]:
+        res["detail"] = SERVER_UPDATE_HINT
+        return res
     try:
         path, ver = _best_local(settings)
         if path:
@@ -136,6 +164,8 @@ def check(settings=None):
 
 def download_installer(url, version):
     """Download an installer into data/updates/ and return its path."""
+    if not installer_supported():
+        raise RuntimeError(SERVER_UPDATE_HINT)
     from . import db
     dest_dir = db.DATA_DIR / "updates"
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -161,6 +191,8 @@ def launch_installer(installer_path, silent=False):
     after (see API/auto-install) so files are unlocked; the installer's
     postinstall step relaunches the upgraded app. Silent mode is used only
     by the explicit auto-install update mode in Settings."""
+    if not installer_supported():
+        return False, SERVER_UPDATE_HINT
     p = Path(installer_path)
     if not p.is_file():
         return False, f"installer not found: {p}"
@@ -195,6 +227,8 @@ def auto_check_once(settings=None, shutdown_fn=None):
     mode = ((settings or {}).get("auto_update_mode") or "off").strip().lower()
     if mode not in ("notify", "download", "install"):
         return None
+    if not installer_supported():
+        return None  # servers update by redeploy — never download/launch installers
     res = check(settings)
     if not res.get("update_available"):
         return res

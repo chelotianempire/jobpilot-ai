@@ -4,6 +4,7 @@ else deterministically for email/profile) and only applied after the user
 approves them in the UI. Nothing here silently changes settings."""
 import json, re
 
+from . import account as account_mod
 from . import db, llm, mailer
 from .documents import suggest_profile_fields
 
@@ -76,6 +77,17 @@ def compute(settings=None, profile=None):
                     "title": f"{handoffs} manual handoff(s) need you",
                     "detail": "Open each continuation link, submit, then mark it complete.",
                     "view": "handoffs", "fix": "none"})
+    if account_mod.server_exposed():
+        _acct = account_mod.public()
+        if not _acct.get("has_password"):
+            out.append({"id": "remote-no-password", "severity": "blocker",
+                        "title": "No app password on a network-exposed server",
+                        "detail": "This deployment is reachable at your public (tunnel/VPS) URL and no JobPilot password is set — anyone who can reach the URL can open the app, change settings and send mail as you. Set a strong password in Settings → Account & sign-in.",
+                        "view": "settings", "fix": "goto-account"})
+        out.append({"id": "remote-single-executor", "severity": "info",
+                    "title": "Live server must be the ONLY executor",
+                    "detail": "Pause the GitHub Actions schedule (repo variable JOBPILOT_ACTIONS_SCHEDULE=false, the workflow-disable switch, or the Cloud Command page) and stop the desktop app/agent — never run two executors against copies of the data or applications can duplicate.",
+                    "view": "cloud", "fix": "none"})
     docs = n("SELECT COUNT(*) FROM documents")
     if not docs:
         out.append({"id": "no-cv", "severity": "warning",
@@ -106,6 +118,9 @@ def _deterministic_fix(blocker_id, settings, profile):
     if blocker_id == "source-errors":
         return {"summary": "Re-run a scan now — transient source errors often clear on retry.",
                 "action": "rescan", "target": "jobs", "patch": {}}
+    if blocker_id == "remote-no-password":
+        return {"summary": "Open Settings → Account & sign-in, set a strong password (at least 8 characters) and save — on this public deployment the password is required automatically.",
+                "action": "goto", "target": "settings", "patch": {}}
     if blocker_id in ("smtp-send-failing", "imap-failing"):
         return {"summary": "Open Settings and re-check host/port/username. For Gmail/Outlook use an App Password (not your account password) and confirm the From address matches the signed-in account.",
                 "action": "goto", "target": "settings", "patch": {}}

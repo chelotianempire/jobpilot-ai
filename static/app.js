@@ -927,10 +927,14 @@ async function loadSettings(){
     : "Free key: ocr.space. Only used when local Tesseract isn't installed — page images are then sent to OCR.space for reading (your originals stay local; nothing is sent without a key here).";
   const fbs = $("#formBrowserState");
   if(fbs){ const st = s.form_browser_status || {};
-    fbs.innerHTML = (st.ready
-      ? `✓ <b>Auto-configured:</b> ${esc(st.effective || "browser ready")} — form assist is ready, nothing to install or download. `
-      : "<b>No browser detected yet</b> — install Google Chrome or Microsoft Edge (preinstalled on Windows), or set a path above. ")
+    fbs.innerHTML = (st.remote_headless
+      ? "<b>Desktop-only:</b> ✦ Assist form needs the desktop app's interactive browser — on this server, complete handoffs manually via their links. "
+      : (st.ready
+        ? `✓ <b>Auto-configured:</b> ${esc(st.effective || "browser ready")} — form assist is ready, nothing to install or download. `
+        : "<b>No browser detected yet</b> — install Google Chrome or Microsoft Edge (preinstalled on Windows), or set a path above. "))
       + "Set a path above only to override the auto-detected browser."; }
+  const quitBtn = $("#quitAppBtn");
+  if(quitBtn) quitBtn.style.display = s.server_mode ? "none" : "";
   $("#imapPassState").textContent = s.imap_pass_set ? "A password is saved — leave blank to keep it." : "No password saved yet.";
   const ss = $("#smtpStatus");
   if(ss){ if(s.email_configured){ ss.className="pill green"; ss.textContent="Configured ✓ sending enabled"; }
@@ -966,7 +970,8 @@ function renderUpdateCheck(r){
   if(!out) return;
   if(!r){ out.textContent = ""; return; }
   let t = `Current v${r.current}`;
-  if(r.update_available) t += ` — ✓ v${r.latest} available!${r.local_installer ? " Installer: " + r.local_installer.split(/[\\/]/).pop() : " (will download during upgrade)"}`;
+  if(r.installer_supported === false) t += ` — ${r.detail || "Server deployment: update by redeploying (git pull + docker compose up -d --build), not the Windows installer."}`;
+  else if(r.update_available) t += ` — ✓ v${r.latest} available!${r.local_installer ? " Installer: " + r.local_installer.split(/[\\/]/).pop() : " (will download during upgrade)"}`;
   else if(r.latest) t += ` — newest found v${r.latest} (you're up to date).`;
   else t += " — no newer installer found locally.";
   if(r.error) t += " ⚠ " + r.error;
@@ -1010,7 +1015,8 @@ async function gmailConnect(){
       gmail_client_id: val("gmail_client_id"), gmail_client_secret: val("gmail_client_secret"),
       smtp_user: val("smtp_user"), smtp_from: val("smtp_from")})});
     window.open(r.url, "_blank");
-    if(out) out.textContent = "Google consent opened in a new tab — approve there, then return here. Status updates after saving/refreshing Settings.";
+    if(out) out.textContent = "Google consent opened in a new tab — approve there, then return here. Status updates after saving/refreshing Settings."
+      + (r.remote ? ` Remote server: register this exact redirect URI on a Web application OAuth client first: ${r.redirect_uri}` : "");
     toast("Complete the Google consent in the new tab");
   }catch(e){ if(out) out.textContent = "✕ "+e.message; toast(e.message,true); }
 }
@@ -1196,7 +1202,8 @@ function updateCloudUI(st){
   else if(st.logged_in){ txt = "Connected to Cloudflare"; cls = "pill green"; }
   else txt = "Local only — no Cloudflare sign-in";
   if(pill){ pill.className = cls; pill.textContent = txt; }
-  const detail = !st.installed ? "cloudflared downloads automatically (one-time ~50 MB) the first time you start a tunnel or sign in — nothing to install manually."
+  const detail = st.server_managed ? (st.disabled_reason || "Tunnel managed by this server's deployment (Cloudflare Tunnel → your subdomain).")
+    : !st.installed ? "cloudflared downloads automatically (one-time ~50 MB) the first time you start a tunnel or sign in — nothing to install manually."
     : st.running ? `Tunnel running (${st.mode}) via ${st.cloudflared_path || "cloudflared"}.`
     : st.login_running ? "Sign-in started — complete it in the browser window cloudflared opened, then this updates automatically…"
     : st.logged_in ? "Signed in to Cloudflare ✓ — create your named tunnel below, or use a Quick Tunnel."
@@ -1208,9 +1215,9 @@ function updateCloudUI(st){
       : (st.cloud_url ? `Your named URL will be <b>${esc(st.cloud_url)}</b> once the tunnel is running.` : "");
     if(st.manual_cname) el.innerHTML += `<br>⚠ Manual DNS needed: add a <b>CNAME</b> record for your hostname pointing to <span class="kbd">${esc(st.manual_cname)}</span> at your DNS provider (DuckDNS/free subdomain works), then Start tunnel.`;
   });
-  $$(".cf-login-btn").forEach(b=>{ b.textContent = st.logged_in ? "✓ Signed in to Cloudflare" : "1 · Sign in to Cloudflare (free account)"; b.disabled = !!st.logged_in; });
-  $$(".cf-quick-btn,.cf-run-btn,.cf-setup-btn").forEach(b=>{ b.disabled = !!st.running; });
-  $$(".cf-stop-btn").forEach(b=>{ b.disabled = !st.running; });
+  $$(".cf-login-btn").forEach(b=>{ b.textContent = st.logged_in ? "✓ Signed in to Cloudflare" : "1 · Sign in to Cloudflare (free account)"; b.disabled = !!st.logged_in || !!st.server_managed; });
+  $$(".cf-quick-btn,.cf-run-btn,.cf-setup-btn").forEach(b=>{ b.disabled = !!st.running || !!st.server_managed; });
+  $$(".cf-stop-btn").forEach(b=>{ b.disabled = !st.running || !!st.server_managed; });
 }
 async function refreshCloudStatus(){
   try{ const st = await api("/api/cloud/status"); updateCloudUI(st); return st; }catch(e){ return null; }

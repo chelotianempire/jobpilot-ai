@@ -46,6 +46,27 @@ def available():
         return False
 
 
+def remote_headless():
+    """True when there is no human at this machine to drive a headed browser:
+    a server deployment (non-loopback bind, e.g. VPS/Cloudflare Tunnel) or a
+    headless Linux host (no DISPLAY/WAYLAND_DISPLAY). Form assist is a
+    desktop-only feature — remotely, handoffs are completed manually."""
+    try:
+        from . import account as _acct
+        if _acct.server_exposed():
+            return True
+    except Exception:
+        pass
+    if os.name == "posix" and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+        return True
+    return False
+
+
+REMOTE_ASSIST_HINT = ("✦ Assist form needs the desktop app — this server has no "
+                      "interactive browser for you to review/submit in. Open the "
+                      "handoff link yourself, complete the form, then mark it complete.")
+
+
 def _playwright_browser_present():
     """True when Playwright's own Chromium build is already downloaded."""
     roots = []
@@ -135,9 +156,12 @@ def browser_status(settings=None):
         effective = f"{Path(system).name} (auto-detected)"
     else:
         effective = "no browser detected — install Chrome/Edge"
+    remote = remote_headless()
+    if remote:
+        effective = "desktop-only — unavailable on this server (complete handoffs manually)"
     return {"playwright": pw, "bundled": bundled, "system_browser": system,
-            "override": override, "effective": effective,
-            "ready": pw and (bool(override) or bundled or bool(system))}
+            "override": override, "effective": effective, "remote_headless": remote,
+            "ready": (not remote) and pw and (bool(override) or bundled or bool(system))}
 
 
 def detect_blockers(text):
@@ -332,6 +356,8 @@ def start_assist(job, application, profile, cv_path=None, handoff_id=None):
     u = urlparse(url)
     if u.scheme not in ("http", "https") or not u.netloc:
         return False, "this job has no valid application URL to open"
+    if remote_headless():
+        return False, REMOTE_ASSIST_HINT
     if not available():
         return False, ("The form-assist browser engine is unavailable in this build — "
                        "for source runs: pip install playwright (the browser itself auto-configures)")

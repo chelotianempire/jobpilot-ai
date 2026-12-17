@@ -6,7 +6,7 @@ Double-click Start JobPilot.bat (or run: python main.py).
 - The background agent keeps running even if you close/minimize the browser.
 - Running it again while already open just re-opens the UI (single instance).
 """
-import subprocess, sys, time, urllib.request, webbrowser
+import subprocess, sys, threading, time, urllib.request, webbrowser
 from pathlib import Path
 
 _NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
@@ -133,8 +133,26 @@ def main():
         _log_crash(e)
         _release_instance_lock()
         raise
-    print(f"JobPilot AI running at {_browser_url()}  (agent works in the background — close the browser anytime)")
+    if HOST in ("0.0.0.0", "::"):
+        print(f"JobPilot AI listening on {HOST}:{PORT} (server mode — reach it via your tunnel/reverse-proxy URL)")
+    else:
+        print(f"JobPilot AI running at {_browser_url()}  (agent works in the background — close the browser anytime)")
     if _OPEN_BROWSER: webbrowser.open(_browser_url())
+    # Graceful SIGTERM (docker stop / systemd / PaaS redeploy): shut the HTTP
+    # server down cleanly instead of dying mid-request; a second signal exits.
+    import signal as _signal
+    def _on_term(signum, frame):
+        def _later():
+            try:
+                from jobpilot.agent import AGENT as _A; _A.request_stop()
+            except Exception: pass
+            try: srv.shutdown()
+            except Exception: pass
+        threading.Thread(target=_later, daemon=True).start()
+    try:
+        _signal.signal(_signal.SIGTERM, _on_term)
+    except Exception:
+        pass
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

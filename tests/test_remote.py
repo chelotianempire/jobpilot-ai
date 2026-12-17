@@ -1,0 +1,109 @@
+"""Fully-remote (server deployment) checks — run: python tests/test_remote.py
+Covers the desktop→remote migration guards: password enforcement on a
+public bind, installer/tunnel/form-assist desktop-only gating, the
+Cloudflare-Tunnel Gmail redirect URI, blockers, and JOBPILOT_DATA_DIR."""
+import os, subprocess, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+# isolate DB/account in a temp dir (same pattern as test_core.py)
+from jobpilot import db
+tmp = Path(tempfile.mkdtemp())
+db.DATA_DIR = tmp; db.DB_PATH = tmp / "t.db"; db.VAULT_DIR = tmp / "vault"; db.GENERATED_DIR = tmp / "gen"
+db._conn = None
+db.connect()
+
+from jobpilot import account, blockers, cloudflare, formfill, updater
+import jobpilot.api as api
+
+_orig_host = os.environ.get("JOBPILOT_HOST")
+def _set_host(v):
+    if v is None: os.environ.pop("JOBPILOT_HOST", None)
+    else: os.environ["JOBPILOT_HOST"] = v
+
+try:
+    # --- server_exposed + forced password lock on public binds -----------------
+    _set_host("127.0.0.1"); assert account.server_exposed() is False
+    _set_host("0.0.0.0");   assert account.server_exposed() is True
+    _set_host("::");        assert account.server_exposed() is True
+    _set_host(None);        assert account.server_exposed() is False
+
+    account.update(name="Remote User", email="r@example.com", password="longenoughpassword", require_lock=False)
+    _set_host("127.0.0.1"); assert account.locked() is False, "local run stays unlocked when require_lock off"
+    _set_host("0.0.0.0");   assert account.locked() is True, "public bind must enforce the password"
+    assert account.public()["server_exposed"] is True and account.public()["lock_enforced"] is True
+
+    # --- blockers flag a password-less public deployment -----------------------
+    Path(tmp / "account.json").unlink()
+    ids = [b["id"] for b in blockers.compute(settings={}, profile={})]
+    assert "remote-no-password" in ids, ids
+    assert "remote-single-executor" in ids, ids
+    _set_host("127.0.0.1")
+    ids = [b["id"] for b in blockers.compute(settings={}, profile={})]
+    assert "remote-no-password" not in ids and "remote-single-executor" not in ids, ids
+
+    # --- updater: installer flow is desktop-only -------------------------------
+    _orig_iswin = updater._is_windows
+    try:
+        updater._is_windows = lambda: True
+        _set_host("127.0.0.1"); assert updater.installer_supported() is True
+        _set_host("0.0.0.0");   assert updater.installer_supported() is False, "server bind: no installer"
+        updater._is_windows = lambda: False
+        _set_host("127.0.0.1"); assert updater.installer_supported() is False, "non-Windows: no installer"
+        res = updater.check({})
+        assert res["installer_supported"] is False and res["update_available"] is False, res
+        assert "redeploy" in (res.get("detail") or "")
+        ok, detail = updater.launch_installer("/nonexistent/Setup.exe")
+        assert ok is False and "redeploy" in detail, detail
+        assert updater.auto_check_once({"auto_update_mode": "install"}) is None
+    finally:
+        updater._is_windows = _orig_iswin
+
+    # --- cloudflare: server-managed tunnel + platform binary name -------------
+    _set_host("0.0.0.0"); assert cloudflare.server_managed() is True
+    for fn, args in ((cloudflare.start_quick, (8765,)), (cloudflare.start_login, ()),
+                     (cloudflare.ensure_cloudflared, ())):
+        try:
+            fn(*args); raise AssertionError(f"{fn.__name__} should refuse on a server deployment")
+        except RuntimeError as e:
+            assert "managed by this server's deployment" in str(e), e
+    _set_host("127.0.0.1"); assert cloudflare.server_managed() is False
+
+    import unittest.mock as _mock
+    fake_tools = Path(tempfile.mkdtemp()); (fake_tools / "cloudflared.exe").write_bytes(b"MZ")
+    with _mock.patch.object(cloudflare, "_tools_dir", lambda: fake_tools), \
+         _mock.patch.object(cloudflare.sys, "platform", "linux"):
+        p = cloudflare.cloudflared_path()
+        assert not p.endswith("cloudflared.exe"), f"linux must never pick the windows binary: {p}"
+    with _mock.patch.object(cloudflare, "_tools_dir", lambda: fake_tools), \
+         _mock.patch.object(cloudflare.sys, "platform", "win32"):
+        assert cloudflare.cloudflared_path().endswith("cloudflared.exe")
+
+    # --- form assist: desktop-only when remote/headless ------------------------
+    _set_host("0.0.0.0"); assert formfill.remote_headless() is True
+    started, detail = formfill.start_assist({"url": "https://example.com/apply", "title": "Job"}, {}, {})
+    assert started is False and "desktop app" in detail, detail
+    st = formfill.browser_status({})
+    assert st["remote_headless"] is True and st["ready"] is False
+    _set_host("127.0.0.1")
+
+    # --- Gmail redirect URI: loopback http vs tunnel https ---------------------
+    assert api._gmail_redirect_uri({"Host": "127.0.0.1:8765"}) == "http://127.0.0.1:8765/api/gmail/callback"
+    assert api._gmail_redirect_uri({"Host": "jobs.example.com", "X-Forwarded-Proto": "https"}) == \
+        "https://jobs.example.com/api/gmail/callback"
+    assert api._gmail_redirect_uri({"Host": "jobs.example.com"}) == "https://jobs.example.com/api/gmail/callback", \
+        "public hostname implies TLS termination (Tunnel/proxy)"
+    assert api._cookie_suffix({"X-Forwarded-Proto": "https"}) == "; Secure"
+    assert api._cookie_suffix({"Host": "127.0.0.1:8765"}) == ""
+
+    # --- JOBPILOT_DATA_DIR override (fresh interpreter) -------------------------
+    probe_dir = str(Path(tempfile.mkdtemp()) / "probe-data")
+    env = dict(os.environ, JOBPILOT_DATA_DIR=probe_dir)
+    code = "import sys; sys.path.insert(0, r'%s'); from jobpilot import db; print(db.DATA_DIR)" % str(Path(__file__).resolve().parent.parent)
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=60)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip().endswith("probe-data"), out.stdout
+
+    print("ALL REMOTE TESTS PASSED")
+finally:
+    _set_host(_orig_host)

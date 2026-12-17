@@ -36,8 +36,34 @@ def _tools_dir():
         return Path(sys.executable).resolve().parent / "tools"
     return Path(__file__).resolve().parent.parent / "tools"
 
+def _exe_name():
+    return "cloudflared.exe" if sys.platform == "win32" else "cloudflared"
+
+def server_managed():
+    """True on a server deployment (non-loopback bind): the tunnel is owned
+    by the deployment (docker-compose `cloudflared` service with a
+    remotely-managed token, a credentials-file tunnel moved from the PC, or
+    the user's own reverse proxy) — the app must never spawn a second
+    in-app tunnel competing with it."""
+    try:
+        from . import account as _acct
+        return _acct.server_exposed()
+    except Exception:
+        return False
+
+SERVER_TUNNEL_HINT = ("Tunnels are managed by this server's deployment "
+                      "(Cloudflare Tunnel → your subdomain, configured in "
+                      "docker-compose / the Cloudflare dashboard), not from "
+                      "inside the app. Stop/start it there.")
+
+def _guard_not_server_managed():
+    if server_managed():
+        raise RuntimeError(SERVER_TUNNEL_HINT)
+
 def cloudflared_path():
-    local = _tools_dir() / "cloudflared.exe"
+    # Platform-correct name only: a stray windows cloudflared.exe in tools/
+    # must never be picked (and fail to exec) on Linux/macOS.
+    local = _tools_dir() / _exe_name()
     if local.exists(): return str(local)
     return shutil.which("cloudflared") or ""
 
@@ -45,11 +71,12 @@ def ensure_cloudflared():
     """cloudflared path, downloading it on first use when missing (one-time
     ~50 MB from GitHub releases — not bundled into the installer). Raises
     RuntimeError with a manual-download URL when the fetch fails."""
+    _guard_not_server_managed()
     existing = cloudflared_path()
     if existing: return existing
     url = CLOUDFLARED_URLS.get(sys.platform) or CLOUDFLARED_URLS["linux"]
     dest_dir = _tools_dir(); dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = dest_dir / ("cloudflared.exe" if sys.platform == "win32" else "cloudflared")
+    dest = dest_dir / _exe_name()
     tmp = dest.with_suffix(dest.suffix + ".download")
     db.log_activity("cloud", "Cloudflare: downloading cloudflared (one-time)",
                     f"Fetching {url} — only needed for tunnels, skipped until first use.")
@@ -122,9 +149,17 @@ def _all_cloudflared_pids():
                 if len(parts) >= 2 and parts[0].lower() == "cloudflared.exe":
                     try: pids.append(int(parts[1]))
                     except Exception: pass
-        else:
+        elif shutil.which("pgrep"):
             r = subprocess.run(["pgrep", "-x", "cloudflared"], capture_output=True, text=True, timeout=10, creationflags=_NO_WINDOW)
             pids = [int(x) for x in (r.stdout or "").split() if x.strip().isdigit()]
+        else:
+            # Slim containers have no procps: scan /proc directly.
+            for _comm in Path("/proc").glob("[0-9]*/comm"):
+                try:
+                    if _comm.read_text(encoding="utf-8").strip() == "cloudflared":
+                        pids.append(int(_comm.parent.name))
+                except Exception:
+                    continue
     except Exception:
         pass
     return pids
@@ -168,6 +203,8 @@ def status():
     return {"installed": bool(cloudflared_path()), "cloudflared_path": cloudflared_path(),
             "logged_in": logged_in(), "login_running": bool(_login_proc and _login_proc.poll() is None),
             "running": running, "mode": mode or "none", "public_url": public_url,
+            "server_managed": server_managed(),
+            "disabled_reason": SERVER_TUNNEL_HINT if server_managed() else "",
             "tunnel_name": settings.get("cloud_tunnel_name") or "",
             "tunnel_id": settings.get("cloud_tunnel_id") or "",
             "cloud_url": settings.get("cloud_url") or ""}
@@ -182,6 +219,7 @@ def _parse_quick_url():
 
 # -- login -------------------------------------------------------------------
 def start_login():
+    _guard_not_server_managed()
     global _login_proc
     if logged_in(): return status()
     if _login_proc and _login_proc.poll() is None: return status()
@@ -215,6 +253,7 @@ def _write_ingress_config(hostname, tunnel_id, port=8765, directory=None):
     return str(path)
 
 def setup_named(name, hostname, port=8765):
+    _guard_not_server_managed()
     name = (name or "jobpilot").strip(); hostname = (hostname or "").strip().lower()
     if not _NAME_RE.match(name): raise ValueError("tunnel name may only contain letters, numbers, - and _")
     if not _HOST_RE.match(hostname): raise ValueError("enter a valid hostname like jobpilot.example.com")
@@ -247,6 +286,7 @@ def setup_named(name, hostname, port=8765):
     return st
 
 def run_named(port=None):
+    _guard_not_server_managed()
     global _proc, _mode
     s = db.get_settings()
     name = s.get("cloud_tunnel_name") or "jobpilot"
@@ -272,6 +312,7 @@ def run_named(port=None):
 
 # -- quick tunnel -----------------------------------------------------------
 def start_quick(port):
+    _guard_not_server_managed()
     global _proc, _mode, _quick_url
     with _lock:
         if _any_running():
@@ -315,6 +356,8 @@ def ensure_persisted(port):
     """A tunnel the user started keeps running until they press Stop:
     signing out or closing the browser never stops it, and after an app
     restart it is adopted (same process/URL) or restarted automatically."""
+    if server_managed():
+        return  # deployment owns the tunnel on a server — never spawn one in-app
     try:
         s = db.get_settings()
         mode = s.get("cloud_tunnel_mode") or ""

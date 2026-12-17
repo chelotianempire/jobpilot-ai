@@ -130,8 +130,11 @@ Next steps:
        - or from your PC:  ssh -L 8765:127.0.0.1:8765 <you>@<server>  then
          open http://127.0.0.1:8765
   2. Sign in (your existing password). Verify Settings: SMTP ready, profile present.
-  3. ONLY after that works: pause the GitHub Actions schedule on the
-     Cloud Command page, so only this server executes scans/sends.
+  3. ONLY after that works: switch OFF the GitHub Actions schedule so only
+     this server executes scans/sends — set repo variable
+     JOBPILOT_ACTIONS_SCHEDULE=false (Settings → Secrets and variables →
+     Actions → Variables), or pause the workflow on the Cloud Command page.
+     Then stop the desktop app/agent on your PC. Never run both executors.
      If you moved an existing named tunnel here: stop the old connector
      (local PC tunnel/app) right after verifying — never run both, or
      requests split between two databases.

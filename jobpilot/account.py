@@ -32,12 +32,23 @@ def public():
     a = _load()
     return {"name": a.get("name",""), "email": a.get("email",""),
             "has_password": bool(a.get("password_hash")), "require_lock": bool(a.get("require_lock")),
+            "lock_enforced": locked(), "server_exposed": server_exposed(),
             "has_avatar": bool(a.get("avatar")), "setup_complete": bool(a.get("setup_complete")),
             "avatar_name": a.get("avatar","")}
 
+def server_exposed():
+    """True when the app binds a non-loopback interface (Docker/PaaS default
+    JOBPILOT_HOST=0.0.0.0, reached via LAN/VPS/Cloudflare Tunnel hostname).
+    On such a deployment anyone who can reach the URL could otherwise use
+    the app — the account password must protect it regardless of the local
+    'Require password' checkbox."""
+    host = (os.environ.get("JOBPILOT_HOST") or "").strip().lower()
+    return host not in ("", "127.0.0.1", "localhost", "::1")
+
 def locked():
     a = _load()
-    return bool(a.get("require_lock") and a.get("password_hash"))
+    if not a.get("password_hash"): return False
+    return bool(a.get("require_lock") or server_exposed())
 
 def update(name=None, email=None, password=None, require_lock=None, setup_complete=None):
     a = _load()

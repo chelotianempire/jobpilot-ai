@@ -265,10 +265,24 @@ from anywhere, edit profile/settings, upload CVs, approve applications —
 with the in-process agent scanning on your Settings interval around the
 clock (approval policy in Settings still decides what auto-sends). Set
 `JOBPILOT_CLOUD=1` instead for the unattended email-only auto-send
-pipeline. Honest trade-offs vs desktop: **Assist form** (Playwright
-browser) and the Gmail OAuth *connect* flow need a desktop/browser on this
-PC (handoffs still work, completed manually; SMTP app-password sending
-works online), and Windows toasts/installer updates are desktop-only.
+pipeline. Canonical remote topology: **VPS + Docker** (non-root app user,
+`./data` volume) behind your existing **Cloudflare Tunnel + subdomain**
+(compose `cloudflared` service, hostname → `http://jobpilot:8765`, ideally
+plus a Cloudflare Access email policy); the server's seeded SMTP/profile
+send from day one. Server-mode behavior is enforced in code: the account
+password is **required on any non-loopback bind** (even if "Require
+password" is unchecked locally — and a Blocker asks you to set one if none
+exists), session cookies get `Secure` behind HTTPS, and the desktop-only
+surfaces are cleanly disabled with explanations instead of failing
+mid-flow: in-app installer upgrades (redeploy instead: `git pull &&
+docker compose up -d --build`), in-app tunnel creation (the deployment's
+Tunnel owns it), browser **Quit**, and headed **Assist form** (complete
+handoffs manually from any browser). Trade-offs vs desktop: **Assist
+form** (Playwright headed browser) and Windows toasts remain desktop-only;
+**Gmail OAuth now works remotely** — use a **Web application** OAuth client
+and register the `https://<your-subdomain>/api/gmail/callback` redirect
+URI JobPilot shows when you connect (the Desktop-app loopback flow stays
+for local runs); SMTP app-password sending works everywhere.
 
 Migration (pick **one** executor — never run the live app and the
 GitHub Actions schedule at the same time, or their databases diverge and
@@ -290,10 +304,14 @@ applications can duplicate):
    `http://jobpilot:8765`, ideally with a Cloudflare Access email policy),
    or your own reverse proxy. Keep the app password **required** and strong.
 4. Sign in at your URL, verify Settings (SMTP ready, profile present).
-5. **Pause the GitHub Actions schedule** on the Cloud Command page, then
-   close/uninstall the desktop app — the server is now the only executor.
-   Scheduled *reports* now come from the live app's daily report (cloud
-   mode) or your Settings; the Actions daily report stops with the schedule.
+5. **Switch off the GitHub Actions schedule** — set repo variable
+   `JOBPILOT_ACTIONS_SCHEDULE=false` (Settings → Secrets and variables →
+   Actions → Variables), pause the workflow on the Cloud Command page, or
+   disable it in the Actions tab — then close/uninstall the desktop app:
+   the server is now the only executor. (Until this step, do NOT run both:
+   two executors diverge and applications can duplicate. `JOBPILOT_CLOUD=1`
+   unattended runs keep their scheduled daily report; the live interactive
+   server reports from Settings.)
 
 **No domain?** Two free routes: (1) the Quick Tunnel above — no account/domain, temporary URL; or
 (2) a free subdomain (e.g. DuckDNS `you.duckdns.org`) + a Named Tunnel: sign in via
@@ -356,6 +374,11 @@ the installer itself signed too.
 
 ```powershell
 python tests\test_core.py
+python tests\test_remote.py
 ```
-Covers matching/hard constraints, email extraction safety, generation
-(no invented facts), CV extraction and duplicate-application prevention.
+test_core covers matching/hard constraints, email extraction safety,
+generation (no invented facts), CV extraction and duplicate-application
+prevention. test_remote covers the server-deployment guards: password
+enforcement on public binds, desktop-only features (installer, in-app
+tunnel, form assist) refusing cleanly on a server, the Tunnel Gmail
+redirect URI, `JOBPILOT_DATA_DIR`, and the exposed-server blockers.

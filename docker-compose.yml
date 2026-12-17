@@ -4,6 +4,7 @@ services:
     image: jobpilot-ai
     container_name: jobpilot-ai
     restart: unless-stopped
+    stop_grace_period: 20s
     environment:
       # Bind inside the container; publish only via the port mapping below.
       JOBPILOT_HOST: "0.0.0.0"

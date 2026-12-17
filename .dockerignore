@@ -4,7 +4,15 @@ dist/
 release/
 __pycache__/
 *.pyc
-*.exe
+*.log
+# Never bake into the image: downloaded binaries (cloudflared.exe ~56 MB,
+# installers) and deployment secrets (.env holds the data key + tunnel
+# token on a VPS; cloudflared/ holds tunnel credentials).
+**/*.exe
+.env
+cloudflared/
+**/*.key
+data.enc
 .idea/
 .git/
 .wrangler/

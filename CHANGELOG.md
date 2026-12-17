@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased — Desktop→remote migration completed (server-mode hardening)
+- **Password enforced on public binds:** any non-loopback `JOBPILOT_HOST`
+  (Docker/VPS/PaaS behind the Cloudflare Tunnel subdomain) requires the
+  account password even if the local "Require password" box is unchecked;
+  a Blocker appears when no password exists at all. Session cookies carry
+  `Secure` behind HTTPS (Tunnel/proxy), and unlock attempts rate-limit
+  (5 failures / 5 min → 429).
+- **Desktop-only surfaces refuse cleanly on a server:** in-app Windows
+  installer upgrades (use git pull + docker rebuild), in-app Cloudflare
+  tunnel creation/resume (the deployment's Tunnel service owns it — no
+  more second-tunnel fights or Windows-binary-on-Linux spawns), browser
+  Quit, and headed form-assist all explain themselves remotely instead of
+  erroring. Linux cloudflared detection is platform-correct with a
+  /proc fallback when pgrep is absent.
+- **Gmail OAuth works remotely:** behind the Tunnel subdomain the redirect
+  URI is `https://<subdomain>/api/gmail/callback` for a Web-application
+  OAuth client (loopback Desktop-app flow unchanged locally).
+- **Container hardening:** non-root `app` user (entrypoint boot-seeds as
+  root, then drops via gosu), port-aware healthcheck (`JOBPILOT_PORT`/`PORT`),
+  `.dockerignore` excludes `.env`, tunnel credentials, keys and `**/*.exe`
+  (56 MB windows cloudflared) from the image, SIGTERM graceful shutdown,
+  `JOBPILOT_DATA_DIR` override, `docker compose stop_grace_period`.
+- **Cutover switch:** repo variable `JOBPILOT_ACTIONS_SCHEDULE=false`
+  cleanly skips the scheduled GitHub Actions runs when the live server
+  takes over (unset = today's behaviour). New `tests/test_remote.py`.
+
 ## Unreleased — Entire app online (24/7 live server) + Cloudflare command page
 - **Live-server deployment is now first-class:** the Docker image defaults
   to the full interactive app (`JOBPILOT_CLOUD=0`; set `1` for unattended

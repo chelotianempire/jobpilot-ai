@@ -20,6 +20,11 @@ services:
         value: "0.0.0.0"
       # PORT is injected by Render automatically (10000 by default);
       # main.py reads JOBPILOT_PORT or PORT, so nothing to set here.
+      - key: JOBPILOT_DATA_KEY
+        # Boot-seeds the empty disk from the encrypted cloud-data bundle
+        # (entrypoint.sh). sync:false = prompted in the dashboard, never
+        # committed to the repo. Leave blank to start with the wizard.
+        sync: false
     diskMounts:
       - name: data
         mountPath: /app/data

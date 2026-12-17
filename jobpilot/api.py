@@ -16,6 +16,52 @@ def _session_token(headers):
         kv = part.strip().split("=", 1)
         if len(kv) == 2 and kv[0] == "jp_session": return kv[1]
     return ""
+
+def _request_scheme(headers):
+    """Public scheme of this request: 'https' behind Cloudflare Tunnel / a
+    TLS reverse proxy (X-Forwarded-Proto / CF-Visitor), else 'http'."""
+    for h in ("X-Forwarded-Proto", "X-Forwarded-Protocol"):
+        v = (headers.get(h) or "").split(",")[0].strip().lower()
+        if v in ("https", "http"): return v
+    cf = (headers.get("CF-Visitor") or "").lower()
+    if '"scheme":"https"' in cf or '"scheme": "https"' in cf: return "https"
+    return "http"
+
+def _is_loopback_host(host):
+    h = (host or "").split(":")[0].strip().lower()
+    return h in ("127.0.0.1", "localhost", "::1", "[::1]", "")
+
+def _gmail_redirect_uri(headers, settings=None):
+    """OAuth redirect URI for the current deployment.
+    - Loopback (desktop): http://127.0.0.1:8765/api/gmail/callback
+      (Google 'Desktop app' client, arbitrary loopback port).
+    - Remote server behind Cloudflare Tunnel + subdomain / TLS proxy:
+      https://<subdomain>/api/gmail/callback (Google 'Web application'
+      client — register this exact URI in the Google console)."""
+    host = headers.get("Host") or "127.0.0.1:8765"
+    if _is_loopback_host(host):
+        return f"http://{host}/api/gmail/callback"
+    scheme = _request_scheme(headers)
+    if scheme == "http":
+        # Public hostname with no proxy headers: the tunnel/proxy in front
+        # terminates TLS (Cloudflare Tunnel always does) — Google requires
+        # https for non-loopback redirect URIs.
+        scheme = "https"
+    return f"{scheme}://{host}/api/gmail/callback"
+
+def _cookie_suffix(headers):
+    return "; Secure" if _request_scheme(headers) == "https" else ""
+
+_unlock_fails = {}  # ip -> [timestamps of failed unlock attempts]
+def _unlock_rate_limited(ip):
+    now = time.time()
+    hits = [t for t in _unlock_fails.get(ip, []) if now - t < 300]
+    _unlock_fails[ip] = hits
+    return len(hits) >= 5
+def _unlock_failed(ip):
+    _unlock_fails.setdefault(ip, []).append(time.time())
+def _unlock_clear(ip):
+    _unlock_fails.pop(ip, None)
 from .agent import AGENT, prepare_application, regenerate_application, send_report, submit_application
 from .discovery import find_apply_email
 from .matching import score_job
@@ -40,6 +86,7 @@ def _pub_settings(s):
     out["ocr_space_key_set"] = bool(s.get("ocr_space_key"))
     out["form_browser_status"] = formfill.browser_status(s)
     out["form_browser_available"] = out["form_browser_status"]["ready"]
+    out["server_mode"] = account_mod.server_exposed()
     out["email_configured"] = mailer.smtp_ready(s)
     out["email_missing"] = mailer.smtp_missing(s)
     out["ai_configured"] = llm.configured(s)
@@ -75,7 +122,7 @@ def agent_status():
         {"name": "Email Agent", "task": "Send approved applications via SMTP", "engine": "SMTP" if mailer.smtp_ready(s) else "Locked — email setup required", "status": "ready" if mailer.smtp_ready(s) else "blocked"},
         {"name": "Inbox Agent", "task": "Classify employer replies (IMAP)", "engine": (ex("inbox") if imap_on else ex("inbox") + " · IMAP not configured"),
          "status": "running" if AGENT.scanning and imap_on else "ready"},
-        {"name": "Form Agent", "task": "Playwright-assisted form filling (user-triggered, never submits)", "engine": formfill.browser_status(s)["effective"], "status": "ready" if formfill.browser_status(s)["ready"] else "blocked — install Chrome/Edge"},
+        {"name": "Form Agent", "task": "Playwright-assisted form filling (user-triggered, never submits)", "engine": formfill.browser_status(s)["effective"], "status": "ready" if formfill.browser_status(s)["ready"] else ("desktop-only on server" if formfill.remote_headless() else "blocked — install Chrome/Edge")},
         {"name": "Tracking Agent", "task": "Statuses, events, handoffs, follow-ups (SQLite)", "engine": "Local SQLite", "status": "ready"},
     ]
     try:
@@ -147,7 +194,7 @@ def dashboard():
         "email_configured": mailer.smtp_ready(db.get_settings()),
         "email_missing": mailer.smtp_missing(db.get_settings()),
         "ai_configured": llm.configured(db.get_settings()),
-        "cloud_ready": __import__("os").environ.get("JOBPILOT_HOST", "") == "0.0.0.0",
+        "cloud_ready": account_mod.server_exposed(),
         "last_scan_at": AGENT.last_scan_at, "last_result": AGENT.last_result, "next_scan_at": AGENT.next_scan_at,
         "jobs_total": n("SELECT COUNT(*) FROM jobs"),
         "jobs_live": n(f"SELECT COUNT(*) FROM jobs j WHERE {_lfrag}", _largs),
@@ -295,7 +342,7 @@ class Handler(BaseHTTPRequestHandler):
         payload = _json(obj)
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Set-Cookie", f"jp_session={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000")
+        self.send_header("Set-Cookie", f"jp_session={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000{_cookie_suffix(self.headers)}")
         self.send_header("Content-Length", str(len(payload))); self.send_header("Cache-Control", "no-store")
         self.end_headers(); self.wfile.write(payload)
 
@@ -744,6 +791,8 @@ class Handler(BaseHTTPRequestHandler):
             db.log_activity("inbox", f"Response logged: {cat}", subj)
             return self._ok({"ok": True, "category": cat}, 201)
         if path == "/api/updates/apply":
+            if not updater.installer_supported():
+                return self._err(updater.SERVER_UPDATE_HINT)
             res = updater.check(db.get_settings())
             if not res.get("update_available"):
                 detail = (res.get("error") or
@@ -780,13 +829,19 @@ class Handler(BaseHTTPRequestHandler):
             if patch: db.set_settings(patch)
             s = db.get_settings()
             if not s.get("gmail_client_id") or not s.get("gmail_client_secret"):
-                return self._err("Add your Google OAuth client ID + secret first (Google Cloud Console → APIs & Services → Credentials → OAuth client, type: Desktop app)")
-            host = self.headers.get("Host") or "127.0.0.1:8765"
-            redirect_uri = f"http://{host}/api/gmail/callback"
+                _remote = not _is_loopback_host(self.headers.get("Host") or "")
+                return self._err("Add your Google OAuth client ID + secret first (Google Cloud Console → APIs & Services → Credentials → OAuth client — type: "
+                                  + ("Web application, with this redirect URI registered: " + _gmail_redirect_uri(self.headers, s) if _remote else "Desktop app")
+                                  + ")")
+            redirect_uri = _gmail_redirect_uri(self.headers, s)
             state = _secrets.token_urlsafe(24)
             db.set_settings({"gmail_oauth_state": state, "gmail_oauth_redirect": redirect_uri})
+            _remote_gmail = not _is_loopback_host(self.headers.get("Host") or "")
             return self._ok({"url": mailer.gmail_auth_url(s["gmail_client_id"], redirect_uri, state),
-                             "redirect_uri": redirect_uri})
+                             "redirect_uri": redirect_uri, "remote": _remote_gmail,
+                             "hint": (f"Register this exact redirect URI on a Web application OAuth client in Google Console: {redirect_uri}"
+                                      if _remote_gmail else
+                                      "Desktop app client: Google redirects to loopback automatically.")})
         if path == "/api/gmail/exchange":
             # Manual fallback: paste the `code` from the redirect URL instead
             # of using the automatic callback.
@@ -830,13 +885,18 @@ class Handler(BaseHTTPRequestHandler):
             return self._ok({"summary": summary, "model": llm.agent_cfg(settings, "matching")[1]})
         if path == "/api/unlock":
             if not account_mod.locked(): return self._ok({"unlocked": True})
+            _ip = self.client_address[0] if self.client_address else ""
+            if _unlock_rate_limited(_ip):
+                return self._err("too many failed sign-in attempts — wait a few minutes and try again", 429)
             if not account_mod.verify((body or {}).get("password","")):
+                _unlock_failed(_ip)
                 return self._err("wrong password", 401)
+            _unlock_clear(_ip)
             tok = _secrets.token_hex(24); _SESSIONS.add(tok)
             payload = _json({"unlocked": True})
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
-            self.send_header("Set-Cookie", f"jp_session={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000")
+            self.send_header("Set-Cookie", f"jp_session={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000{_cookie_suffix(self.headers)}")
             self.send_header("Content-Length", str(len(payload))); self.send_header("Cache-Control", "no-store")
             self.end_headers(); self.wfile.write(payload)
             return
@@ -892,8 +952,12 @@ class Handler(BaseHTTPRequestHandler):
             try: return self._ok(cf_mod.start_quick(self.server.server_address[1]))
             except Exception as e: return self._err(str(e)[:500])
         if path == "/api/cloud/stop":
+            if cf_mod.server_managed():
+                return self._err(cf_mod.SERVER_TUNNEL_HINT)
             return self._ok(cf_mod.stop())
         if path == "/api/app/quit":
+            if account_mod.server_exposed():
+                return self._err("This is the remote server — don't quit it from the browser. Stop it on the host instead (docker compose stop / systemctl stop), or just leave it running; quitting here would only kill the container.")
             def _quit(srv):
                 time.sleep(0.4)
                 try: cf_mod.stop()
@@ -907,7 +971,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/notify/test":
             notify.push("test", "JobPilot test notification",
                         "Push notifications are working. New applications and replies will alert you here.", "overview")
-            return self._ok({"ok": True, "note": "In-app notification recorded; Windows toast + browser notification fire when enabled."})
+            return self._ok({"ok": True, "note": ("In-app notification recorded (server mode: browser notifications fire while a JobPilot tab is open; Windows toasts are desktop-only)."
+                                                  if account_mod.server_exposed() else
+                                                  "In-app notification recorded; Windows toast + browser notification fire when enabled.")})
         m = re.match(r"^/api/blockers/([\w-]+)/ai-fix$", path)
         if m:
             prop = blockers_mod.propose_fix(m.group(1))

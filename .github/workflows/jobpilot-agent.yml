@@ -16,6 +16,15 @@ name: JobPilot Agent (scheduled cloud run)
 # automatically and save their updated data back to the same branch.
 # Without the secret/branch the run starts with an empty database and only
 # warns (the previous empty-cache behaviour made every scan find 0 matches).
+#
+# CUTOVER SWITCH: when the live server (VPS/Docker behind your Cloudflare
+# Tunnel subdomain) becomes the only executor, set the repo variable
+#   JOBPILOT_ACTIONS_SCHEDULE=false
+# (Settings → Secrets and variables → Actions → Variables) — every run then
+# skips cleanly. Unset/anything else = runs as before, so existing
+# Actions-only setups are unaffected. NEVER run this schedule and a live
+# server at the same time: two executors, two diverged databases, duplicate
+# applications.
 
 on:
   schedule:
@@ -31,6 +40,7 @@ concurrency:
 
 jobs:
   scan:
+    if: ${{ vars.JOBPILOT_ACTIONS_SCHEDULE != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:

@@ -249,6 +249,14 @@ with a fresh key).
    the log — it never overwrites a good bundle with an empty one (a decrypt
    failure aborts the save-back).
 
+**Online command page (Cloudflare):**
+https://jobpilot-command.quickserviceslqs.workers.dev (source in
+`cloud-command/`) — run a scan now, pause/resume the schedule, edit the
+scan interval (publishes the cron change to `main`), and see recent runs,
+from anywhere. One-time setup: create a fine-grained GitHub token limited
+to this repo (Actions + Contents read/write), paste it into the page
+(stored only in your browser). See `cloud-command/README.md`.
+
 **No domain?** Two free routes: (1) the Quick Tunnel above — no account/domain, temporary URL; or
 (2) a free subdomain (e.g. DuckDNS `you.duckdns.org`) + a Named Tunnel: sign in via
 Settings → Cloud run, then add a **CNAME** record at DuckDNS pointing your hostname to

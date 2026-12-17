@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JobPilot Cloud Command</title>
+<style>
+  :root{--bg:#0b1220;--card:#111c30;--line:#22334f;--text:#e8eef7;--muted:#93a5bd;--green:#34d399;--red:#f87171;--amber:#fbbf24;--blue:#60a5fa}
+  *{box-sizing:border-box} body{margin:0;font:15px/1.5 system-ui,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text)}
+  header{padding:22px 18px 6px;max-width:920px;margin:0 auto} h1{font-size:22px;margin:0} .sub{color:var(--muted);margin-top:4px}
+  main{max-width:920px;margin:0 auto;padding:14px 18px 40px;display:grid;gap:14px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px} h2{font-size:16px;margin:0 0 10px}
+  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center} .grow{flex:1 1 220px}
+  label{font-size:12.5px;color:var(--muted);display:block;margin-bottom:4px}
+  input,select{width:100%;background:#0d1828;color:var(--text);border:1px solid var(--line);border-radius:9px;padding:9px 10px;font:inherit}
+  button{background:#2563eb;color:#fff;border:0;border-radius:9px;padding:10px 14px;font:inherit;font-weight:600;cursor:pointer}
+  button:disabled{opacity:.5;cursor:wait} button.ghost{background:transparent;border:1px solid var(--line);color:var(--text)}
+  button.danger{background:#b91c1c} button.ok{background:#047857}
+  .pill{display:inline-block;padding:2px 10px;border-radius:999px;font-size:12.5px;font-weight:700;border:1px solid var(--line)}
+  .pill.on{color:#6ee7b7;border-color:#065f46;background:rgba(52,211,153,.12)} .pill.off{color:#fca5a5;border-color:#7f1d1d;background:rgba(248,113,113,.12)}
+  .pill.idle{color:var(--muted)} .hint{color:var(--muted);font-size:13px} .err{color:#fca5a5}
+  .runs{display:grid;gap:8px} .run{display:flex;justify-content:space-between;gap:10px;align-items:center;border:1px solid var(--line);border-radius:10px;padding:9px 12px;background:#0d1828}
+  a{color:var(--blue);text-decoration:none} a:hover{text-decoration:underline}
+  #toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);background:#1e293b;border:1px solid var(--line);color:var(--text);padding:10px 16px;border-radius:10px;display:none;max-width:92vw}
+  code{background:#0d1828;border:1px solid var(--line);border-radius:6px;padding:1px 6px;font-size:13px}
+</style>
+</head>
+<body>
+<header>
+  <h1>☁️ JobPilot Cloud Command</h1>
+  <div class="sub">Control the scheduled cloud runs (GitHub Actions) from anywhere — run now, pause/resume, edit the schedule, see results. Hosted on Cloudflare Pages; your PC can be off.</div>
+</header>
+<main>
+  <section class="card">
+    <h2>GitHub connection</h2>
+    <div class="row">
+      <div class="grow"><label>Repository owner</label><input id="owner" autocomplete="off"></div>
+      <div class="grow"><label>Repository</label><input id="repo" autocomplete="off"></div>
+    </div>
+    <div style="margin-top:10px"><label>Fine-grained token — only this repo, permissions: Actions = Read/write, Contents = Read/write</label>
+      <input id="token" type="password" autocomplete="off" placeholder="github_pat_… (stored only in this browser, sent only to api.github.com)">
+    </div>
+    <div class="row" style="margin-top:10px">
+      <button id="saveConn">Save &amp; connect</button>
+      <button id="forget" class="ghost" type="button">Forget token</button>
+      <span id="connState" class="hint"></span>
+    </div>
+    <p class="hint">Create it at <a href="https://github.com/settings/tokens?type=beta" target="_blank" rel="noopener">github.com/settings/tokens</a> → <i>Repository access: Only select repositories</i> → this repo only. Never share or commit the token.</p>
+    <p class="hint err" id="connErr"></p>
+  </section>
+
+  <section class="card">
+    <div class="row" style="justify-content:space-between">
+      <h2 style="margin:0">Scheduled cloud runs</h2><span id="wfState" class="pill idle">not connected</span>
+    </div>
+    <p class="hint" id="wfInfo" style="margin:10px 0 0">Connect above to load the workflow status.</p>
+    <div class="row" style="margin-top:14px">
+      <button id="runNow">▶ Run scan now</button>
+      <button id="togglePause" class="ghost" type="button">Pause schedule</button>
+      <button id="refresh" class="ghost" type="button">Refresh</button>
+      <label style="display:flex;gap:6px;align-items:center;margin:0"><input type="checkbox" id="autor" style="width:auto" checked> auto-refresh</label>
+    </div>
+    <p class="hint">“Run now” dispatches one cloud scan immediately. Pause disables the workflow's schedule on GitHub (no runs at all) until you resume — the cloud data/profile are untouched.</p>
+  </section>
+
+  <section class="card">
+    <h2>Edit scan schedule</h2>
+    <div class="row">
+      <div class="grow"><label>Run scans</label>
+        <select id="cronSel">
+          <option value="*/10 * * * *">Every 10 minutes</option>
+          <option value="*/20 * * * *">Every 20 minutes</option>
+          <option value="*/30 * * * *" selected>Every 30 minutes</option>
+          <option value="0 * * * *">Every hour</option>
+          <option value="0 */2 * * *">Every 2 hours</option>
+          <option value="0 */4 * * *">Every 4 hours</option>
+          <option value="0 */12 * * *">Every 12 hours</option>
+        </select>
+      </div>
+      <div><label>&nbsp;</label><button id="saveCron">Publish schedule</button></div>
+    </div>
+    <p class="hint">Current cron: <code id="cronNow">—</code>. Publishing commits the change to <code>.github/workflows/jobpilot-agent.yml</code> on <code>main</code> (GitHub takes a few minutes to re-register schedules). Profile, SMTP and daily-report time are changed in the JobPilot app, then published with <b>Seed Cloud Data.bat</b>.</p>
+    <p class="hint err" id="cronErr"></p>
+  </section>
+
+  <section class="card">
+    <h2>Recent cloud runs</h2>
+    <div class="runs" id="runs"><p class="hint">No data yet — connect and refresh.</p></div>
+  </section>
+</main>
+<div id="toast"></div>
+
+<script>
+"use strict";
+const $ = s => document.querySelector(s);
+const WF = "jobpilot-agent.yml";
+const KEY = {owner:"jpcc_owner", repo:"jpcc_repo", token:"jpcc_token"};
+const state = {timer:null};
+
+function toast(msg, err){
+  const t = $("#toast"); t.textContent = msg;
+  t.style.display = "block"; t.style.color = err ? "#fca5a5" : "var(--text)";
+  clearTimeout(t._h); t._h = setTimeout(()=> t.style.display = "none", 5200);
+}
+function loadPrefs(){
+  $("#owner").value = localStorage.getItem(KEY.owner) || "chelotianempire";
+  $("#repo").value  = localStorage.getItem(KEY.repo)  || "jobpilot-ai";
+  $("#token").value = localStorage.getItem(KEY.token) || "";
+}
+function savePrefs(){
+  localStorage.setItem(KEY.owner, $("#owner").value.trim());
+  localStorage.setItem(KEY.repo, $("#repo").value.trim());
+  localStorage.setItem(KEY.token, $("#token").value.trim());
+}
+function repoPath(){ return `/repos/${encodeURIComponent($("#owner").value.trim())}/${encodeURIComponent($("#repo").value.trim())}`; }
+function needToken(){
+  if(!$("#token").value.trim()){ toast("Paste your GitHub token first (GitHub connection above).", true); return false; }
+  return true;
+}
+async function gh(path, opts = {}){
+  const r = await fetch("https://api.github.com" + path, {
+    headers: {"Accept":"application/vnd.github+json", "X-GitHub-Api-Version":"2022-11-28",
+              "Authorization":"Bearer " + $("#token").value.trim(), ...(opts.headers||{})},
+    method: opts.method || "GET", body: opts.body
+  });
+  if(r.status === 401) throw new Error("GitHub rejected the token (401). Check it has Actions + Contents access to this repo and hasn't expired.");
+  if(r.status === 403) throw new Error("GitHub forbids this (403) — the token likely lacks Actions/Contents write permission for this repo.");
+  if(r.status === 404) throw new Error("Workflow/repository not found (404) — check owner/repo names.");
+  if(!r.ok && r.status !== 204) throw new Error(`GitHub request failed (${r.status})`);
+  if(r.status === 204) return null;
+  return r.json();
+}
+const fmt = iso => { try{ return new Date(iso).toLocaleString(); }catch(e){ return iso; } };
+
+async function loadWorkflow(){
+  const wf = await gh(`${repoPath()}/actions/workflows/${WF}`);
+  const pill = $("#wfState");
+  const active = wf.state === "active";
+  pill.className = "pill " + (active ? "on" : "off");
+  pill.textContent = active ? "Schedule ACTIVE" : "Schedule PAUSED (" + wf.state + ")";
+  $("#togglePause").textContent = active ? "⏸ Pause schedule" : "▶ Resume schedule";
+  $("#wfInfo").innerHTML = `<b>${wf.name}</b> · updated ${fmt(wf.updated_at)} · <a href="${wf.html_url}" target="_blank" rel="noopener">open on GitHub ↗</a>`;
+  $("#connState").textContent = "connected ✓";
+  $("#connErr").textContent = "";
+}
+async function loadRuns(){
+  const data = await gh(`${repoPath()}/actions/workflows/${WF}/runs?per_page=8`);
+  const runs = data.workflow_runs || [];
+  $("#runs").innerHTML = runs.length ? runs.map(r => {
+    const done = r.status === "completed";
+    const icon = !done ? "🔄" : (r.conclusion === "success" ? "✅" : (r.conclusion === "failure" ? "❌" : "⚪"));
+    const label = !done ? r.status : r.conclusion;
+    return `<div class="run"><span>${icon} <b>#${r.run_number}</b> · ${r.event} · ${label}</span>
+      <span class="hint">${fmt(r.created_at)}</span><a href="${r.html_url}" target="_blank" rel="noopener">log ↗</a></div>`;
+  }).join("") : '<p class="hint">No runs yet.</p>';
+}
+async function loadCron(){
+  const c = await gh(`${repoPath()}/contents/.github/workflows/${WF}?ref=main`);
+  const text = decodeURIComponent(escape(atob(c.content.replace(/\n/g, ""))));
+  const m = text.match(/cron:\s*"([^"]+)"/);
+  if(m){
+    $("#cronNow").textContent = m[1];
+    const sel = $("#cronSel");
+    if([...sel.options].some(o => o.value === m[1])) sel.value = m[1];
+  }
+  return {sha:c.sha, text};
+}
+async function refreshAll(){
+  if(!needTokenSilent()) return;
+  try{ await loadWorkflow(); await loadRuns(); await loadCron(); }
+  catch(e){ $("#connErr").textContent = e.message; $("#connState").textContent = ""; }
+}
+function needTokenSilent(){ return !!$("#token").value.trim(); }
+
+async function act(btn, fn){
+  if(!needToken()) return;
+  btn.disabled = true;
+  try{ await fn(); }
+  catch(e){ toast(e.message, true); }
+  finally{ btn.disabled = false; }
+}
+
+$("#saveConn").onclick = () => { savePrefs(); refreshAll(); toast("Connection saved in this browser ✓"); };
+$("#forget").onclick = () => { localStorage.removeItem(KEY.token); $("#token").value = ""; $("#connState").textContent = "token forgotten"; };
+$("#refresh").onclick = refreshAll;
+$("#runNow").onclick = e => act(e.target, async () => {
+  await gh(`${repoPath()}/actions/workflows/${WF}/dispatches`, {method:"POST", body: JSON.stringify({ref:"main"})});
+  toast("Cloud scan dispatched ✓ — results appear below within a minute.");
+  setTimeout(refreshAll, 6000);
+});
+$("#togglePause").onclick = e => act(e.target, async () => {
+  const active = $("#wfState").textContent.startsWith("Schedule ACTIVE");
+  const verb = active ? "disable" : "enable";
+  if(active && !confirm("Pause the cloud schedule? No scheduled scans will run until you resume.")) return;
+  if(!active && !confirm("Resume the cloud schedule?")) return;
+  await gh(`${repoPath()}/actions/workflows/${WF}/${verb}`, {method:"POST"});
+  toast(active ? "Cloud schedule paused ⏸" : "Cloud schedule resumed ▶");
+  await loadWorkflow();
+});
+$("#saveCron").onclick = e => act(e.target, async () => {
+  const cron = $("#cronSel").value;
+  const label = $("#cronSel").selectedOptions[0].textContent;
+  if(!confirm(`Publish schedule: ${label} (cron "${cron}")?\nThis commits .github/workflows/jobpilot-agent.yml on main.`)) return;
+  const {sha, text} = await loadCron();
+  if(!/cron:\s*"[^"]+"/.test(text)) throw new Error("No cron line found in the workflow file — edit it in the repo instead.");
+  const next = text.replace(/cron:\s*"[^"]+"/, `cron: "${cron}"`);
+  const b64 = btoa(unescape(encodeURIComponent(next)));
+  await gh(`${repoPath()}/contents/.github/workflows/${WF}`, {method:"PUT", body: JSON.stringify({
+    message:`Cloud Command: scan schedule -> ${label} (${cron})`, content:b64, sha, branch:"main"})});
+  toast("Schedule published ✓ (GitHub re-registers schedules within a few minutes)");
+  await loadCron();
+});
+$("#autor").onchange = e => {
+  clearInterval(state.timer);
+  if(e.target.checked){ state.timer = setInterval(()=>{ if(needTokenSilent()) refreshAll(); }, 45000); }
+};
+
+loadPrefs();
+if(needTokenSilent()){ refreshAll(); state.timer = setInterval(()=>{ if(needTokenSilent()) refreshAll(); }, 45000); }
+</script>
+</body>
+</html>

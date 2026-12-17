@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.1.11 — Discard on manual items + tab auto-refresh after upgrades
+
+### Highlights
+- **Discard covers manual applications too:** Applications list rows and the
+  detail view now show Discard/Regenerate for Manual-action-required items
+  as well as Awaiting/Prepared (handoffs already had Discard). Discarding
+  tombstones the job so it is never rediscovered.
+- **Open tabs refresh themselves after an upgrade:** the UI periodically
+  compares its loaded version with the server's and reloads into the new
+  UI automatically — no more hunting for buttons that only exist in the
+  new build while staring at the old tab.
+
 ## v1.1.10 — Structured application emails
 
 ### Highlights

@@ -519,7 +519,7 @@ async function loadApps(){
       <td><div class="score">${scoreRing(a.score)}</div></td>
       <td>${a.method==="email"?'<span class="pill green">Email</span>':'<span class="pill amber">Manual form</span>'}</td>
       <td>${statusPill(a.status)}</td><td class="muted">${fmtAt(a.updated_at)}</td>
-      <td style="white-space:nowrap">${a.status==="Awaiting approval"?`<button class="btn sm" title="Approving sends the email immediately when email setup is complete" onclick="event.stopPropagation();approveApp('${a.id}')">Approve &amp; send</button> `:""}${(a.status==="Awaiting approval"||a.status==="Prepared")?`<button class="btn ghost sm" title="Discard this pending draft permanently (the job stays in Jobs)" onclick="event.stopPropagation();discardApp('${a.id}')">Discard</button> `:""}<button class="btn ghost sm">Open</button></td></tr>`).join("");
+      <td style="white-space:nowrap">${a.status==="Awaiting approval"?`<button class="btn sm" title="Approving sends the email immediately when email setup is complete" onclick="event.stopPropagation();approveApp('${a.id}')">Approve &amp; send</button> `:""}${(a.status==="Awaiting approval"||a.status==="Prepared"||a.status==="Manual action required")?`<button class="btn ghost sm" title="Discard this pending item permanently — it won't be rediscovered (restore from Jobs → Discarded)" onclick="event.stopPropagation();discardApp('${a.id}')">Discard</button> `:""}<button class="btn ghost sm">Open</button></td></tr>`).join("");
 }
 async function openApp(id){
   try{
@@ -549,7 +549,7 @@ ${esc(displayBody)}</pre>
           ? `<button class="btn" onclick="submitApp('${a.id}')">Send application</button>`
           : `<span class="pill amber">Approved — email setup required to send</span><button class="btn" disabled title="Configure email in Settings first">Send locked</button><button class="btn ghost sm" onclick="closeModal('appModal');go('settings')">Set up email now</button><span class="hint">Missing: ${esc(emailMissing.join(", ")||"SMTP settings")}</span>`) : ""}
         ${(a.status==="Awaiting approval"||a.status==="Prepared"||a.status==="Manual action required")?`<span style="display:flex;gap:6px;align-items:center"><select id="regenStyle" class="inp" style="width:auto" title="Draft style"><option value="standard">Standard</option><option value="short">Shorter</option><option value="detailed">More detail</option></select><button class="btn ghost sm" onclick="regenerateApp('${a.id}')">↻ Regenerate draft</button></span>`:""}
-        ${(a.status==="Awaiting approval"||a.status==="Prepared")?`<button class="btn danger sm" onclick="discardApp('${a.id}')">Discard draft</button>`:""}
+        ${(a.status==="Awaiting approval"||a.status==="Prepared"||a.status==="Manual action required")?`<button class="btn danger sm" onclick="discardApp('${a.id}')">Discard draft</button>`:""}
         ${a.job_url?`<a class="btn ghost sm" href="${esc(a.job_url)}" target="_blank" rel="noopener">Original listing ↗</a>`:""}
         <select class="inp" style="width:auto" onchange="setAppStatus('${a.id}',this.value)">${STATUSES.map(s=>`<option ${s===a.status?"selected":""}>${s}</option>`).join("")}</select>
       </div>
@@ -770,6 +770,7 @@ async function loadSettings(){
   $("#smtpPassState").textContent = s.smtp_pass_set ? "A password is saved — leave blank to keep it." : "No password saved yet.";
   const uc = $("#updateCurrent");
   if(uc && s.app_version){ uc.className = "pill violet"; uc.textContent = "v" + s.app_version; }
+  if(s.app_version && !loadedAppVersion) loadedAppVersion = s.app_version;
   const gs = $("#gmailState");
   if(gs){ if(s.gmail_connected){ gs.className="pill green"; gs.textContent="Connected ✓ XOAUTH2"; }
     else { gs.className="pill grey"; gs.textContent="Not connected"; } }
@@ -802,7 +803,19 @@ async function loadSettings(){
   }catch(e){ const c=$("#dbCounts"); if(c) c.textContent="Could not load counts: "+e.message; }
   checkUpdates(); /* opening Settings auto-checks for updates (cached 1h) and surfaces the Upgrade button */
 }
-let updateCheckCache = null, lastUpdateCheckAt = 0;
+let updateCheckCache = null, lastUpdateCheckAt = 0, loadedAppVersion = null, _verTick = 0;
+async function checkAppVersion(){
+  /* An upgraded server keeps serving this old tab's in-memory JS until it
+     reloads — detect the version change and refresh into the new UI. */
+  if(!loadedAppVersion) return;
+  try{
+    const s = await api("/api/settings");
+    if(s.app_version && s.app_version !== loadedAppVersion){
+      toast("New JobPilot version (v" + s.app_version + ") is running — refreshing…");
+      setTimeout(()=>location.reload(), 700);
+    }
+  }catch(e){}
+}
 function renderUpdateCheck(r){
   const out = $("#updateOut"), btn = $("#updateApplyBtn");
   updateCheckCache = r; if(r) lastUpdateCheckAt = Date.now();
@@ -1487,7 +1500,7 @@ async function bootApp(){
   };
 
   go("overview");
-  setInterval(()=>{ refreshDashMeta(); checkNewNotifications(); }, 8000);
+  setInterval(()=>{ refreshDashMeta(); checkNewNotifications(); if(++_verTick % 8 === 0) checkAppVersion(); }, 8000);
   const acct = await loadAccountMeta();
   checkNewNotifications();
   if(acct && !acct.setup_complete) openWizard();

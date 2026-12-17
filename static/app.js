@@ -1,0 +1,1283 @@
+"use strict";
+const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fmtDate = iso => { if(!iso) return "—"; try{ return new Date(iso).toLocaleDateString(undefined,{day:"numeric",month:"short",year:"numeric"});}catch(e){return iso;} };
+const fmtAt = iso => { if(!iso) return "—"; try{ return new Date(iso).toLocaleString(undefined,{day:"numeric",month:"short",hour:"2-digit",minute:"2-digit"});}catch(e){return iso;} };
+
+async function api(path, opts={}){
+  const r = await fetch(path, {headers:{"Content-Type":"application/json","X-JobPilot":"1"}, ...opts});
+  const t = await r.text(); let j = {}; try{ j = JSON.parse(t); }catch(e){ j = {error:t}; }
+  if(r.status===401){ const ls=$("#lockScreen"); if(ls) ls.style.display="grid"; }
+  if(!r.ok) throw new Error(j.error || ("Request failed ("+r.status+")"));
+  return j;
+}
+function toast(msg, err=false){
+  const t = document.createElement("div"); t.className = "toast" + (err?" err":""); t.textContent = msg;
+  $("#toasts").appendChild(t); setTimeout(()=>t.remove(), 5200);
+}
+const ICONS = {
+  overview:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>',
+  vault:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 20h16"/><path d="M6 16V6a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v10"/><path d="M6 16h12v3H6z"/><circle cx="12" cy="11" r="1.6"/></svg>',
+  profile:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-6 8-6s8 2 8 6"/></svg>',
+  jobs:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M16 7V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v2"/></svg>',
+  applications:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M9 13h6M9 17h6"/></svg>',
+  handoffs:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><path d="m15 3 6 6-6 6"/></svg>',
+  inbox:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.5 5.1 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.5-6.9A2 2 0 0 0 16.7 4H7.3a2 2 0 0 0-1.8 1.1z"/></svg>',
+  analytics:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><path d="M8 17v-6M13 17V7M18 17v-3"/></svg>',
+  settings:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3h0a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5h0a1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9v0a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>',
+};
+const NAV = [["overview","Overview"],["vault","Career Vault"],["profile","My Profile"],["jobs","Job Discovery"],["applications","Applications"],["handoffs","Manual Handoffs"],["inbox","Inbox & Responses"],["analytics","Analytics"],["settings","Settings"]];
+
+let state = {view:"overview", dash:null, profile:null, settings:null, jobs:[], docs:[], apps:[], handoffs:[], messages:[]};
+let pendingSuggestion = null;
+
+function buildNav(){
+  $("#nav").innerHTML = NAV.map(([id,label]) =>
+    `<button class="navbtn ${state.view===id?"active":""}" data-go="${id}">${ICONS[id]}<span class="lbl">${label}</span><span class="navbadge" id="badge-${id}" style="display:none"></span></button>`).join("");
+  $$("#nav [data-go]").forEach(b => b.onclick = () => go(b.dataset.go));
+  document.addEventListener("click", e => { const g = e.target.closest("[data-go]"); if(g && !g.closest("#nav")) go(g.dataset.go); });
+}
+function go(view){
+  state.view = view;
+  $$(".view").forEach(v => v.classList.toggle("active", v.id === "view-"+view));
+  $$("#nav .navbtn").forEach(b => b.classList.toggle("active", b.dataset.go === view));
+  const meta = {overview:["Overview","Your job search at a glance"],vault:["Career Vault","CV, certificates & credentials — stored locally"],profile:["My Profile","Verified facts used in every application"],jobs:["Job Discovery","Live openings, scored against your profile"],applications:["Applications","Every draft, send and status in one tracker"],handoffs:["Manual Handoffs","Forms that need you — direct continue links"],inbox:["Inbox & Responses","Employer replies, classified"],analytics:["Analytics","Real numbers from your local database"],settings:["Settings & Integrations","Automation, email delivery, privacy"]};
+  $("#pageTitle").textContent = meta[view][0]; $("#pageSub").textContent = meta[view][1];
+  if(view==="overview") loadOverview(); if(view==="vault") loadVault(); if(view==="profile") loadProfile();
+  if(view==="jobs") loadJobs(); if(view==="applications") loadApps(); if(view==="handoffs") loadHandoffs();
+  if(view==="inbox") loadInbox(); if(view==="analytics") loadAnalytics(); if(view==="settings") loadSettings();
+}
+function setBadge(id, n){ const b = $("#badge-"+id); if(!b) return; b.style.display = n>0?"":"none"; b.textContent = n; }
+
+function scoreRing(score){
+  const s = score==null?0:Math.max(0,Math.min(100,score));
+  const c = 2*Math.PI*15, off = c-(s/100)*c;
+  const col = s>=85?"#34d399":s>=70?"#22d3ee":s>=55?"#fbbf24":"#fb7185";
+  return `<svg class="ring" width="38" height="38" viewBox="0 0 38 38"><circle class="bgc" cx="19" cy="19" r="15" fill="none" stroke-width="4"/><circle class="fgc" cx="19" cy="19" r="15" fill="none" stroke="${col}" stroke-width="4" stroke-dasharray="${c}" stroke-dashoffset="${off}"/></svg><b>${score==null?"—":s}</b>`;
+}
+function scopePill(scope){
+  if(!scope || scope==="unknown") return "";
+  const map = {"local":'<span class="pill green">Local</span>',"international":'<span class="pill violet">International</span>',"worldwide":'<span class="pill">Worldwide</span>'};
+  return map[scope] || "";
+}
+function bandPill(band, score){
+  if(band==null && score==null) return `<span class="pill grey">Not scored</span>`;
+  const cls = score>=85?"green":score>=70?"violet":score>=55?"amber":"red";
+  return `<span class="pill ${cls}">${esc(band||score)}</span>`;
+}
+function statusPill(s){
+  const map = {"Strong":"green","Submitted":"green","Interview":"green","Offer received":"green","Accepted":"green",
+    "Awaiting approval":"amber","Manual action required":"amber","Follow-up due":"amber","Prepared":"violet",
+    "Acknowledged":"violet","Assessment requested":"violet","Rejected":"red","Declined":"red","Withdrawn":"grey","Failed / expired":"red"};
+  let cls = "grey"; for(const k in map) if((s||"").startsWith(k)) cls = map[k];
+  return `<span class="pill ${cls}">${esc(s||"—")}</span>`;
+}
+
+/* ---------------- Dashboard ---------------- */
+async function refreshDashMeta(){
+  try{
+    const d = await api("/api/dashboard"); state.dash = d;
+    const sd = $("#agentStatusDot"); if(sd){ sd.className = "dot" + (d.agent_enabled ? " on" : ""); sd.style.position="absolute"; sd.style.top="5px"; sd.style.right="5px"; }
+    const at = $("#agentToggleTop"); if(at){ at.classList.add("btn"); at.classList.toggle("ghost", d.agent_enabled);
+      $("#agentToggleTopLbl").textContent = d.agent_enabled ? (d.scanning ? "Agent scanning… pause" : "Pause agent") : "Start agent";
+      $("#agentDotTop").className = "dot" + (d.agent_enabled ? " on" : ""); }
+    const panel = $("#agentPanel");
+    if(panel && panel.style.display !== "none") fetchAgentPanel();
+    const np = $("#notifPanel");
+    if(np && np.style.display !== "none") fetchNotifications();
+    $("#bellBadge").style.display = d.unread>0?"":"none"; $("#bellBadge").textContent = d.unread;
+    setBadge("handoffs", d.handoffs_pending); setBadge("applications", d.awaiting_approval); setBadge("inbox", d.responses);
+    return d;
+  }catch(e){ return null; }
+}
+/* ---------------- Agent status panel ---------------- */
+async function fetchAgentPanel(){
+  const panel = $("#agentPanel"); if(!panel) return;
+  try{
+    const a = await api("/api/agent");
+    const d = state.dash || {};
+    const stateTxt = a.scanning ? "Scanning…" : (a.enabled ? "Running" : "Paused");
+    const statePill = a.scanning ? '<span class="pill amber">Scanning</span>' : (a.enabled ? '<span class="pill green">Running</span>' : '<span class="pill grey">Paused</span>');
+    const wPill = s => s==="running" ? '<span class="pill amber">running</span>' : s==="blocked" ? '<span class="pill red">blocked</span>' : s==="paused" ? '<span class="pill grey">paused</span>' : '<span class="pill">ready</span>';
+    panel.innerHTML = `
+      <div class="row-between mb"><h3>Agent status</h3>${statePill}</div>
+      <p class="hint mb">${a.enabled ? "Background agents are on — they keep working after you close this page." : "Agents are paused. Use Start agent (top bar) to resume background work."}
+      ${a.last_result ? "<br><b style='color:var(--text)'>Last scan:</b> "+esc(a.last_result) : ""}
+      ${(a.pipeline && a.pipeline.fetched) ? "<br><b style='color:var(--text)'>Pipeline bucket:</b> "+a.pipeline.fetched+" fetched · "+a.pipeline.applications_created+" converted · "+a.pipeline.auto_approved+" auto-approved · "+a.pipeline.sent+" sent · "+a.pipeline.duplicates_skipped+" duplicates skipped" : ""}
+      <br><b style='color:var(--text)'>Run limit:</b> ${(+a.run_limit_minutes>0) ? (a.run_remaining_sec!=null ? Math.ceil(a.run_remaining_sec/60)+" min left of "+a.run_limit_minutes+" min" : a.run_limit_minutes+" min") : "none (runs until paused)"}</p>
+      <h4 style="margin-bottom:4px">Running now</h4>
+      ${a.running_tasks && a.running_tasks.length ? a.running_tasks.map(t=>`<div class="checkitem"><span class="ok">●</span><span>${esc(t)}</span></div>`).join("") : `<p class="hint mb">No tasks running right now.${a.enabled?" Next scan is scheduled automatically.":""}</p>`}
+      <h4 class="mt mb">Specialist agents</h4>
+      ${(a.workers||[]).map(w=>`<div class="worker"><div><b>${esc(w.name)}</b><div class="muted" style="font-size:11.5px">${esc(w.task)}</div><div class="muted" style="font-size:11.5px">${esc(w.engine)}</div></div>${wPill(w.status)}</div>`).join("")}
+      <p class="hint mt">Live SQLite: ${d.jobs_total??"—"} jobs · ${d.apps_total??"—"} applications · ${d.documents??"—"} documents · ${d.responses??"—"} responses · ${d.handoffs_pending??"—"} handoffs pending.
+      Places: mledoze/countries open places dataset (cached locally).</p>
+      <div class="mt" style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn ghost sm" onclick="toggleAgent()">${a.enabled?"Pause agents":"Start agents"}</button>
+        <button class="btn ghost sm" onclick="scanNow()">Scan jobs now</button>
+        <button class="btn danger sm" onclick="quitApp()">Quit app</button>
+        <button class="btn ghost sm" onclick="document.querySelector('#agentPanel').style.display='none'">Close</button>
+      </div>`;
+  }catch(e){ panel.innerHTML = `<p class="hint">Could not load agent status: ${esc(e.message)}</p>`; }
+}
+function toggleAgentPanel(force){
+  const panel = $("#agentPanel"); if(!panel) return;
+  const show = force!==undefined ? force : panel.style.display === "none";
+  panel.style.display = show ? "" : "none";
+  if(show) fetchAgentPanel();
+}
+let ALL_COUNTRIES = [];
+let userHasAvatar = false;
+function attachCountryPicker(input, drop){
+  if(!input || !drop || input.dataset.picker) return;
+  input.dataset.picker = "1";
+  const render = ()=>{
+    const q = input.value.trim().toLowerCase();
+    const scored = ALL_COUNTRIES.map(c=>{
+      const hay = (c.name+" "+(c.code2||"")+" "+(c.code3||"")+" "+(c.capital||"")+" "+(c.region||"")).toLowerCase();
+      if(q && !hay.includes(q)) return null;
+      const n = c.name.toLowerCase();
+      return {c, rank: !q ? 0 : (n.startsWith(q) ? 0 : (n.includes(q) ? 1 : 2))};
+    }).filter(Boolean).sort((a,b)=>a.rank-b.rank);
+    const list = scored.slice(0, 12).map(x=>x.c);
+    drop.innerHTML = list.length
+      ? list.map(c=>`<div class="countryopt" data-name="${esc(c.name)}"><b>${esc(c.name)}</b> <span class="muted">${esc(c.code2||"")} · ${esc(c.capital||"")} · ${esc(c.region||"")}</span></div>`).join("")
+      : `<div class="countryopt muted">No countries match — type the country name</div>`;
+    drop.style.display = "";
+    drop.querySelectorAll(".countryopt[data-name]").forEach(el=>{
+      el.onmousedown = e=>{ e.preventDefault(); input.value = el.dataset.name; drop.style.display = "none"; input.focus(); };
+    });
+  };
+  input.addEventListener("focus", render);
+  input.addEventListener("input", render);
+  input.addEventListener("blur", ()=>setTimeout(()=>{ drop.style.display = "none"; }, 180));
+}
+async function loadCountries(){
+  try{
+    const r = await api("/api/places/countries");
+    ALL_COUNTRIES = r.countries || [];
+  }catch(e){ ALL_COUNTRIES = []; }
+  attachCountryPicker($("#wCountry"), $("#wCountryDrop"));
+  attachCountryPicker($("#homeCountryInput"), $("#homeCountryDrop"));
+}
+function profileCompleteness(p){
+  if(!p) return 0;
+  const keys = ["full_name","email","phone","location","summary","skills","education","experience","target_titles","home_country"];
+  return Math.round(100 * keys.filter(k=>String(p[k]||"").trim()).length / keys.length);
+}
+async function loadOverview(){
+  const d = await refreshDashMeta(); if(!d) return;
+  const p = d.profile, pct = profileCompleteness(p);
+  const ready = pct>=60;
+  $("#setupCard").innerHTML = ready && d.documents>0 ?
+    `<div class="row-between"><div><h3 style="color:var(--accent)">You’re set up</h3><p class="hint">Profile ${pct}% complete · ${d.documents} document(s) in your vault · ${d.email_configured ? "Email sending configured ✓" : '<b style="color:var(--amber)">Email setup still required before sending</b>'} · ${d.ai_configured ? "AI agents connected ✓" : "Local agents active"}</p></div>${d.agent_enabled?"":'<button class="btn" id="ovStart">Start background agent</button>'}</div>` :
+    `<div class="row-between"><div><h3>Finish setup in about 2 minutes</h3><div class="progress mt mb" style="width:280px"><i style="width:${pct}%"></i></div><div class="mt">
+      <div class="checkitem"><span class="${p.full_name&&p.email?"ok":""}">${p.full_name&&p.email?"✓":"○"}</span><span><b>1.</b> Add your name &amp; email <button class="btn ghost sm" data-go="profile">My Profile</button></span></div>
+      <div class="checkitem"><span class="${d.documents>0?"ok":""}">${d.documents>0?"✓":"○"}</span><span><b>2.</b> Upload your CV <button class="btn ghost sm" data-go="vault">Career Vault</button></span></div>
+      <div class="checkitem"><span class="${ready?"ok":""}">${ready?"✓":"○"}</span><span><b>3.</b> Add skills &amp; target titles so matching is accurate <button class="btn ghost sm" data-go="profile">Continue</button></span></div>
+      <div class="checkitem"><span class="${d.email_configured?"ok":""}">${d.email_configured?"✓":"○"}</span><span><b>4.</b> Set up email — <b>required before sending</b> applications <button class="btn ghost sm" data-go="settings">Email setup</button></span></div>
+      <div class="checkitem"><span class="${d.jobs_total>0?"ok":""}">${d.jobs_total>0?"✓":"○"}</span><span><b>5.</b> ${d.jobs_total>0?"Jobs are being discovered":"Find your first live jobs"} <button class="btn ghost sm" id="ovScan">Scan now</button></span></div></div></div></div>`;
+  const sb = $("#ovStart"); if(sb) sb.onclick = toggleAgent;
+  const os = $("#ovScan"); if(os) os.onclick = scanNow;
+
+  const stats = [
+    ["Jobs discovered", d.jobs_total, d.jobs_today+" today"],
+    ["Strong matches", d.strong_matches, d.good_matches+" good matches"],
+    ["Applications sent", d.apps_submitted, d.apps_total+" prepared"],
+    ["Awaiting you", d.awaiting_approval + d.handoffs_pending, d.handoffs_pending+" handoffs · "+d.followups_due+" follow-ups"],
+    ["Employer responses", d.responses, d.interviews+" interviews · "+d.offers+" offers"],
+  ];
+  renderBlockers();
+  $("#statCards").innerHTML = stats.map(s=>`<div class="card stat"><div class="lbl2">${s[0]}</div><div class="num">${s[1]}</div><div class="delta">${esc(s[2])}</div></div>`).join("");
+
+  const tjT = $("#topJobsTitle"), tjN = $("#topJobsNote");
+  if(tjT){ tjT.textContent = ready ? "Top matches right now" : "Latest discovered jobs";
+    tjN.textContent = ready ? "" : "Scores are a preview until your profile is complete — add skills & target titles for real matching."; }
+  $("#topJobs").innerHTML = d.recent_jobs.length ? d.recent_jobs.map(j=>`
+    <div class="row-between" style="padding:11px 12px;background:#0a1120;border:1px solid var(--line);border-radius:13px;cursor:pointer" onclick="openJob('${j.id}')">
+      <div><b>${esc(j.title)}</b><div class="muted">${esc(j.company)} · ${esc(j.location||"")} · ${esc(j.source||"")}</div></div>
+      <div class="score">${scoreRing(j.score)}</div></div>`).join("")
+    : `<div class="empty"><b>No jobs yet</b>Run a scan to pull live openings.</div>`;
+
+  const att = [];
+  if(d.awaiting_approval) att.push([d.awaiting_approval+" application(s) awaiting approval","applications"]);
+  if(d.handoffs_pending) att.push([d.handoffs_pending+" manual handoff(s) need you","handoffs"]);
+  if(d.followups_due) att.push([d.followups_due+" follow-up(s) due (7+ days, no reply)","applications"]);
+  if(d.interviews) att.push([d.interviews+" interview(s) in progress","applications"]);
+  $("#attention").innerHTML = att.length ? att.map(a=>`<div class="checkitem"><span>•</span><span style="flex:1">${esc(a[0])}</span><button class="btn ghost sm" data-go="${a[1]}">Review</button></div>`).join("") : `<p class="hint">Nothing needs attention. ${d.agent_enabled?"The agent is watching for new matches.":"Start the agent and it will watch in the background."}</p>`;
+
+  $("#activityList").innerHTML = d.activity.length ? d.activity.map(a=>`
+    <div class="act"><div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg></div>
+    <div><b style="font-size:13.5px">${esc(a.title)}</b><div class="muted">${esc(a.detail||"")}</div><small>${fmtAt(a.created_at)}</small></div></div>`).join("")
+    : `<p class="hint">Activity will appear here.</p>`;
+}
+
+/* ---------------- Agent ---------------- */
+async function toggleAgent(){
+  const on = state.dash ? !state.dash.agent_enabled : true;
+  try{ await api(on?"/api/agent/start":"/api/agent/pause",{method:"POST",body:"{}"});
+    toast(on?"Background agent started — it keeps working after you close this page":"Agent paused");
+    refreshDashMeta(); if(state.view==="overview") loadOverview();
+  }catch(e){ toast(e.message,true); }
+}
+async function scanNow(){
+  try{ await api("/api/agent/scan-now",{method:"POST",body:"{}"}); toast("Scanning live job sources in the background…"); pollScan(); }
+  catch(e){ toast(e.message,true); }
+}
+let scanPolling = false;
+async function pollScan(){
+  if(scanPolling) return; scanPolling = true;
+  let tries = 0;
+  const iv = setInterval(async ()=>{
+    tries++;
+    const d = await refreshDashMeta();
+    if(d && !d.scanning || tries>30){ clearInterval(iv); scanPolling=false;
+      if(state.view==="overview") loadOverview(); if(state.view==="jobs") loadJobs();
+      if(d) toast("Scan finished: "+(d.last_result||"done"));
+    }
+  }, 2500);
+}
+
+/* ---------------- Vault ---------------- */
+const CATS = ["CV / Resume","Certificate","Transcript","Professional licence","Testimonial","Recommendation letter","Employment letter","Portfolio","Cover letter","Other"];
+async function loadVault(){
+  state.docs = await api("/api/documents");
+  const f = $("#vaultFilter");
+  if(f.options.length<=1) CATS.forEach(c=>f.insertAdjacentHTML("beforeend",`<option>${esc(c)}</option>`));
+  const cur = f.value;
+  const list = cur ? state.docs.filter(d=>d.category===cur) : state.docs;
+  $("#vaultCount").textContent = `${list.length} of ${state.docs.length} documents · all stored locally`;
+  $("#vaultEmpty").style.display = state.docs.length? "none":"";
+  $("#docGrid").innerHTML = list.map(d=>`
+    <div class="card doccard">
+      <div class="row-between"><span class="pill violet">${esc(d.category||"Other")}</span><span class="muted">${d.size<1024?((d.size||0)+" B"):(Math.round((d.size||0)/1024)+" KB")}</span></div>
+      <h4>${esc(d.filename)}</h4>
+      <div class="muted">${esc(d.extraction_status||"")} · ${fmtDate(d.created_at)}</div>
+      ${d.excerpt?`<p class="hint mt" style="display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden">${esc(d.excerpt)}</p>`:""}
+      <div class="mt" style="display:flex;gap:7px;flex-wrap:wrap;align-items:center">
+        <select class="inp" style="width:auto;padding:6px 9px;font-size:12px" onchange="setDocCat('${d.id}',this.value)">${CATS.map(c=>`<option ${c===d.category?"selected":""}>${esc(c)}</option>`).join("")}</select>
+        <label style="font-size:12px;display:flex;gap:5px;align-items:center"><input type="checkbox" ${d.verified?"checked":""} onchange="setDocVerified('${d.id}',this.checked)"> verified</label>
+        <button class="btn ghost sm" onclick="reparseDoc('${d.id}')" title="Re-analyze with AI (if connected) or the built-in parser">Re-parse</button>
+        <button class="btn danger sm" onclick="delDoc('${d.id}','${esc(d.filename).replace(/'/g,"")}')">Delete</button>
+      </div></div>`).join("");
+  refreshDashMeta();
+}
+async function setDocCat(id, cat){ await api("/api/documents/"+id,{method:"PUT",body:JSON.stringify({category:cat})}); toast("Category updated"); }
+async function setDocVerified(id, v){ await api("/api/documents/"+id,{method:"PUT",body:JSON.stringify({verified:v?1:0})}); }
+async function delDoc(id, name){ if(!confirm("Delete "+name+"? The original file will be removed from Career Vault.")) return;
+  await api("/api/documents/"+id,{method:"DELETE"}); toast("Document deleted"); loadVault(); }
+async function uploadFiles(files){
+  for(const file of files){
+    if(file.size > 16*1024*1024){ toast(file.name+": over 16 MB, skipped", true); continue; }
+    const buf = await file.arrayBuffer();
+    const bytes = new Uint8Array(buf); let bin=""; const CH=0x8000;
+    for(let i=0;i<bytes.length;i+=CH) bin += String.fromCharCode(...bytes.subarray(i,i+CH));
+    try{
+      const r = await api("/api/documents",{method:"POST",body:JSON.stringify({filename:file.name, mime:file.type, content_b64:btoa(bin)})});
+      toast(`Added ${file.name} (${r.category})`);
+      if(r.suggested_profile && Object.keys(r.suggested_profile).length){
+        pendingSuggestion = r.suggested_profile;
+        toast("We spotted details in your CV — open My Profile → Auto-complete from CV to review, fix and apply them.");
+      }
+    }catch(e){ toast(file.name+": "+e.message, true); }
+  }
+  loadVault();
+}
+
+/* ---------------- Profile ---------------- */
+async function loadProfile(){
+  const p = await api("/api/profile"); state.profile = p;
+  const form = $("#profileForm");
+  for(const f of form.elements){
+    if(!f.name) continue;
+    if(f.name==="summary_main") f.value = p.summary||"";
+    else if(f.name in p) f.value = p[f.name] ?? "";
+  }
+  if(pendingSuggestion){
+    renderSuggestionReview(pendingSuggestion, false, p);
+    pendingSuggestion = null;
+  }
+  const pct = profileCompleteness(p);
+  $("#profilePct").textContent = pct+"% complete"; $("#profileBar").style.width = pct+"%";
+  $("#profileSavedAt").textContent = p.updated_at ? ("Saved "+fmtAt(p.updated_at)) : "";
+}
+
+/* ---------------- Auto-complete from CV ---------------- */
+const SUGGEST_FIELDS = [["full_name","Full name"],["email","Email"],["phone","Phone"],["location","Location"],
+  ["languages","Languages"],["skills","Skills"],["education","Education"],["experience","Experience"]];
+function renderSuggestionReview(sug, aiUsed, current){
+  const box = $("#suggestionReview"); if(!box) return;
+  sug = sug || {};
+  const keys = SUGGEST_FIELDS.map(f=>f[0]).filter(k=>String(sug[k]||"").trim());
+  box.style.display = "";
+  if(!keys.length){
+    box.innerHTML = `<div class="checkitem"><span style="color:var(--amber)">!</span><span><b>No details could be extracted from that file.</b>
+      <span class="muted">It may be a scanned PDF/image (OCR isn't built in) — fill the profile manually below, or upload a text-based PDF/DOCX/TXT CV.</span></span></div>`;
+    return;
+  }
+  const rows = SUGGEST_FIELDS.filter(([k])=>keys.includes(k)).map(([k,label])=>{
+    const cur = String((current && current[k]) || "").trim();
+    const val = String(sug[k]||"");
+    const differs = cur && cur !== val.trim();
+    const input = val.length>45 || k==="education" || k==="experience" || k==="skills"
+      ? `<textarea class="inp sug-val" data-field="${k}" rows="2">${esc(val)}</textarea>`
+      : `<input class="inp sug-val" data-field="${k}" value="${esc(val)}">`;
+    return `<div class="suggest-row">
+      <input type="checkbox" class="sug-check" data-field="${k}" checked style="margin-top:9px;width:16px;height:16px">
+      <div class="sug-lbl"><b style="font-size:13px">${label}</b>${cur?`<div class="muted" style="font-size:11.5px">${differs?"Will replace: ":"Currently: "}${esc(cur.slice(0,90))}</div>`:'<div class="muted" style="font-size:11.5px">Not filled yet</div>'}</div>
+      <div>${input}</div></div>`;
+  }).join("");
+  box.innerHTML = `
+    <div class="row-between mb"><h3>Review extracted details</h3>
+    ${aiUsed?'<span class="pill violet">Filled by AI Document Agent</span>':'<span class="pill">Built-in parser · connect AI to enhance</span>'}</div>
+    <p class="hint mb">Edit anything that looks misparsed, untick fields you don't want, then apply. Omitted details stay blank for you to fill in the form below.</p>
+    ${rows}
+    <div class="mt" style="display:flex;gap:8px;flex-wrap:wrap">
+      <button class="btn" type="button" onclick="applySuggestions()">Apply selected &amp; save</button>
+      <button class="btn ghost" type="button" onclick="document.querySelector('#suggestionReview').style.display='none'">Cancel</button>
+    </div>`;
+  box.scrollIntoView({behavior:"smooth", block:"nearest"});
+}
+async function applySuggestions(){
+  const patch = {};
+  $$(".sug-check:checked").forEach(c=>{
+    const inp = document.querySelector(`.sug-val[data-field="${c.dataset.field}"]`);
+    const v = inp ? inp.value.trim() : "";
+    if(v) patch[c.dataset.field] = v;
+  });
+  if(!Object.keys(patch).length){ toast("Nothing selected to apply — tick at least one field.", true); return; }
+  try{
+    await api("/api/profile",{method:"POST",body:JSON.stringify(patch)});
+    await api("/api/agent/rescore",{method:"POST",body:"{}"}).catch(()=>{});
+    toast(`Applied ${Object.keys(patch).length} field(s) from your CV and saved them. Fill any gaps below, then Save.`);
+    const box = $("#suggestionReview"); if(box) box.style.display = "none";
+    loadProfile();
+  }catch(e){ toast(e.message,true); }
+}
+async function uploadProfileCV(file){
+  if(!file) return;
+  if(file.size > 16*1024*1024){ toast("File too large (max 16 MB)", true); return; }
+  const btn = $("#profileCvBtn"); const old = btn ? btn.innerHTML : "";
+  if(btn){ btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Reading CV…'; }
+  try{
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    let bin = ""; const CH = 0x8000;
+    for(let i=0;i<bytes.length;i+=CH) bin += String.fromCharCode(...bytes.subarray(i,i+CH));
+    const r = await api("/api/documents",{method:"POST",body:JSON.stringify({filename:file.name, mime:file.type, content_b64:btoa(bin)})});
+    renderSuggestionReview(r.suggested_profile || {}, r.ai_used, state.profile);
+    if(Object.keys(r.suggested_profile||{}).length) toast("CV read — review the extracted details below before applying.");
+    else toast("CV saved to Career Vault, but no text details could be extracted.", true);
+  }catch(e){ toast(e.message,true); }
+  if(btn){ btn.disabled = false; btn.innerHTML = old; }
+}
+
+/* ---------------- Jobs ---------------- */
+async function loadJobs(){
+  const params = new URLSearchParams({
+    search: $("#jobSearch")?.value || $("#globalSearch").value || "",
+    band: $("#jobBand")?.value || "", source: $("#jobSource")?.value || "", scope: $("#jobScope")?.value || "",
+    strong: $("#jobStrong")?.checked ? "1":""
+  });
+  state.jobs = await api("/api/jobs?"+params);
+  $("#jobCount").textContent = state.jobs.length>60 ? `Showing 60 of ${state.jobs.length} jobs — search or filter to narrow down` : state.jobs.length+" jobs";
+  $("#jobsEmpty").style.display = state.jobs.length? "none":"";
+  $("#jobGrid").innerHTML = state.jobs.slice(0,60).map(j=>`
+    <article class="jobcard" onclick="openJob('${j.id}')">
+      <div class="row-between"><span class="pill">${esc(j.source||"")}</span>${bandPill(j.band,j.score)}</div>
+      <h4>${esc(j.title)}</h4><div class="co">${esc(j.company||"")} ${j.location?"· "+esc(j.location):""}</div>
+      ${j.excerpt?`<p class="hint mt" style="display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden">${esc(j.excerpt.replace(/<[^>]+>/g,""))}</p>`:""}
+      <div class="meta"><span class="pill grey">${esc(j.arrangement||"—")}</span>${scopePill(j.scope)}${j.salary?`<span class="pill grey">${esc(j.salary)}</span>`:""}${j.apply_email?`<span class="pill green">Email apply</span>`:`<span class="pill amber">Online form</span>`}${j.app_status?statusPill(j.app_status):""}</div>
+      <div class="foot"><div class="score">${scoreRing(j.score)}</div><div class="muted">${fmtDate(j.published_at||j.discovered_at)}</div></div>
+    </article>`).join("");
+}
+async function openJob(id){
+  try{
+    const j = await api("/api/jobs/"+id); const m = j.match||{};
+    let missing = [], expl = [];
+    try{ expl = JSON.parse(m.explanation||"[]"); missing = JSON.parse(m.missing||"[]"); }catch(e){}
+    $("#jmTitle").textContent = j.title; $("#jmCompany").textContent = `${j.company||""} · ${j.location||""} · via ${j.source||""}`;
+    $("#jmBody").innerHTML = `
+      <div class="row-between mb"><div class="score">${scoreRing(m.score)} ${bandPill(m.band,m.score)} ${scopePill(m.scope)}</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        ${j.url?`<a class="btn ghost sm" href="${esc(j.url)}" target="_blank" rel="noopener">Open original listing ↗</a>`:""}
+        ${j.application?`<button class="btn sm" onclick="closeModal('jobModal');openApp('${j.application.id}')">View application</button>`
+          :`<button class="btn sm" onclick="prepareJob('${j.id}')">Prepare application</button>`}
+      </div></div>
+      ${j.apply_email?`<p class="mb"><span class="pill green">Employer-published email:</span> <b>${esc(j.apply_email)}</b></p>`:`<p class="mb"><span class="pill amber">No published email</span> <span class="muted">Preparing this creates a manual handoff with the direct link — never a fake “sent”.</span></p>`}
+      ${(state.dash && state.dash.ai_configured) ? `<div class="mt mb"><button class="btn ghost sm" onclick="aiSummary('${j.id}')">✦ Matching Agent (AI): explain this match</button><div id="aiSummaryOut" class="hint mt"></div></div>` : ""}
+      ${expl.length?`<h3 class="mb">Why this score</h3>${expl.map(x=>`<div class="checkitem"><span class="ok">✓</span><span>${esc(x)}</span></div>`).join("")}`:""}
+      ${missing.length?`<h3 class="mt mb">Missing / uncertain</h3>${missing.map(x=>`<div class="checkitem"><span style="color:var(--amber)">!</span><span>${esc(x)}</span></div>`).join("")}`:""}
+      <h3 class="mt mb">About the role</h3><pre class="wrap">${esc((j.description||"").replace(/<[^>]+>/g," ").replace(/\s+/g," ").trim() || "No description provided by the source.")}</pre>
+      <p class="hint mt">Published ${fmtDate(j.published_at)} · discovered ${fmtAt(j.discovered_at)} · <a href="${esc(j.url||"#")}" target="_blank" rel="noopener">source</a></p>`;
+    openModal("jobModal");
+  }catch(e){ toast(e.message,true); }
+}
+async function aiSummary(jobId){
+  const out = $("#aiSummaryOut"); if(out) out.textContent = "Matching Agent (AI) is thinking…";
+  try{ const r = await api(`/api/jobs/${jobId}/ai-summary`,{method:"POST",body:"{}"});
+    if(out) out.innerHTML = "<b style='color:var(--text)'>AI summary:</b> "+esc(r.summary)+` <span class="muted">(${esc(r.model||"")})</span>`;
+  }catch(e){ if(out) out.textContent = e.message; }
+}
+async function prepareJob(jobId){
+  try{ const a = await api(`/api/jobs/${jobId}/prepare`,{method:"POST",body:"{}"});
+    toast(a.method==="email" ? "Draft prepared — review it in Applications" : "This needs a manual handoff (direct link saved)");
+    closeModal("jobModal"); loadJobs(); refreshDashMeta();
+    if(a.id) openApp(a.id);
+  }catch(e){ toast(e.message,true); }
+}
+
+/* ---------------- Applications ---------------- */
+const STATUSES = ["Prepared","Awaiting approval","Submitted","Acknowledged","Manual action required","Follow-up due","Interview","Assessment requested","Rejected","Offer received","Accepted","Declined","Withdrawn","Failed / expired"];
+async function loadApps(){
+  const st = $("#appStatusFilter").value;
+  state.apps = await api("/api/applications"+(st?("?status="+encodeURIComponent(st)):""));
+  $("#appCount").textContent = state.apps.length+" applications";
+  $("#appsEmpty").style.display = state.apps.length? "none":"";
+  const tw = $("#appTableWrap"); if(tw) tw.style.display = state.apps.length? "" : "none";
+  $("#appRows").innerHTML = state.apps.map(a=>`
+    <tr style="cursor:pointer" onclick="openApp('${a.id}')">
+      <td><b>${esc(a.title)}</b><div class="muted">${esc(a.company||"")} · ${esc(a.source||"")}</div></td>
+      <td><div class="score">${scoreRing(a.score)}</div></td>
+      <td>${a.method==="email"?'<span class="pill green">Email</span>':'<span class="pill amber">Manual form</span>'}</td>
+      <td>${statusPill(a.status)}</td><td class="muted">${fmtAt(a.updated_at)}</td>
+      <td style="white-space:nowrap">${a.status==="Awaiting approval"?`<button class="btn sm" onclick="event.stopPropagation();approveApp('${a.id}')">Approve</button> `:""}<button class="btn ghost sm">Open</button></td></tr>`).join("");
+}
+async function openApp(id){
+  try{
+    if(!state.dash) await refreshDashMeta();
+    const emailOk = !!(state.dash && state.dash.email_configured);
+    const emailMissing = (state.dash && state.dash.email_missing) || [];
+    const a = await api("/api/applications/"+id);
+    $("#amTitle").textContent = a.title; $("#amSub").textContent = `${a.company||""} · ${a.method==="email"?("Email → "+a.recipient):"Manual handoff"} · ${fmtAt(a.created_at)}`;
+    const atts = JSON.parse(a.attachments||"[]");
+    $("#amBody").innerHTML = `
+      <div class="row-between mb">${statusPill(a.status)}<span class="muted">Match ${a.score??"—"} · attachments: ${esc(atts.join(", ")||"none")}</span></div>
+      ${a.provider_ref?`<p class="mb"><span class="pill green">Submission evidence</span> <span class="muted">${esc(a.provider_ref)} · ${fmtAt(a.submitted_at)}</span></p>`:""}
+      ${a.method!=="email" && a.job_url?`<p class="mb"><a class="btn sm" href="${esc(a.job_url)}" target="_blank" rel="noopener">Continue application ↗</a></p>`:""}
+      <h3 class="mb">${a.method==="email" ? "Application email" : "Application text (paste into the form)"}</h3><pre class="wrap">${esc(a.subject||"")}
+
+${esc(a.body||"")}</pre>
+      <details class="mt"><summary style="cursor:pointer;font-weight:700">Cover letter</summary><pre class="wrap mt">${esc(a.cover_letter||"")}</pre></details>
+      <div class="mt" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        ${a.method==="email" && a.status==="Awaiting approval" ? (emailOk
+          ? `<button class="btn" onclick="approveAndSend('${a.id}')">Approve &amp; send</button><button class="btn ghost" onclick="approveApp('${a.id}')">Approve only</button>`
+          : `<button class="btn" onclick="approveApp('${a.id}')">Approve draft</button><span class="pill amber">Email setup required to send</span><button class="btn ghost sm" onclick="closeModal('appModal');go('settings')">Set up email now</button><span class="hint">Missing: ${esc(emailMissing.join(", ")||"SMTP settings")}</span>`) : ""}
+        ${a.method==="email" && a.status==="Prepared" ? (emailOk
+          ? `<button class="btn" onclick="submitApp('${a.id}')">Send application</button>`
+          : `<span class="pill amber">Approved — email setup required to send</span><button class="btn" disabled title="Configure email in Settings first">Send locked</button><button class="btn ghost sm" onclick="closeModal('appModal');go('settings')">Set up email now</button><span class="hint">Missing: ${esc(emailMissing.join(", ")||"SMTP settings")}</span>`) : ""}
+        ${a.job_url?`<a class="btn ghost sm" href="${esc(a.job_url)}" target="_blank" rel="noopener">Original listing ↗</a>`:""}
+        <select class="inp" style="width:auto" onchange="setAppStatus('${a.id}',this.value)">${STATUSES.map(s=>`<option ${s===a.status?"selected":""}>${s}</option>`).join("")}</select>
+      </div>
+      <h3 class="mt mb">Timeline</h3>
+      <div class="tl">${(a.events||[]).map(e=>`<div class="ev"><b style="font-size:13.5px">${esc(e.event)}</b> <small>${fmtAt(e.created_at)}</small><div class="muted">${esc(e.detail||"")}</div></div>`).join("")||'<p class="hint">No events yet.</p>'}</div>
+      ${(a.messages||[]).length?`<h3 class="mt mb">Employer responses</h3>${a.messages.map(m=>`<div class="checkitem"><span>✉</span><span><b>${esc(m.category)}</b> — ${esc(m.subject)}<div class="muted">${fmtAt(m.created_at)}</div></span></div>`).join("")}`:""}`;
+    openModal("appModal");
+  }catch(e){ toast(e.message,true); }
+}
+async function approveApp(id){
+  await api(`/api/applications/${id}/approve`,{method:"POST",body:"{}"});
+  toast("Approved — ready to send");
+  if($("#appModal").classList.contains("open")) openApp(id); else { loadApps(); refreshDashMeta(); }
+}
+async function approveAndSend(id){
+  try{
+    await api(`/api/applications/${id}/approve`,{method:"POST",body:"{}"});
+    const r = await api(`/api/applications/${id}/submit`,{method:"POST",body:"{}"});
+    if(r.ok) toast("Approved and sent ✓");
+    else if(r.detail==="smtp-not-configured") toast("Approved, but NOT sent — email setup is mandatory. Complete SMTP in Settings.");
+    else toast("Approved, but not sent: "+r.detail, true);
+    openApp(id); loadApps(); refreshDashMeta();
+  }catch(e){ toast(e.message,true); }
+}
+async function submitApp(id){
+  try{ const r = await api(`/api/applications/${id}/submit`,{method:"POST",body:"{}"});
+    if(r.ok) toast("Application sent ✓");
+    else if(r.detail==="smtp-not-configured") toast("Not sent — email setup is mandatory. Complete SMTP in Settings (missing: "+(((state.dash||{}).email_missing)||[]).join(", ")+").");
+    else toast("Not sent: "+r.detail, true);
+    openApp(id); loadApps(); refreshDashMeta();
+  }catch(e){ toast(e.message,true); }
+}
+async function setAppStatus(id, st){ await api(`/api/applications/${id}/status`,{method:"POST",body:JSON.stringify({status:st})}); toast("Status → "+st); openApp(id); loadApps(); }
+
+/* ---------------- Handoffs ---------------- */
+async function loadHandoffs(){
+  state.handoffs = await api("/api/handoffs");
+  const open = state.handoffs.filter(h=>h.status==="pending");
+  $("#handoffsEmpty").style.display = open.length? "none":"";
+  $("#handoffList").innerHTML = state.handoffs.map(h=>`
+    <div class="card"><div class="row-between"><div><h3>${esc(h.title||"Application")}</h3><p class="hint">${esc(h.company||"")} · created ${fmtAt(h.created_at)} ${h.deadline?"· closing "+esc(h.deadline):""}</p></div>
+    ${h.status==="pending"?'<span class="pill amber">Needs you</span>':`<span class="pill ${h.status==="completed"?"green":"grey"}">${esc(h.status)}</span>`}</div>
+    <p class="mt"><b>Why automation stopped:</b> <span class="muted">${esc(h.reason||"")}</span></p>
+    <p class="mt"><b>What to do:</b> <span class="muted">${esc(h.remaining||"Complete the form at the link.")}</span></p>
+    ${h.status==="pending"?`<div class="mt" style="display:flex;gap:8px;flex-wrap:wrap">
+      ${h.url?`<a class="btn" href="${esc(h.url)}" target="_blank" rel="noopener">Continue application ↗</a>
+      <button class="btn sm" onclick="handoffAssist('${h.id}')">✦ Assist form — fill it for me</button>`:""}
+      <button class="btn ghost sm" onclick="handoffAct('${h.id}','complete')">I submitted it</button>
+      <button class="btn danger sm" onclick="handoffAct('${h.id}','skip')">Not pursuing</button></div>`:""}
+    </div>`).join("");
+}
+async function handoffAct(id, act){ await api(`/api/handoffs/${id}/${act}`,{method:"POST",body:"{}"}); toast(act==="complete"?"Marked submitted — nice one":"Handoff closed"); loadHandoffs(); refreshDashMeta(); }
+async function handoffAssist(id){
+  try{
+    const r = await api(`/api/handoffs/${id}/assist`,{method:"POST",body:"{}"});
+    toast(r.detail || "Form opening in a browser — review and submit yourself");
+  }catch(e){ toast(e.message,true); }
+  setTimeout(loadHandoffs, 4000);
+}
+
+/* ---------------- Inbox ---------------- */
+async function loadInbox(){
+  state.messages = await api("/api/messages");
+  if(!state.apps.length) state.apps = await api("/api/applications");
+  const sel = $("#msgApp");
+  sel.innerHTML = '<option value="">— none —</option>' + state.apps.map(a=>`<option value="${a.id}">${esc(a.company||"")} — ${esc(a.title||"")}</option>`).join("");
+  $("#msgsEmpty").style.display = state.messages.length? "none":"";
+  const icons = {"Interview":"◉","Offer":"★","Assessment":"✎","Rejected":"✕","Acknowledgement":"✓","Document request":"▤","Other":"✉"};
+  $("#msgList").innerHTML = state.messages.map(m=>`
+    <div class="act"><div class="ic">${icons[m.category]||"✉"}</div><div style="flex:1">
+      <div class="row-between"><b style="font-size:13.5px">${esc(m.category)}</b>${m.deadline?`<span class="pill amber">Due ${esc(m.deadline)}</span>`:""}</div>
+      <div>${esc(m.subject||"(no subject)")}</div><div class="muted">${esc(m.sender||"")} ${m.company?("· "+esc(m.company)):""} · ${fmtAt(m.received_at||m.created_at)}</div>
+      ${m.excerpt && m.excerpt!==m.subject?`<div class="hint mt">${esc(m.excerpt)}</div>`:""}
+    </div><button class="btn danger sm" onclick="delMsg('${m.id}')">✕</button></div>`).join("");
+}
+async function delMsg(id){ await api("/api/messages/"+id,{method:"DELETE"}); loadInbox(); }
+
+/* ---------------- Analytics ---------------- */
+async function loadAnalytics(){
+  const a = await api("/api/analytics");
+  const cards = [["Jobs discovered",a.jobs_discovered],["Strong matches (85+)",a.strong_matches],["Applications prepared",a.prepared],["Submitted",a.submitted],["Employer responses",a.responses],["Interviews",a.interviews]];
+  $("#anaStats").innerHTML = cards.map(c=>`<div class="card stat"><div class="lbl2">${c[0]}</div><div class="num">${c[1]}</div></div>`).join("");
+  const bars = (rows, key) => { const mx = Math.max(1,...rows.map(r=>r.c||0));
+    return rows.length? rows.map(r=>`<div class="bar-row"><span>${esc(r[key]||r.status||"—")}</span><div class="bar"><i style="width:${100*(r.c||0)/mx}%"></i></div><b>${r.c}</b></div>`).join("") : '<p class="hint">No data yet.</p>'; };
+  $("#anaStatus").innerHTML = bars(a.by_status,"status");
+  $("#anaSource").innerHTML = bars(a.by_source,"source");
+}
+
+/* ---------------- AI model pool (auto-delegation) ---------------- */
+function aiModelScore(model, task){
+  const m = (model||"").toLowerCase();
+  const fast = ["mini","flash","haiku","lite","nano","instant","turbo","small","8b","7b","3b","2b","1b"].some(w=>m.includes(w));
+  const strong = !fast && ["gpt-5","gpt-4.1","gpt-4o","claude-sonnet","claude-opus","gemini-2.5-pro","gemini-2.0-pro","gemini-1.5-pro","llama-3.3-70b","deepseek","qwen2.5-72b","qwen3","mistral-large"].some(w=>m.includes(w));
+  if(task === "generation") return 10 + (strong ? 60 : (fast ? -15 : 0));
+  return 10 + (fast ? 60 : (strong ? -5 : 0));
+}
+function collectAiPool(){
+  return $$(".ai-pool-row").map(r=>({
+    id: r.dataset.id,
+    label: r.querySelector(".pool-label").value.trim(),
+    base_url: r.querySelector(".pool-base").value.trim(),
+    model: r.querySelector(".pool-model").value.trim(),
+    api_key: r.querySelector(".pool-key").value,
+    enabled: r.querySelector(".pool-enabled").checked,
+  }));
+}
+function aiPoolUsable(e){
+  return e.enabled && e.base_url && e.model && (e.api_key || e.base_url.includes("localhost") || e.base_url.includes("127.0.0.1"));
+}
+function pickAiModel(pool, task){
+  const usable = pool.filter(aiPoolUsable);
+  usable.sort((a,b)=>aiModelScore(b.model,task)-aiModelScore(a.model,task));
+  return usable[0] || null;
+}
+function renderAiAutoAssign(){
+  const box = $("#aiAutoAssign"); if(!box) return;
+  const pool = collectAiPool();
+  const usable = pool.filter(aiPoolUsable);
+  if(!usable.length){ box.innerHTML = "No usable models added — every specialist uses its built-in local engine. Add a model above (local Ollama needs no key)."; return; }
+  const tasks = [["generation","Generation (applications)"],["document","Document (CV extraction)"],["matching","Matching (match summaries)"],["inbox","Inbox (reply classification)"]];
+  box.innerHTML = "<b style='color:var(--text)'>Auto-delegated by ability:</b><br>" + tasks.map(([t,label])=>{
+    const p = pickAiModel(pool, t);
+    return `${label} → <b style="color:var(--text)">${esc(p ? p.model : "—")}</b> <span class="muted">(${t==="generation"?"strongest writing model":"fastest model"})</span>`;
+  }).join("<br>") + "<br><span class='muted'>If the picked model fails, the next-best available model is tried, then local rules.</span>";
+}
+function aiPoolRow(entry){
+  entry = entry || {};
+  const div = document.createElement("div");
+  div.className = "ai-pool-row";
+  div.dataset.id = entry.id || ("m" + Date.now() + Math.floor(Math.random()*9999));
+  div.innerHTML = `
+    <div class="pool-head"><input class="inp pool-label" style="max-width:220px" placeholder="Label (e.g. OpenAI)" value="${esc(entry.label||"")}">
+      <label style="display:flex;gap:6px;align-items:center;font-size:12.5px"><input type="checkbox" class="pool-enabled" ${entry.enabled===false?"":"checked"} style="width:15px;height:15px"> Enabled</label>
+      <button class="btn danger sm pool-remove" type="button" style="margin-left:auto">Remove</button></div>
+    <div class="grid3">
+      <div class="field"><label>Base URL</label><input class="inp pool-base" placeholder="https://api.openai.com/v1" value="${esc(entry.base_url||"")}"></div>
+      <div class="field"><label>Model</label><input class="inp pool-model" placeholder="gpt-4o-mini" value="${esc(entry.model||"")}"></div>
+      <div class="field"><label>API key</label><input class="inp pool-key" type="password" autocomplete="new-password" placeholder="${entry.api_key_set ? "Saved — leave blank to keep" : (((entry.base_url||"").includes("localhost")||(entry.base_url||"").includes("127.0.0.1")) ? "No key needed (local)" : "Paste your API key")}"></div>
+    </div>`;
+  div.querySelector(".pool-remove").onclick = ()=>{ div.remove(); renderAiAutoAssign(); };
+  div.querySelectorAll("input").forEach(i=>i.addEventListener("input", renderAiAutoAssign));
+  return div;
+}
+function renderAiPool(pool){
+  const box = $("#aiPoolList"); if(!box) return;
+  box.innerHTML = "";
+  (pool||[]).forEach(e=>box.appendChild(aiPoolRow(e)));
+  renderAiAutoAssign();
+}
+
+/* ---------------- Settings ---------------- */
+async function loadSettings(){
+  const s = await api("/api/settings"); state.settings = s;
+  $$('#view-settings [name]').forEach(f=>{
+    if(f.type==="password" || f.type==="checkbox" || f.type==="file") return;
+    if(f.name in s) f.value = s[f.name] ?? "";
+  });
+  const am = document.querySelector('[name="automation_mode"]'); if(am) am.value = s.automation_mode||"hybrid";
+  ["generation","document","matching","inbox"].forEach(a=>{
+    const c = document.querySelector(`[name="agent_ai_${a}"]`); if(c) c.checked = s["agent_ai_"+a] !== "false";
+  });
+  const nc = document.querySelector('[name="notifications"]'); if(nc) nc.checked = s.notifications !== "false";
+  const cs = $("#cloudStatus");
+  if(cs){ const d = state.dash||{}; if(d.cloud_ready){ cs.className="pill green"; cs.textContent="Cloud-ready (Docker)"; }
+    else { cs.className="pill grey"; cs.textContent="Local only — Dockerfile included"; } }
+  $("#smtpPassState").textContent = s.smtp_pass_set ? "A password is saved — leave blank to keep it." : "No password saved yet.";
+  const gs = $("#gmailState");
+  if(gs){ if(s.gmail_connected){ gs.className="pill green"; gs.textContent="Connected ✓ XOAUTH2"; }
+    else { gs.className="pill grey"; gs.textContent="Not connected"; } }
+  const gsec = $("#gmailSecretState");
+  if(gsec) gsec.textContent = s.gmail_client_secret_set ? "A client secret is saved — leave blank to keep it." : "";
+  $("#imapPassState").textContent = s.imap_pass_set ? "A password is saved — leave blank to keep it." : "No password saved yet.";
+  const ss = $("#smtpStatus");
+  if(ss){ if(s.email_configured){ ss.className="pill green"; ss.textContent="Configured ✓ sending enabled"; }
+    else { ss.className="pill amber"; ss.textContent="Required — missing: "+((s.email_missing||[]).join(", ")||"SMTP settings"); } }
+  renderAiPool(s.ai_models_pool || []);
+  const ais = $("#aiStatus");
+  if(ais){ if(s.ai_configured){ const ms=(s.ai_models_pool||[]).filter(e=>e.enabled).map(e=>e.model).join(", ");
+      ais.className="pill green"; ais.textContent="AI connected · "+(ms||s.ai_model||""); }
+    else { ais.className="pill grey"; ais.textContent="Local agents only"; } }
+  try{
+    const d = await api("/api/dashboard");
+    $("#dbCounts").innerHTML = `<b style="color:var(--text)">Live counts from SQLite queries:</b> ${d.jobs_total} jobs · ${d.apps_total} applications (${d.apps_submitted} sent) · ${d.documents} documents · ${d.responses} employer responses · ${d.handoffs_pending} pending handoffs · agent ${d.agent_enabled?"running":"paused"}. Last scan: ${esc(d.last_result||"never yet")}`;
+  }catch(e){ const c=$("#dbCounts"); if(c) c.textContent="Could not load counts: "+e.message; }
+}
+async function gmailConnect(){
+  const out = $("#gmailOut");
+  const val = n => { const f = document.querySelector(`#view-settings [name="${n}"]`); return f ? f.value.trim() : ""; };
+  try{
+    if(out) out.textContent = "Preparing Google consent… (save email settings first if you just typed the client ID/secret)";
+    const r = await api("/api/gmail/auth-url",{method:"POST",body:JSON.stringify({
+      gmail_client_id: val("gmail_client_id"), gmail_client_secret: val("gmail_client_secret"),
+      smtp_user: val("smtp_user"), smtp_from: val("smtp_from")})});
+    window.open(r.url, "_blank");
+    if(out) out.textContent = "Google consent opened in a new tab — approve there, then return here. Status updates after saving/refreshing Settings.";
+    toast("Complete the Google consent in the new tab");
+  }catch(e){ if(out) out.textContent = "✕ "+e.message; toast(e.message,true); }
+}
+async function gmailDisconnect(){
+  const out = $("#gmailOut");
+  try{ await api("/api/gmail/disconnect",{method:"POST",body:"{}"});
+    if(out) out.textContent = "Gmail disconnected — app-password sending (if configured) still applies.";
+    toast("Gmail disconnected"); loadSettings(); refreshDashMeta();
+  }catch(e){ toast(e.message,true); }
+}
+async function testAI(){
+  const out = $("#aiTestOut"); if(out) out.textContent = "Testing… save settings first if you just typed a key.";
+  try{ const r = await api("/api/ai/test",{method:"POST",body:"{}"});
+    if(out) out.textContent = "✓ Connected — model replied: "+r.reply;
+    toast("AI connection OK ("+r.model+")");
+  }catch(e){ if(out) out.textContent = "✕ "+e.message; toast(e.message,true); }
+}
+
+/* ---------------- Account, wizard, notifications, blockers ---------------- */
+let acctHasPass = false;
+async function loadAccountMeta(){
+  try{
+    const a = await api("/api/account"); acctHasPass = !!a.has_password; userHasAvatar = !!a.has_avatar;
+    const nm = $("#acctName"); if(nm) nm.value = a.name||"";
+    const em = $("#acctEmail"); if(em) em.value = a.email||"";
+    const lk = $("#acctLock"); if(lk) lk.checked = !!a.require_lock;
+    const st = $("#accountState"); if(st){ st.className = a.has_password ? "pill green" : "pill grey";
+      st.textContent = a.has_password ? "Password protected" : "No password set"; }
+    if(a.has_avatar){
+      const src = "/api/account/avatar?t="+Date.now();
+      const ia = $("#accountAvatar"); if(ia){ ia.src = src; ia.style.display = ""; }
+      const bl = $("#brandLogo"); if(bl) bl.innerHTML = `<img src="${src}" alt="Your profile picture" title="Your profile picture">`;
+      const wp = $("#wizAvatarPrev"); if(wp){ wp.src = src; wp.style.display = ""; }
+    }
+    return a;
+  }catch(e){ return null; }
+}
+async function uploadAvatarFile(file){
+  if(!file) return;
+  // Resize large phone photos to max 512px JPEG in-browser so any
+  // size/format the browser can decode uploads reliably.
+  let blob = file, fname = file.name || "avatar.jpg";
+  try{
+    const bmp = await createImageBitmap(file).catch(()=>null);
+    if(bmp){
+      const scale = Math.min(1, 512 / Math.max(bmp.width, bmp.height));
+      const cv = document.createElement("canvas");
+      cv.width = Math.max(1, Math.round(bmp.width * scale));
+      cv.height = Math.max(1, Math.round(bmp.height * scale));
+      cv.getContext("2d").drawImage(bmp, 0, 0, cv.width, cv.height);
+      const out = await new Promise(res=>cv.toBlob(res, "image/jpeg", 0.88));
+      if(out){ blob = out; fname = "avatar.jpg"; }
+    }
+  }catch(e){ /* fall back to the original file */ }
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let bin = ""; const CH = 0x8000;
+  for(let i=0;i<bytes.length;i+=CH) bin += String.fromCharCode(...bytes.subarray(i,i+CH));
+  const r = await api("/api/account/avatar",{method:"POST",body:JSON.stringify({filename:fname, content_b64:btoa(bin)})});
+  toast("Profile picture saved");
+  loadAccountMeta();
+  return r;
+}
+async function saveSettingsForm(form){
+  const fd = new FormData(form); const body = {};
+  for(const [k,v] of fd.entries()){ if(v!=="" || ["smtp_host","imap_host","ai_base_url","cloud_url"].includes(k)) body[k]=v; }
+  form.querySelectorAll('input[name^="agent_ai_"]').forEach(c=>{ body[c.name] = c.checked ? "true" : "false"; });
+  if(form.dataset.group === "AI agents") body.ai_models_pool = JSON.stringify(collectAiPool());
+  const nc = form.querySelector('[name="notifications"]'); if(nc) body.notifications = nc.checked ? "true" : "false";
+  const btn = form.querySelector('button[type="submit"]');
+  const old = btn ? btn.innerHTML : "";
+  if(btn){ btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Saving…'; }
+  try{
+    await api("/api/settings",{method:"POST",body:JSON.stringify(body)});
+    toast("Saved: " + (form.dataset.group || "settings"));
+    loadSettings(); refreshDashMeta();
+  }catch(err){ toast(err.message,true); }
+  if(btn){ btn.disabled = false; btn.innerHTML = old; }
+}
+
+/* ---- notifications panel ---- */
+let notifSeen = new Set(), notifSeeded = false;
+function kindToView(kind){
+  return {"scan":"applications","email":"applications","apply":"applications","followup":"applications",
+          "handoff":"handoffs","inbox":"inbox","ai":"settings","document":"vault","profile":"profile",
+          "agent":"overview","blocker":"overview","account":"settings","test":"overview"}[kind] || "overview";
+}
+async function checkNewNotifications(){
+  try{
+    const acts = await api("/api/activity");
+    if(!notifSeeded){ acts.forEach(a=>notifSeen.add(a.id)); notifSeeded = true; return; }
+    for(const a of acts){
+      if(notifSeen.has(a.id)) continue;
+      notifSeen.add(a.id);
+      if(["scan","email","inbox"].includes(a.kind) && "Notification" in window && Notification.permission === "granted"){
+        try{ new Notification(a.title, {body: a.detail || "", icon: location.origin + (userHasAvatar ? "/api/account/avatar" : "/jobpilot-avatar.png")}); }catch(e){}
+      }
+    }
+  }catch(e){}
+}
+async function fetchNotifications(){
+  const panel = $("#notifPanel"); if(!panel) return;
+  try{
+    const acts = await api("/api/activity");
+    const perm = ("Notification" in window) ? Notification.permission : "unsupported";
+    panel.innerHTML = `<div class="row-between mb"><h3>Notifications</h3>
+      <div style="display:flex;gap:7px">${perm!=="granted" && perm!=="unsupported" ? '<button class="btn ghost sm" onclick="enableBrowserNotif()">Enable browser alerts</button>' : ""}
+      <button class="btn ghost sm" onclick="markAllRead()">Mark all read</button></div></div>`
+      + (acts.length ? acts.slice(0,15).map(a=>`
+        <div class="act"><img class="notif-av" src="${userHasAvatar ? "/api/account/avatar" : "/jobpilot-avatar.png"}" alt=""><div style="flex:1"><b style="font-size:13px">${esc(a.title)}</b>
+        <div class="muted">${esc(a.detail||"")}</div><small>${fmtAt(a.created_at)}${a.is_read?"":" · unread"}</small></div>
+        <button class="btn ghost sm" onclick="reviewNotif('${kindToView(a.kind)}')">Review</button></div>`).join("")
+        : `<p class="hint">No notifications yet. Completed scans, sent applications and employer replies will appear here with a Review button.</p>`);
+  }catch(e){ panel.innerHTML = `<p class="hint">${esc(e.message)}</p>`; }
+}
+function toggleNotifPanel(force){
+  const panel = $("#notifPanel"); if(!panel) return;
+  const show = force!==undefined ? force : panel.style.display === "none";
+  panel.style.display = show ? "" : "none";
+  if(show){ $("#agentPanel").style.display = "none"; fetchNotifications(); }
+}
+async function markAllRead(){ await api("/api/activity/read",{method:"POST",body:"{}"}).catch(()=>{}); refreshDashMeta(); fetchNotifications(); }
+async function reviewNotif(view){
+  await markAllRead().catch(()=>{});
+  $("#notifPanel").style.display = "none";
+  go(view);
+}
+async function enableBrowserNotif(){
+  if(!("Notification" in window)){ toast("Browser notifications not supported here — in-app + Windows toasts still work.", true); return; }
+  const p = await Notification.requestPermission();
+  toast(p === "granted" ? "Browser alerts on — you'll get a notification for completed scans, sends and replies." : "Browser alerts not granted (in-app bell still works).");
+  fetchNotifications();
+}
+
+/* ---- blockers ---- */
+async function renderBlockers(){
+  const card = $("#blockersCard"); if(!card) return;
+  try{
+    const bs = await api("/api/blockers");
+    if(!bs.length){ card.style.display = "none"; card.innerHTML = ""; return; }
+    card.style.display = "";
+    card.innerHTML = `<div class="row-between mb"><h3>⚠ Blockers needing you</h3><span class="pill red">${bs.length} active</span></div>`
+      + bs.map(b=>`<div class="checkitem"><span style="color:var(--red)">●</span>
+        <div style="flex:1"><b>${esc(b.title)}</b><div class="muted">${esc(b.detail||"")}</div><div class="mt" id="fix-${b.id}"></div></div>
+        <div style="display:flex;gap:7px;flex:none;flex-wrap:wrap">${b.fix!=="none"?`<button class="btn ghost sm" onclick="suggestFix('${b.id}')">✦ AI suggest fix</button>`:""}<button class="btn ghost sm" onclick="go('${esc(b.view)}')">Review</button></div></div>`).join("")
+      + `<p class="hint mt">“AI suggest fix” proposes a solution — nothing is applied until you click Approve.</p>`;
+  }catch(e){}
+}
+async function suggestFix(id){
+  const slot = document.getElementById("fix-"+id);
+  if(slot) slot.innerHTML = '<span class="hint"><span class="spin"></span> Agent is thinking…</span>';
+  try{
+    const prop = await api(`/api/blockers/${id}/ai-fix`,{method:"POST",body:"{}"});
+    window._lastProposal = {id, prop};
+    if(slot) slot.innerHTML = `<div class="hint" style="background:#0a1120;border:1px solid var(--line);border-radius:11px;padding:10px 12px">
+      <b style="color:var(--text)">Suggested fix (${prop.via==="ai"?"AI agent":"local rules"})</b><br>${esc(prop.summary)}
+      <div class="mt" style="display:flex;gap:7px"><button class="btn sm" onclick="applyFix('${id}')">Approve &amp; apply fix</button>
+      <button class="btn ghost sm" onclick="document.getElementById('fix-${id}').innerHTML=''">Dismiss</button></div></div>`;
+  }catch(e){ if(slot) slot.textContent = e.message; }
+}
+async function applyFix(id){
+  const p = (window._lastProposal||{}).prop; if(!p){ toast("Ask for a suggestion first.", true); return; }
+  try{
+    const r = await api(`/api/blockers/${id}/apply-fix`,{method:"POST",body:JSON.stringify({proposal:p})});
+    toast(r.detail || "Fix applied");
+    renderBlockers(); loadSettings(); refreshDashMeta();
+    if(state.view === "overview") loadOverview();
+  }catch(e){ toast(e.message,true); }
+}
+
+/* ---- Cloudflare connect (wizard step 6 + Settings card) ---- */
+let cfPollTimer = null;
+function updateCloudUI(st){
+  if(!st) return;
+  const pill = $("#cloudStatus");
+  let txt, cls = "pill grey";
+  if(!st.installed) txt = "cloudflared not installed";
+  else if(st.running && st.mode==="named"){ txt = "Named tunnel live"; cls = "pill green"; }
+  else if(st.running && st.mode==="quick"){ txt = "Quick tunnel live (temporary)"; cls = "pill amber"; }
+  else if(st.logged_in){ txt = "Connected to Cloudflare"; cls = "pill green"; }
+  else txt = "Local only — no Cloudflare sign-in";
+  if(pill){ pill.className = cls; pill.textContent = txt; }
+  const detail = !st.installed ? "cloudflared is not installed — run: winget install --id Cloudflare.cloudflared (or place cloudflared.exe in tools\\)."
+    : st.running ? `Tunnel running (${st.mode}) via ${st.cloudflared_path || "cloudflared"}.`
+    : st.login_running ? "Sign-in started — complete it in the browser window cloudflared opened, then this updates automatically…"
+    : st.logged_in ? "Signed in to Cloudflare ✓ — create your named tunnel below, or use a Quick Tunnel."
+    : "Not signed in. Quick Tunnel needs no account; Named Tunnel needs your free Cloudflare sign-in (button 1).";
+  $$(".cf-status").forEach(el=>{ el.innerHTML = `<b style="color:var(--text)">Cloudflare:</b> ${esc(detail)}`; });
+  $$(".cf-url").forEach(el=>{
+    el.innerHTML = st.public_url
+      ? `🌐 Public URL: <a href="${esc(st.public_url)}" target="_blank" rel="noopener"><b>${esc(st.public_url)}</b></a> <span class="muted">(sign in with your JobPilot password)</span>`
+      : (st.cloud_url ? `Your named URL will be <b>${esc(st.cloud_url)}</b> once the tunnel is running.` : "");
+    if(st.manual_cname) el.innerHTML += `<br>⚠ Manual DNS needed: add a <b>CNAME</b> record for your hostname pointing to <span class="kbd">${esc(st.manual_cname)}</span> at your DNS provider (DuckDNS/free subdomain works), then Start tunnel.`;
+  });
+  $$(".cf-login-btn").forEach(b=>{ b.textContent = st.logged_in ? "✓ Signed in to Cloudflare" : "1 · Sign in to Cloudflare (free account)"; b.disabled = !!st.logged_in; });
+  $$(".cf-quick-btn,.cf-run-btn,.cf-setup-btn").forEach(b=>{ b.disabled = !!st.running; });
+  $$(".cf-stop-btn").forEach(b=>{ b.disabled = !st.running; });
+}
+async function refreshCloudStatus(){
+  try{ const st = await api("/api/cloud/status"); updateCloudUI(st); return st; }catch(e){ return null; }
+}
+function cfPollStart(){
+  if(cfPollTimer) clearInterval(cfPollTimer);
+  let tries = 0;
+  cfPollTimer = setInterval(async ()=>{
+    const st = await refreshCloudStatus();
+    if((st && st.logged_in) || ++tries > 40){ clearInterval(cfPollTimer); cfPollTimer = null;
+      if(st && st.logged_in) toast("Connected to Cloudflare ✓ — now create your tunnel below."); }
+  }, 3000);
+}
+async function cfAction(path, body, btn){
+  const old = btn ? btn.innerHTML : "";
+  if(btn){ btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Working…'; }
+  try{
+    const st = await api(path,{method:"POST",body:JSON.stringify(body||{})});
+    updateCloudUI(st);
+    if(st && st.already_running) toast("A tunnel is already running"+(st.public_url?(" — "+st.public_url):"")+". Stop it first to switch.", true);
+    return st;
+  }catch(e){ toast(e.message,true); refreshCloudStatus(); return null; }
+  finally{ if(btn){ btn.disabled = false; btn.innerHTML = old; } }
+}
+function cfRootOf(btn){ return btn ? btn.closest("[data-cf-root]") : null; }
+function wireCloudButtons(){
+  $$(".cf-login-btn").forEach(b=>b.onclick = async e=>{ await cfAction("/api/cloud/login/start", {}, b); toast("cloudflared sign-in opened in your browser — choose your Cloudflare account there."); cfPollStart(); });
+  $$(".cf-setup-btn").forEach(b=>b.onclick = async e=>{
+    const root = cfRootOf(b);
+    const hostname = root ? root.querySelector(".cf-domain").value.trim() : "";
+    const name = (root && root.querySelector(".cf-name").value.trim()) || "jobpilot";
+    if(!hostname){ toast("Enter your subdomain hostname first (e.g. jobpilot.yourdomain.com).", true); return; }
+    const st = await cfAction("/api/cloud/named/setup", {name, hostname}, b);
+    if(st && st.warning) toast(st.warning, true);
+    else if(st) toast("Named tunnel created and routed ✓ — now click Start named tunnel.");
+  });
+  $$(".cf-run-btn").forEach(b=>b.onclick = async e=>{ const st = await cfAction("/api/cloud/named/run", {}, b); if(st) toast("Named tunnel running ✓"); });
+  $$(".cf-quick-btn").forEach(b=>b.onclick = async e=>{
+    const st = await cfAction("/api/cloud/quick/start", {}, b);
+    if(st && st.public_url) toast("Quick Tunnel live: " + st.public_url + " (temporary — changes on restart, sign in with your password)");
+  });
+  $$(".cf-stop-btn").forEach(b=>b.onclick = async e=>{ await cfAction("/api/cloud/stop", {}, b); });
+}
+
+/* ---- setup wizard ---- */
+let wizStep = 1;
+const WIZ_LABELS = ["Account & security","Connect an AI model","CV auto-complete","Career profile essentials","Email sending (SMTP)","Optional extras","Connect & start"];
+function openWizard(){
+  const ov = $("#wizardOverlay"); if(!ov) return;
+  ov.style.display = "grid"; wizStep = 1; showWizStep(); prefillWizard(); loadWizPresets();
+}
+async function prefillWizard(){
+  try{
+    const a = await api("/api/account");
+    if(a.name) $("#wName").value = a.name; if(a.email) $("#wEmail").value = a.email;
+    const p = await api("/api/profile");
+    const set = (id,v)=>{ const e=$(id); if(e && v) e.value=v; };
+    set("#wLocation", p.location); set("#wSkills", p.skills); set("#wTargets", p.target_titles);
+    set("#wSummary", p.summary); set("#wExperience", p.experience); set("#wEducation", p.education);
+    set("#wCountry", p.home_country); if(p.apply_scope) $("#wScope").value = p.apply_scope;
+    const s = await api("/api/settings");
+    set("#wSmtpHost", s.smtp_host); if(s.smtp_port) $("#wSmtpPort").value = s.smtp_port;
+    set("#wSmtpFrom", s.smtp_from); set("#wSmtpUser", s.smtp_user); if(s.smtp_tls) $("#wSmtpTls").value = s.smtp_tls;
+    set("#wImapHost", s.imap_host); set("#wImapUser", s.imap_user);
+    set("#wAiBase", s.ai_base_url); set("#wAiModel", s.ai_model);
+    const pool0 = (s.ai_models_pool||[])[0];
+    if(pool0){ const b2=$("#wAiBase2"), m2=$("#wAiModel2"), k2=$("#wAiKey2");
+      if(b2) b2.value=pool0.base_url||""; if(m2) m2.value=pool0.model||"";
+      if(k2 && pool0.api_key_set) k2.placeholder="Saved — leave blank to keep"; }
+    if(a.has_password) $("#wPass").placeholder = "Leave blank to keep your password";
+  }catch(e){}
+}
+function showWizStep(){
+  $$(".wiz-step").forEach(s=>{ s.style.display = (+s.dataset.step === wizStep) ? "" : "none"; });
+  $("#wizStepLabel").textContent = `Step ${wizStep} of ${WIZ_LABELS.length} — ${WIZ_LABELS[wizStep-1]}${(wizStep===1||wizStep===4) ? " (mandatory)" : (wizStep===5 ? " (mandatory to send)" : " (optional)")}`;
+  $("#wizBar").style.width = (wizStep/WIZ_LABELS.length*100) + "%";
+  $("#wizBack").style.visibility = wizStep===1 ? "hidden" : "visible";
+  $("#wizSkip").style.display = [2,3,5,6,7].includes(wizStep) ? "" : "none";
+  $("#wizSkip").textContent = wizStep===5 ? "Skip for now (sending stays locked)" : (wizStep===7 ? "Use on this computer only" : "Skip this step");
+  $("#wizNext").textContent = wizStep===7 ? "Start using JobPilot" : "Continue";
+  if(wizStep===2) checkOnline();
+  if(wizStep===7) refreshCloudStatus();
+  $("#wizNote").textContent = wizStep===5 ? "Mandatory to SEND applications — can be finished later in Settings." : "";
+  if(wizStep===6){
+    const emailSet = $("#wSmtpHost").value.trim() && $("#wSmtpFrom").value.trim();
+    $("#wReview").innerHTML = `<div class="hint" style="background:#0a1120;border:1px solid var(--line);border-radius:11px;padding:12px">
+      <b style="color:var(--text)">Review before finishing</b><br>
+      Account: ${esc($("#wName").value||"—")} &lt;${esc($("#wEmail").value||"—")}&gt; · Country: ${esc($("#wCountry").value||"—")}<br>
+      Profile: location ${esc($("#wLocation").value||"—")} · scope ${esc($("#wScope").value)}<br>
+      Email sending: ${emailSet ? "configured ✓ (add the app password in Settings if not entered)" : "<span style='color:var(--amber)'>not set up — sending locked until Settings → Email is completed</span>"}<br>
+      After finishing, the agent starts scanning in the background.</div>`;
+  }
+}
+function wizValidate(){
+  const v = id => $(id).value.trim();
+  if(wizStep===1){
+    if(!v("#wName") || !v("#wEmail").includes("@")){ toast("Mandatory: enter your full name and a valid email.", true); return false; }
+    const pw = $("#wPass").value;
+    if(pw || !acctHasPass){
+      if(pw.trim().length < 8){ toast("Password must be at least 8 characters (mandatory step).", true); return false; }
+      if(pw !== $("#wPass2").value){ toast("Passwords do not match.", true); return false; }
+    }
+  }
+  if(wizStep===4){
+    if(!v("#wLocation") || !v("#wSkills") || !v("#wTargets")){ toast("Mandatory: location, skills and target job titles are required.", true); return false; }
+  }
+  if(wizStep===5){
+    const any = v("#wSmtpHost") || v("#wSmtpFrom") || v("#wSmtpUser");
+    if(any && (!v("#wSmtpHost") || !v("#wSmtpFrom").includes("@"))){ toast("Email step: add host + a valid From address, or Skip for now.", true); return false; }
+  }
+  return true;
+}
+async function saveWizardData(){
+  const btn = $("#wizNext"); const old = btn ? btn.innerHTML : "";
+  if(btn){ btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Saving…'; }
+  try{
+    const acctBody = {name: $("#wName").value.trim(), email: $("#wEmail").value.trim(),
+      require_lock: $("#wLock").checked, setup_complete: true};
+    if($("#wPass").value) acctBody.password = $("#wPass").value;
+    await api("/api/account",{method:"POST",body:JSON.stringify(acctBody)});
+    const loc = $("#wLocation").value.trim();
+    const country = $("#wCountry").value.trim() || (loc.includes(",") ? loc.rsplit(",",1).pop().trim() : "");
+    await api("/api/profile",{method:"POST",body:JSON.stringify({
+      full_name: $("#wName").value.trim(), email: $("#wEmail").value.trim(), location: loc,
+      home_country: country, apply_scope: $("#wScope").value, skills: $("#wSkills").value.trim(),
+      target_titles: $("#wTargets").value.trim(), summary: $("#wSummary").value.trim(),
+      experience: $("#wExperience").value.trim(), education: $("#wEducation").value.trim()})});
+    const sp = {};
+    const put = (k,id)=>{ const e=$(id); if(e && e.value.trim()) sp[k]=e.value.trim(); };
+    put("smtp_host","#wSmtpHost"); put("smtp_port","#wSmtpPort"); put("smtp_from","#wSmtpFrom");
+    put("smtp_user","#wSmtpUser"); put("smtp_tls","#wSmtpTls");
+    if($("#wSmtpPass").value) sp.smtp_pass = $("#wSmtpPass").value;
+    put("imap_host","#wImapHost"); put("imap_user","#wImapUser");
+    if($("#wImapPass").value) sp.imap_pass = $("#wImapPass").value;
+    const aiBase2 = $("#wAiBase2") ? $("#wAiBase2").value.trim() : "";
+    const aiModel2 = $("#wAiModel2") ? $("#wAiModel2").value.trim() : "";
+    if(aiBase2 && aiModel2){
+      const entry = (wizAiEntry && wizAiEntry.base_url===aiBase2 && wizAiEntry.model===aiModel2) ? wizAiEntry
+        : {id:"wizard-ai", label:((($("#wAiPreset")||{}).selectedOptions||[])[0]?.textContent||"My model").split(" — ")[0],
+           base_url:aiBase2, model:aiModel2, api_key:$("#wAiKey2").value, enabled:true};
+      sp.ai_models_pool = JSON.stringify([entry]);
+    } else {
+      put("ai_base_url","#wAiBase"); put("ai_model","#wAiModel");
+      if($("#wAiKey").value) sp.ai_api_key = $("#wAiKey").value;
+    }
+    if(Object.keys(sp).length) await api("/api/settings",{method:"POST",body:JSON.stringify(sp)});
+    if(btn){ btn.disabled = false; btn.innerHTML = old; }
+    return true;
+  }catch(e){ toast(e.message,true); }
+  if(btn){ btn.disabled = false; btn.innerHTML = old; }
+  return false;
+}
+async function finishWizard(alreadySaved){
+  if(!alreadySaved && !(await saveWizardData())) return;
+  $("#wizardOverlay").style.display = "none";
+  toast("Setup complete — welcome to JobPilot AI. The agent is finding jobs in the background.");
+  loadAccountMeta(); loadSettings(); refreshDashMeta();
+  if(state.view==="profile") loadProfile(); else go("overview");
+  scanNow();
+}
+let wizAiEntry = null;
+async function checkOnline(){
+  const el = $("#wOnlineStatus"); if(!el) return;
+  el.textContent = "Checking internet connection…";
+  try{
+    const r = await api("/api/online");
+    el.innerHTML = r.online
+      ? "🌐 Internet: <b style='color:var(--accent)'>Connected</b> — live jobs &amp; AI parsing available."
+      : "⚠ <b style='color:var(--red)'>No internet detected.</b> JobPilot needs a connection for live jobs and AI features — setup can still finish with the built-in CV parser; features activate when reconnected.";
+  }catch(e){ el.textContent = "Could not check connection — JobPilot is an online app (live jobs need internet)."; }
+}
+async function loadWizPresets(){
+  try{
+    const s = await api("/api/settings");
+    const pool = s.ai_models_pool || [];
+    window._wizPresets = pool;
+    const sel = $("#wAiPreset"); if(!sel) return;
+    sel.innerHTML = pool.map(p=>`<option value="${esc(p.id)}">${esc(p.label||p.model)} — ${esc(p.model)}</option>`).join("");
+    sel.onchange = ()=>{ const p = pool.find(x=>x.id===sel.value); if(p){ $("#wAiBase2").value=p.base_url||""; $("#wAiModel2").value=p.model||""; } };
+    if(pool[0] && !$("#wAiBase2").value){ $("#wAiBase2").value=pool[0].base_url||""; $("#wAiModel2").value=pool[0].model||""; }
+  }catch(e){}
+}
+async function wizConnectAI(){
+  const base = $("#wAiBase2").value.trim(), model = $("#wAiModel2").value.trim(), key = $("#wAiKey2").value;
+  const out = $("#wAiTestOut");
+  if(!base || !model){ toast("Enter base URL and model (or pick a preset).", true); return; }
+  const sel = $("#wAiPreset");
+  const entry = {id:"wizard-ai", label:((sel&&sel.selectedOptions[0])?sel.selectedOptions[0].textContent.split(" — ")[0]:"My model"),
+                 base_url:base, model:model, api_key:key, enabled:true};
+  if(out) out.textContent = "Connecting…";
+  try{
+    await api("/api/settings",{method:"POST",body:JSON.stringify({ai_models_pool:JSON.stringify([entry])})});
+    const r = await api("/api/ai/test",{method:"POST",body:"{}"});
+    wizAiEntry = entry;
+    if(out) out.innerHTML = "✓ Connected — <b>"+esc(r.model)+"</b> will parse &amp; enhance your CV on the next step.";
+    toast("AI connected: " + r.model);
+  }catch(e){
+    if(out) out.innerHTML = "✕ " + esc(e.message) + " — you can still continue; the built-in parser will be used and you can re-parse later after connecting AI.";
+  }
+}
+async function quitApp(){
+  if(!confirm("Quit JobPilot AI completely?\n\nThe background agent, Cloudflare tunnel and server will stop. Your data stays saved.")) return;
+  try{ await api("/api/app/quit",{method:"POST",body:"{}"}); }catch(e){}
+  document.body.innerHTML = `<div style="min-height:100vh;display:grid;place-items:center;background:radial-gradient(1000px 600px at 85% -10%,#13294d,#070b14 55%);color:#e8eefc;font-family:'Segoe UI',system-ui">
+    <div style="text-align:center;max-width:420px;padding:24px">
+      <div class="logo" style="margin:0 auto 14px">J</div>
+      <h2>JobPilot AI has stopped</h2>
+      <p style="color:#8ea0bf;line-height:1.6;margin-top:10px">Background agents and the tunnel are off. Relaunch JobPilot AI (Start JobPilot.bat / your shortcut / the installed app) to start again — your data is saved.</p>
+    </div></div>`;
+}
+async function reparseDoc(id){
+  try{
+    const r = await api(`/api/documents/${id}/reparse`,{method:"POST",body:"{}"});
+    pendingSuggestion = r.suggested_profile;
+    toast(r.ai_used ? "AI re-parsed the document — review the enhanced details below."
+                    : "Built-in parser re-analyzed the document — review below (connect an AI model in Settings to enhance).");
+    go("profile");
+  }catch(e){ toast(e.message,true); }
+}
+async function reparseLatest(){
+  try{
+    const docs = await api("/api/documents");
+    const doc = docs.find(d=>d.category==="CV / Resume") || docs[0];
+    if(!doc){ toast("No documents in the Vault yet — upload a CV first.", true); return; }
+    reparseDoc(doc.id);
+  }catch(e){ toast(e.message,true); }
+}
+async function wizardUploadCV(file){
+  if(!file) return;
+  const note = $("#wCvNote");
+  try{
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    let bin = ""; const CH = 0x8000;
+    for(let i=0;i<bytes.length;i+=CH) bin += String.fromCharCode(...bytes.subarray(i,i+CH));
+    const r = await api("/api/documents",{method:"POST",body:JSON.stringify({filename:file.name, mime:file.type, content_b64:btoa(bin)})});
+    const s = r.suggested_profile || {};
+    const map = {full_name:"#wName", email:"#wEmail", location:"#wLocation", skills:"#wSkills", summary:"#wSummary",
+                 education:"#wEducation", experience:"#wExperience"};
+    let filled = [];
+    for(const k in map){ if(s[k] && $(map[k])){ $(map[k]).value = s[k]; filled.push(k); } }
+    if(s.languages) filled.push("languages (add it in My Profile)");
+    const rb = $("#wCvReviewBtn"); if(rb) rb.style.display = filled.length ? "" : "none";
+    if(note) note.textContent = filled.length
+      ? `Filled from your CV (${r.ai_used?"AI Document Agent":"built-in parser — connect a model in step 2 or Settings, then re-parse from the Vault to enhance"}): ${filled.join(", ")}. Saved straight to your Career Vault either way.`
+      : "No details could be extracted from that file — fill the profile step manually. It is saved in your Career Vault.";
+    toast(filled.length ? "CV read & saved to Vault — review the filled fields in the profile step." : "CV saved to Vault, but no text details extracted.", !filled.length);
+  }catch(e){ if(note) note.textContent = e.message; }
+}
+
+/* ---------------- Modals ---------------- */
+function openModal(id){ $("#"+id).classList.add("open"); }
+function closeModal(id){ $("#"+id).classList.remove("open"); }
+$$(".modal").forEach(m => m.addEventListener("click", e => { if(e.target===m) m.classList.remove("open"); }));
+$$("[data-close]").forEach(b => b.onclick = () => closeModal(b.dataset.close));
+
+/* ---------------- Wiring ---------------- */
+async function init(){
+  let acct = null;
+  try{ acct = await api("/api/account"); }catch(e){}
+  if(acct && acct.locked_now){
+    const ls = $("#lockScreen"); if(ls) ls.style.display = "grid";
+    if(acct.name) $("#lockSub").textContent = `Signed in as ${acct.name} — enter your password.`;
+    $("#lockForm").addEventListener("submit", async e=>{
+      e.preventDefault();
+      try{
+        await api("/api/unlock",{method:"POST",body:JSON.stringify({password: $("#lockPass").value})});
+        ls.style.display = "none"; $("#lockPass").value = "";
+        bootApp();
+      }catch(err){ $("#lockErr").textContent = err.message; }
+    });
+    return;
+  }
+  bootApp();
+}
+async function bootApp(){
+  buildNav();
+  const sf = $("#appStatusFilter"); STATUSES.forEach(s=>sf.insertAdjacentHTML("beforeend",`<option>${s}</option>`));
+
+  const att = $("#agentToggleTop"); if(att) att.onclick = toggleAgent;
+  const asb = $("#agentStatusBtn");
+  if(asb) asb.onclick = e=>{ e.stopPropagation(); toggleAgentPanel(); };
+  document.addEventListener("click", e=>{
+    $$(".agentpanel").forEach(p=>{
+      const btn = p.id === "agentPanel" ? $("#agentStatusBtn") : $("#bellBtn");
+      if(p.style.display!=="none" && !p.contains(e.target) && !(btn && btn.contains(e.target))) p.style.display = "none";
+    });
+  });
+  loadCountries();
+  wireCloudButtons();
+  refreshCloudStatus();
+  const ait = $("#aiTestBtn"); if(ait) ait.onclick = testAI;
+  const gcb = $("#gmailConnectBtn"); if(gcb) gcb.onclick = gmailConnect;
+  const gdb = $("#gmailDisconnectBtn"); if(gdb) gdb.onclick = gmailDisconnect;
+  const aab2 = $("#aiAddBtn"); if(aab2) aab2.onclick = ()=>{
+    const box = $("#aiPoolList"); if(!box) return;
+    const row = aiPoolRow({}); box.appendChild(row); renderAiAutoAssign();
+    const f = row.querySelector(".pool-label"); if(f) f.focus();
+  };
+  $("#quickScanTop").onclick = scanNow;
+  $("#bellBtn").onclick = e=>{ e.stopPropagation(); toggleNotifPanel(); };
+  const ntb = $("#notifyTestBtn"); if(ntb) ntb.onclick = async ()=>{
+    if("Notification" in window && Notification.permission === "default") Notification.requestPermission().catch(()=>{});
+    try{ await api("/api/notify/test",{method:"POST",body:"{}"}); toast("Test notification sent — check the bell (and your OS toasts)."); refreshDashMeta(); }
+    catch(err){ toast(err.message,true); }
+  };
+  $("#globalSearch").addEventListener("input", ()=>{ if(state.view!=="jobs") go("jobs"); else loadJobs(); });
+
+  const dz = $("#dropZone"), fi = $("#fileInput");
+  dz.onclick = ()=>fi.click();
+  fi.onchange = ()=>uploadFiles([...fi.files]);
+  ["dragenter","dragover"].forEach(ev=>dz.addEventListener(ev,e=>{e.preventDefault();dz.classList.add("over");}));
+  const pcv = $("#profileCvBtn"); if(pcv) pcv.onclick = ()=>$("#profileCvInput").click();
+  const pci = $("#profileCvInput"); if(pci) pci.onchange = ()=>{ uploadProfileCV(pci.files[0]); pci.value=""; };
+  ["dragleave","drop"].forEach(ev=>dz.addEventListener(ev,e=>{e.preventDefault();dz.classList.remove("over");}));
+  dz.addEventListener("drop", e=>uploadFiles([...e.dataTransfer.files]));
+  $("#vaultFilter").onchange = loadVault;
+
+  $("#profileForm").addEventListener("submit", async e=>{
+    e.preventDefault();
+    const fd = new FormData(e.target); const body = {};
+    for(const [k,v] of fd.entries()){ if(k==="summary_main") body.summary=v; else if(k!=="") body[k]=v; }
+    const btn = $("#saveProfileBtn"); btn.disabled=true; btn.innerHTML='<span class="spin"></span> Saving…';
+    try{ await api("/api/profile",{method:"POST",body:JSON.stringify(body)});
+      await api("/api/agent/rescore",{method:"POST",body:"{}"}).catch(()=>{});
+      toast("Profile saved — jobs rescored against it"); loadProfile();
+    }catch(err){ toast(err.message,true); }
+    btn.disabled=false; btn.textContent="Save profile & rescore jobs";
+  });
+
+  ["jobSearch","jobBand","jobSource","jobScope","jobStrong"].forEach(id=> $("#"+id).addEventListener("input", loadJobs));
+  $("#rescoreBtn").onclick = async ()=>{ await api("/api/agent/rescore",{method:"POST",body:"{}"}); toast("All jobs rescored"); loadJobs(); };
+  $("#addJobBtn").onclick = ()=>openModal("manualJobModal");
+  $("#manualJobForm").addEventListener("submit", async e=>{
+    e.preventDefault(); const fd = new FormData(e.target); const body={};
+    for(const [k,v] of fd.entries()) body[k]=v;
+    try{ const r = await api("/api/jobs/manual",{method:"POST",body:JSON.stringify(body)});
+      toast(`Job saved — scored ${r.match?.score ?? "—"} (${r.match?.band||""})`); closeModal("manualJobModal"); e.target.reset(); loadJobs();
+      if(r.id) openJob(r.id);
+    }catch(err){ toast(err.message,true); }
+  });
+  $("#appStatusFilter").onchange = loadApps;
+
+  $("#msgForm").addEventListener("submit", async e=>{
+    e.preventDefault();
+    const body = {application_id:$("#msgApp").value, subject:$("#msgSubject").value, sender:$("#msgSender").value,
+      category:$("#msgCat").value||undefined, excerpt:$("#msgExcerpt").value, deadline:$("#msgDeadline").value};
+    try{ const r = await api("/api/messages",{method:"POST",body:JSON.stringify(body)});
+      toast("Response saved as: "+r.category); e.target.reset(); loadInbox(); refreshDashMeta();
+    }catch(err){ toast(err.message,true); }
+  });
+
+  $$(".settings-group").forEach(form=>form.addEventListener("submit", e=>{ e.preventDefault(); saveSettingsForm(form); }));
+
+  /* account card */
+  const aab = $("#accountAvatarBtn"); if(aab) aab.onclick = ()=>$("#accountAvatarInput").click();
+  const aai = $("#accountAvatarInput");
+  if(aai) aai.onchange = ()=>{ uploadAvatarFile(aai.files[0]).catch(e=>toast(e.message,true)); aai.value=""; };
+  $("#accountForm").addEventListener("submit", async e=>{
+    e.preventDefault();
+    const newPass = $("#acctNewPass").value;
+    if(newPass){
+      if(newPass.trim().length < 8){ toast("Password must be at least 8 characters.", true); return; }
+      if(newPass !== $("#acctNewPass2").value){ toast("New passwords do not match.", true); return; }
+      if(acctHasPass && !$("#acctCurPass").value){ toast("Enter your current password to change it.", true); return; }
+    }
+    try{
+      if(newPass && acctHasPass){
+        await api("/api/account/password",{method:"POST",body:JSON.stringify({current_password: $("#acctCurPass").value, new_password: newPass})});
+      }
+      const body = {name: $("#acctName").value.trim(), email: $("#acctEmail").value.trim(), require_lock: $("#acctLock").checked};
+      if(newPass && !acctHasPass) body.password = newPass;
+      await api("/api/account",{method:"POST",body:JSON.stringify(body)});
+      $("#acctNewPass").value = ""; $("#acctNewPass2").value = ""; $("#acctCurPass").value = "";
+      toast("Account saved"); loadAccountMeta();
+    }catch(err){ toast(err.message,true); }
+  });
+  $("#logoutBtn").onclick = async ()=>{
+    await api("/api/logout",{method:"POST",body:"{}"}).catch(()=>{});
+    location.reload();
+  };
+  $("#runWizardBtn").onclick = ()=>openWizard();
+
+  /* wizard wiring */
+  $("#wizAvatarBtn").onclick = ()=>$("#wizAvatarInput").click();
+  $("#wizAvatarInput").onchange = async e=>{
+    const f = e.target.files[0]; if(!f) return;
+    try{ await uploadAvatarFile(f); const wp = $("#wizAvatarPrev"); /* loadAccountMeta already refreshes it */ }catch(err){ toast(err.message,true); }
+    e.target.value = "";
+  };
+  $("#wCvBtn").onclick = ()=>$("#wCvInput").click();
+  const wat = $("#wAiTestBtn"); if(wat) wat.onclick = wizConnectAI;
+  const wsp = $("#wAiPreset"); if(wsp) wsp.onchange = ()=>{ const p=(window._wizPresets||[]).find(x=>x.id===wsp.value); if(p){ $("#wAiBase2").value=p.base_url||""; $("#wAiModel2").value=p.model||""; } };
+  const wrb = $("#wCvReviewBtn"); if(wrb) wrb.onclick = ()=>{ wizStep = 4; showWizStep(); };
+  const rlb = $("#reparseLatestBtn"); if(rlb) rlb.onclick = reparseLatest;
+  const qab = $("#quitAppBtn"); if(qab) qab.onclick = quitApp;
+  $("#wCvInput").onchange = e=>{ wizardUploadCV(e.target.files[0]); e.target.value = ""; };
+  $("#wizBack").onclick = ()=>{ if(wizStep>1){ wizStep--; showWizStep(); } };
+  $("#wizSkip").onclick = async ()=>{
+    if(wizStep>=7) finishWizard(true);
+    else if(wizStep===6){ if(await saveWizardData()){ wizStep=7; showWizStep(); } }
+    else { wizStep++; showWizStep(); }
+  };
+  $("#wizNext").onclick = async ()=>{
+    if(!wizValidate()) return;
+    if(wizStep===6){ if(await saveWizardData()){ wizStep=7; showWizStep(); } }
+    else if(wizStep>=7) finishWizard(true);
+    else { wizStep++; showWizStep(); }
+  };
+  $("#exportBtn").onclick = async ()=>{
+    const data = await api("/api/export");
+    const blob = new Blob([JSON.stringify(data,null,2)],{type:"application/json"});
+    const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "jobpilot-export.json"; a.click();
+    toast("Export downloaded");
+  };
+  $("#resetBtn").onclick = async ()=>{
+    if(!confirm("Delete ALL local JobPilot data (profile, documents, jobs, applications)? This cannot be undone.")) return;
+    await api("/api/data/reset",{method:"POST",body:"{}"}); toast("Local data reset"); go("overview");
+  };
+
+  go("overview");
+  setInterval(()=>{ refreshDashMeta(); checkNewNotifications(); }, 8000);
+  const acct = await loadAccountMeta();
+  checkNewNotifications();
+  if(acct && !acct.setup_complete) openWizard();
+}
+document.addEventListener("DOMContentLoaded", init);

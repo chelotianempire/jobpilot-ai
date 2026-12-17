@@ -1,0 +1,304 @@
+"""Local SQLite store for JobPilot AI (standalone, single-user)."""
+import json, sqlite3, sys, threading, uuid
+from datetime import datetime, timezone
+
+from . import credstore
+from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+# Frozen (PyInstaller .exe): data lives in a `data` folder NEXT TO THE EXE,
+# so the downloaded app is portable and its SQLite DB travels with it.
+# Dev mode (python main.py): data lives in <project>/data.
+if getattr(sys, "frozen", False):
+    ROOT = Path(sys.executable).resolve().parent
+else:
+    ROOT = Path(__file__).resolve().parent.parent
+DATA_DIR = ROOT / "data"
+DB_PATH = DATA_DIR / "jobpilot.db"
+VAULT_DIR = DATA_DIR / "vault"
+GENERATED_DIR = DATA_DIR / "generated"
+
+_lock = threading.RLock()
+_conn = None
+
+def now_iso():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+def new_id():
+    return uuid.uuid4().hex
+
+def connect():
+    global _conn
+    with _lock:
+        if _conn is None:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            VAULT_DIR.mkdir(parents=True, exist_ok=True)
+            GENERATED_DIR.mkdir(parents=True, exist_ok=True)
+            _conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+            _conn.row_factory = sqlite3.Row
+            _conn.execute("PRAGMA journal_mode=WAL")
+            _conn.execute("PRAGMA foreign_keys=ON")
+            init_schema(_conn)
+        return _conn
+
+def init_schema(c):
+    c.executescript("""
+    CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
+    CREATE TABLE IF NOT EXISTS profile(id INTEGER PRIMARY KEY CHECK(id=1),
+      full_name TEXT DEFAULT '', email TEXT DEFAULT '', phone TEXT DEFAULT '',
+      location TEXT DEFAULT '', summary TEXT DEFAULT '', skills TEXT DEFAULT '',
+      education TEXT DEFAULT '', experience TEXT DEFAULT '', certifications TEXT DEFAULT '',
+      availability TEXT DEFAULT '', target_titles TEXT DEFAULT '', industries TEXT DEFAULT '',
+      locations_pref TEXT DEFAULT '', remote_pref TEXT DEFAULT 'Remote or hybrid',
+      min_salary TEXT DEFAULT '', currency TEXT DEFAULT 'USD', exclusions TEXT DEFAULT '',
+      home_country TEXT DEFAULT '', apply_scope TEXT DEFAULT 'all',
+      automation_mode TEXT DEFAULT 'hybrid', match_threshold INTEGER DEFAULT 70,
+      updated_at TEXT DEFAULT '');
+    CREATE TABLE IF NOT EXISTS documents(id TEXT PRIMARY KEY, filename TEXT, category TEXT,
+      mime TEXT, size INTEGER, storage_path TEXT, extracted_text TEXT DEFAULT '',
+      extraction_status TEXT DEFAULT '', verified INTEGER DEFAULT 0,
+      issuer TEXT DEFAULT '', issue_date TEXT DEFAULT '', expiry_date TEXT DEFAULT '',
+      created_at TEXT);
+    CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, title TEXT, company TEXT,
+      description TEXT DEFAULT '', requirements TEXT DEFAULT '', location TEXT DEFAULT '',
+      arrangement TEXT DEFAULT '', salary TEXT DEFAULT '', url TEXT, apply_email TEXT DEFAULT '',
+      source TEXT DEFAULT '', published_at TEXT DEFAULT '', closing_at TEXT DEFAULT '',
+      discovered_at TEXT, last_verified TEXT DEFAULT '', status TEXT DEFAULT 'discovered',
+      dedupe_key TEXT UNIQUE, fingerprint TEXT DEFAULT '');
+    CREATE TABLE IF NOT EXISTS matches(id TEXT PRIMARY KEY, job_id TEXT UNIQUE, score INTEGER,
+      band TEXT, explanation TEXT DEFAULT '[]', missing TEXT DEFAULT '[]',
+      recommendation TEXT, model_version TEXT DEFAULT 'local-rules-1', created_at TEXT,
+      scope TEXT DEFAULT 'unknown');
+    CREATE TABLE IF NOT EXISTS applications(id TEXT PRIMARY KEY, job_id TEXT UNIQUE,
+      status TEXT, method TEXT, recipient TEXT DEFAULT '', subject TEXT DEFAULT '',
+      body TEXT DEFAULT '', cover_letter TEXT DEFAULT '', attachments TEXT DEFAULT '[]',
+      provider_ref TEXT DEFAULT '', artifact_path TEXT DEFAULT '',
+      prepared_at TEXT DEFAULT '', submitted_at TEXT DEFAULT '', followup_notified TEXT DEFAULT '',
+      created_at TEXT, updated_at TEXT);
+    CREATE TABLE IF NOT EXISTS app_events(id TEXT PRIMARY KEY, application_id TEXT,
+      event TEXT, detail TEXT DEFAULT '', created_at TEXT);
+    CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY, job_id TEXT, application_id TEXT,
+      url TEXT, reason TEXT, remaining TEXT DEFAULT '', status TEXT DEFAULT 'pending',
+      deadline TEXT DEFAULT '', created_at TEXT);
+    CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY, application_id TEXT DEFAULT '',
+      external_id TEXT UNIQUE, sender TEXT DEFAULT '', subject TEXT DEFAULT '',
+      excerpt TEXT DEFAULT '', category TEXT DEFAULT 'Other', received_at TEXT DEFAULT '',
+      deadline TEXT DEFAULT '', created_at TEXT);
+    CREATE TABLE IF NOT EXISTS activity(id TEXT PRIMARY KEY, kind TEXT, title TEXT,
+      detail TEXT DEFAULT '', is_read INTEGER DEFAULT 0, created_at TEXT);
+    CREATE TABLE IF NOT EXISTS agent_runs(id TEXT PRIMARY KEY, started_at TEXT, finished_at TEXT DEFAULT '',
+      status TEXT, detail TEXT DEFAULT '', jobs_found INTEGER DEFAULT 0, jobs_new INTEGER DEFAULT 0);
+    """)
+    c.execute("INSERT OR IGNORE INTO profile(id,updated_at) VALUES(1,?)", (now_iso(),))
+    # migrations for DBs created before these columns existed
+    for stmt in ("ALTER TABLE profile ADD COLUMN languages TEXT DEFAULT ''",
+                 "ALTER TABLE profile ADD COLUMN home_country TEXT DEFAULT ''",
+                 "ALTER TABLE profile ADD COLUMN apply_scope TEXT DEFAULT 'all'",
+                 "ALTER TABLE matches ADD COLUMN scope TEXT DEFAULT 'unknown'",
+                 "ALTER TABLE jobs ADD COLUMN fingerprint TEXT DEFAULT ''"):
+        try: c.execute(stmt)
+        except sqlite3.OperationalError: pass
+    _migrate_secrets(c)
+    c.commit()
+
+def rows(sql, args=()):
+    c = connect()
+    with _lock:
+        return [dict(r) for r in c.execute(sql, args).fetchall()]
+
+def row(sql, args=()):
+    c = connect()
+    with _lock:
+        r = c.execute(sql, args).fetchone()
+        return dict(r) if r else None
+
+def execute(sql, args=()):
+    c = connect()
+    with _lock:
+        cur = c.execute(sql, args)
+        c.commit()
+        return cur.lastrowid
+
+# settings -----------------------------------------------------------------
+DEFAULT_SETTINGS = {
+    "agent_enabled": "false", "agent_interval": "300", "automation_mode": "hybrid",
+    "match_threshold": "70", "sources": "remotive,remoteok,arbeitnow",
+    "smtp_host": "", "smtp_port": "587", "smtp_user": "", "smtp_pass": "", "smtp_from": "",
+    "smtp_tls": "true", "imap_host": "", "imap_port": "993", "imap_user": "", "imap_pass": "",
+    "notifications": "true",
+    "ai_base_url": "https://api.openai.com/v1", "ai_api_key": "", "ai_model": "gpt-4o-mini",
+    # Specialist-agent delegation: per-agent AI on/off + optional model override
+    "agent_ai_generation": "true", "agent_ai_document": "true",
+    "agent_ai_matching": "true", "agent_ai_inbox": "true",
+    "ai_model_generation": "", "ai_model_document": "", "ai_model_matching": "", "ai_model_inbox": "",
+    "run_limit_minutes": "0", "run_started_at": "", "cloud_url": "",
+    "cloud_tunnel_name": "", "cloud_tunnel_id": "", "cloud_tunnel_mode": "", "cloud_tunnel_pid": "",
+    "ai_models_pool": "[]",
+    # Gmail OAuth2 (installed-app flow): user supplies their own Google
+    # OAuth client; refresh token is stored encrypted (credstore).
+    "gmail_client_id": "", "gmail_client_secret": "", "gmail_refresh_token": "",
+    "gmail_oauth_state": "", "gmail_oauth_redirect": "",
+}
+def get_settings():
+    s = dict(DEFAULT_SETTINGS)
+    for r in rows("SELECT k,v FROM settings"):
+        s[r["k"]] = credstore.decrypt_value(DATA_DIR, r["k"], r["v"])
+    return s
+
+def set_settings(patch):
+    s = get_settings()
+    for k, v in patch.items():
+        if k in DEFAULT_SETTINGS:
+            s[k] = "" if v is None else str(v)
+            stored = credstore.encrypt_value(DATA_DIR, k, s[k])
+            execute("INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, stored))
+    return s
+
+def _migrate_secrets(c):
+    """Encrypt any plaintext credentials left by older versions (one-time,
+    runs on every connect; rows already encrypted are skipped)."""
+    try:
+        for k, v in c.execute("SELECT k,v FROM settings").fetchall():
+            if credstore.needs_encryption(k, v):
+                c.execute("UPDATE settings SET v=? WHERE k=?",
+                          (credstore.encrypt_value(DATA_DIR, k, v), k))
+    except Exception:
+        pass
+
+# profile ------------------------------------------------------------------
+PROFILE_FIELDS = ["full_name","email","phone","location","summary","skills","education",
+    "experience","certifications","languages","availability","target_titles","industries",
+    "locations_pref","remote_pref","min_salary","currency","exclusions","home_country","apply_scope",
+    "automation_mode","match_threshold"]
+def get_profile():
+    p = row("SELECT * FROM profile WHERE id=1")
+    for f in PROFILE_FIELDS:
+        p.setdefault(f, "")
+    return p
+
+def update_profile(patch):
+    p = get_profile()
+    cols, args = [], []
+    for f in PROFILE_FIELDS:
+        if f in patch:
+            v = patch[f]
+            if f == "match_threshold":
+                try: v = max(0, min(100, int(v)))
+                except Exception: v = 70
+            cols.append(f"{f}=?"); args.append(v)
+            p[f] = v
+    if cols:
+        args.append(now_iso())
+        execute(f"UPDATE profile SET {','.join(cols)},updated_at=? WHERE id=1", args)
+    return get_profile()
+
+# activity -----------------------------------------------------------------
+def log_activity(kind, title, detail=""):
+    execute("INSERT INTO activity(id,kind,title,detail,created_at) VALUES(?,?,?,?,?)",
+            (new_id(), kind, title, detail, now_iso()))
+    execute("DELETE FROM activity WHERE id NOT IN (SELECT id FROM activity ORDER BY created_at DESC LIMIT 300)")
+
+def add_event(app_id, event, detail=""):
+    execute("INSERT INTO app_events(id,application_id,event,detail,created_at) VALUES(?,?,?,?,?)",
+            (new_id(), app_id, event, detail, now_iso()))
+
+# jobs ---------------------------------------------------------------------
+def normalize_url(url):
+    if not url: return ""
+    u = urlparse(url.strip())
+    q = [(k, v) for k, v in parse_qsl(u.query) if not k.lower().startswith(("utm_", "fbclid", "gclid")) and k.lower() != "ref"]
+    path = u.path.rstrip("/") or "/"
+    return urlunparse((u.scheme.lower(), u.netloc.lower(), path, "", urlencode(q), ""))
+
+def dedupe_key(job):
+    u = normalize_url(job.get("url", ""))
+    if u: return u
+    return f"{(job.get('title','') or '').strip().lower()}|{(job.get('company','') or '').strip().lower()}"
+
+import re as _re
+_COMPANY_SUFFIX = {"ltd","limited","gmbh","inc","llc","plc","company","co","corp","corporation","sarl","bv","pty","sa","srl","group","holdings"}
+_TITLE_STOP = {"the","a","an","and","or","for","in","at","of","role","job","position","hiring"}
+def _norm_words(s):
+    s = (s or "").lower().replace("&", " and ")
+    return [w for w in _re.findall(r"[a-zà-ÿ0-9]+", s) if len(w) > 1]
+def _norm_company(s):
+    return " ".join(w for w in _norm_words(s) if w not in _COMPANY_SUFFIX)
+def _title_tokens(s):
+    return {w for w in _norm_words(s) if w not in _TITLE_STOP}
+def _jaccard(a, b):
+    if not a or not b: return 0.0
+    return len(a & b) / len(a | b)
+def job_fingerprint(job):
+    title = " ".join(sorted(_title_tokens(job.get("title",""))))
+    return f"{title}|{_norm_company(job.get('company',''))}"
+def _company_compat(a, b):
+    na, nb = _norm_company(a), _norm_company(b)
+    if not na or not nb: return True
+    if na == nb: return True
+    return _jaccard(set(na.split()), set(nb.split())) >= 0.5
+def _is_same_listing(old, new):
+    """Cross-site duplicate: same role at same employer on another board
+    (different URL) still counts as ONE listing -> one application."""
+    if not _company_compat(old.get("company",""), new.get("company","")): return False
+    ot, nt = _title_tokens(old.get("title","")), _title_tokens(new.get("title",""))
+    if not ot or not nt: return False
+    if ot == nt: return True
+    if _jaccard(ot, nt) >= 0.85:
+        od = set(_norm_words((old.get("description","") or "")[:2000]))
+        nd = set(_norm_words((new.get("description","") or "")[:2000]))
+        loc_same = (_norm_words(old.get("location","")) and
+                    _norm_words(old.get("location","")) == _norm_words(new.get("location","")))
+        return _jaccard(od, nd) >= 0.45 or bool(loc_same)
+    return False
+
+def upsert_job(job):
+    """Returns (job_id, is_new). Cross-site duplicates resolve to the
+    existing job row, so one listing can never become two applications."""
+    key = dedupe_key(job)
+    ex = row("SELECT id FROM jobs WHERE dedupe_key=?", (key,))
+    ts = now_iso()
+    if ex:
+        execute("""UPDATE jobs SET title=?,company=?,description=?,requirements=?,location=?,
+          arrangement=?,salary=?,apply_email=?,source=?,published_at=?,last_verified=? WHERE id=?""",
+          (job.get("title",""), job.get("company",""), job.get("description","")[:12000],
+           job.get("requirements","")[:4000], job.get("location",""), job.get("arrangement",""),
+           job.get("salary",""), job.get("apply_email",""), job.get("source",""),
+           job.get("published_at",""), ts, ex["id"]))
+        return ex["id"], False
+    # Cross-site duplicate check (same listing, different board/URL).
+    # Light first pass (no descriptions); fetch text only for real candidates.
+    nt = _title_tokens(job.get("title",""))
+    for old in rows("SELECT id,title,company,location,apply_email FROM jobs"):
+        if not _company_compat(old.get("company",""), job.get("company","")): continue
+        ot = _title_tokens(old.get("title",""))
+        if ot != nt and _jaccard(ot, nt) < 0.85: continue
+        full = row("SELECT id,title,company,description,location,apply_email FROM jobs WHERE id=?", (old["id"],)) or old
+        if _is_same_listing(full, job):
+            patch_email = job.get("apply_email","") if not old.get("apply_email") else old.get("apply_email","")
+            execute("UPDATE jobs SET last_verified=?,apply_email=? WHERE id=?",
+                    (ts, patch_email, old["id"]))
+            return old["id"], False
+    jid = new_id()
+    execute("""INSERT INTO jobs(id,title,company,description,requirements,location,arrangement,
+      salary,url,apply_email,source,published_at,discovered_at,last_verified,dedupe_key,status,fingerprint)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'discovered',?)""",
+      (jid, job.get("title",""), job.get("company",""), job.get("description","")[:12000],
+       job.get("requirements","")[:4000], job.get("location",""), job.get("arrangement",""),
+       job.get("salary",""), job.get("url",""), job.get("apply_email",""), job.get("source",""),
+       job.get("published_at",""), ts, ts, key, job_fingerprint(job)))
+    return jid, True
+
+def reset_all():
+    c = connect()
+    with _lock:
+        for t in ["documents","matches","applications","app_events","handoffs","messages","activity","agent_runs","jobs"]:
+            c.execute(f"DELETE FROM {t}")
+        c.execute("DELETE FROM profile WHERE id=1")
+        c.execute("INSERT INTO profile(id,updated_at) VALUES(1,?)", (now_iso(),))
+        c.execute("DELETE FROM settings")
+        c.commit()
+    for d in (VAULT_DIR, GENERATED_DIR):
+        if d.exists():
+            for f in d.iterdir():
+                try: f.unlink()
+                except Exception: pass

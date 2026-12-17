@@ -1,0 +1,58 @@
+name: JobPilot Agent (scheduled cloud run)
+
+# Runs the JobPilot pipeline headlessly on GitHub's runners every 30 minutes:
+# fetch jobs -> score -> convert to applications -> auto-approve / send per
+# your Settings. No live web UI (see README for Render/VPS live deployment).
+#
+# REQUIRED: use a PRIVATE repository. The data/ cache below holds your
+# SQLite DB (profile, SMTP/AI settings, documents) — never commit it to git.
+# First run: the workflow starts with whatever data/ is in the repo (none,
+# so do a first local run + commit nothing — instead seed the cache by
+# letting run 1 create it, then configure SMTP/AI from a local run whose
+# data/ you upload to the cache once). Settings live in the DB (data/).
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jobpilot-agent
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore JobPilot data (SQLite, vault, account)
+        uses: actions/cache/restore@v4
+        with:
+          path: data
+          key: jobpilot-data-${{ github.run_id }}
+          restore-keys: |
+            jobpilot-data-
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install document parsers
+        run: pip install --no-cache-dir pymupdf python-docx
+
+      - name: Run one pipeline scan
+        env:
+          PYTHONUNBUFFERED: "1"
+        run: python main.py --headless-scan
+
+      - name: Save JobPilot data for the next run
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: data
+          key: jobpilot-data-${{ github.run_id }}

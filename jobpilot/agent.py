@@ -1,0 +1,461 @@
+"""Background agent: discovery -> matching -> (policy-aware) preparation/sending
+-> handoffs -> inbox. Runs in a daemon thread inside the local app process, so
+it keeps working after the browser/UI is closed or minimized."""
+import json, queue, threading, time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+_PREPARE_LOCK = threading.RLock()  # serialize draft creation (idempotency under concurrency)
+
+from . import db, discovery, generator, llm, mailer, notify, places
+from .matching import score_job
+
+def _generate_smart(settings, profile, job, attachments):
+    """Generation Agent: AI model when delegated+configured, local template otherwise."""
+    if llm.configured_for(settings, "generation"):
+        got = llm.generate_application(settings, profile, job, attachments)
+        _on, model = llm.agent_cfg(settings, "generation")
+        if got:
+            db.log_activity("ai", "Generation Agent (AI) drafted application",
+                            f"{job.get('title','')} at {job.get('company','')} · model {model}")
+            return got
+        db.log_activity("ai", "Generation Agent fell back to local template",
+                        "AI generation failed or returned nothing usable")
+    return generator.generate(profile, job, attachments)
+
+class Agent:
+    def __init__(self):
+        self._stop = threading.Event()
+        self._scan_lock = threading.Lock()
+        self._thread = None
+        self._send_thread = None
+        self._send_q = queue.Queue()          # Email Agent work queue (approved apps)
+        self._send_lock = threading.Lock()
+        self._pipe_lock = threading.Lock()
+        self.pipeline = self._fresh_pipeline()
+        self.last_scan_at = ""
+        self.last_result = ""
+        self.scanning = False
+
+    @staticmethod
+    def _fresh_pipeline():
+        return {"active": False, "fetched": 0, "new_jobs": 0, "scored": 0,
+                "applications_created": 0, "auto_approved": 0, "sent": 0, "send_failed": 0,
+                "handoffs": 0, "duplicates_skipped": 0, "in_bucket": 0, "sending_now": 0,
+                "errors": []}
+
+    def _pipe_inc(self, key, by=1):
+        with self._pipe_lock:
+            self.pipeline[key] += by
+
+    def pipeline_snapshot(self):
+        with self._pipe_lock:
+            snap = dict(self.pipeline)
+        snap["send_queue"] = self._send_q.qsize()
+        snap["bucket_depth"] = snap["in_bucket"] + snap["send_queue"]
+        return snap
+
+    def enqueue_send(self, app_id):
+        self._send_q.put(app_id)
+
+    def _send_loop(self):
+        """Email Agent worker: drains approved applications while discovery
+        keeps filling the bucket — sending never blocks fetching/scoring."""
+        while not self._stop.is_set():
+            try:
+                app_id = self._send_q.get(timeout=2)
+            except queue.Empty:
+                continue
+            try:
+                with self._pipe_lock: self.pipeline["sending_now"] += 1
+                ok, detail = submit_application(app_id)
+                self._pipe_inc("sent" if ok else "send_failed")
+            except Exception:
+                self._pipe_inc("send_failed")
+            finally:
+                with self._pipe_lock: self.pipeline["sending_now"] = max(0, self.pipeline["sending_now"] - 1)
+                self._send_q.task_done()
+
+    # -- lifecycle ----------------------------------------------------------
+    def start_thread(self):
+        # First-ever run (no saved agent_enabled row): default ON so the app
+        # is live immediately. An explicit user pause is persisted and kept.
+        try:
+            if not db.rows("SELECT k FROM settings WHERE k='agent_enabled'"):
+                db.set_settings({"agent_enabled": "true"})
+                db.log_activity("agent", "Agent started (first run)",
+                                "Background Discovery + Matching Agents are ON — pause anytime from the sidebar or top bar")
+        except Exception:
+            pass
+        if not (self._send_thread and self._send_thread.is_alive()):
+            self._send_thread = threading.Thread(target=self._send_loop, daemon=True, name="jobpilot-email-agent")
+            self._send_thread.start()
+        if self._thread and self._thread.is_alive(): return
+        self._thread = threading.Thread(target=self._loop, daemon=True, name="jobpilot-agent")
+        self._thread.start()
+
+    def enabled(self):
+        return db.get_settings().get("agent_enabled") == "true"
+
+    def request_stop(self):
+        self._stop.set()
+
+    def set_enabled(self, on):
+        patch = {"agent_enabled": "true" if on else "false"}
+        if on: patch["run_started_at"] = db.now_iso()
+        db.set_settings(patch)
+        db.log_activity("agent", "Agent started" if on else "Agent paused",
+                        "Background discovery is ON" if on else "Background discovery is paused")
+        if on: self.scan_async("agent started")
+
+    def _run_limit_exceeded(self, settings):
+        try: limit = int(settings.get("run_limit_minutes") or 0)
+        except Exception: limit = 0
+        started = (settings.get("run_started_at") or "").strip()
+        if limit <= 0 or not started: return False
+        try:
+            t0 = datetime.fromisoformat(started.replace("Z", "+00:00"))
+            return (datetime.now(timezone.utc) - t0).total_seconds() > limit * 60
+        except Exception:
+            return False
+
+    def _loop(self):
+        # Scan immediately on boot when enabled (fresh data every launch,
+        # not after waiting a full interval looking dead).
+        try:
+            if self.enabled():
+                self.scan_async("startup scan")
+        except Exception:
+            pass
+        waited = 0
+        while not self._stop.is_set():
+            try:
+                if self.enabled():
+                    settings = db.get_settings()
+                    if self._run_limit_exceeded(settings):
+                        self.set_enabled(False)
+                        db.log_activity("agent", "Agent auto-stopped (run limit reached)",
+                                        f"Ran for {settings.get('run_limit_minutes')} minutes as configured — start it again anytime.")
+                        notify.push("agent", "Agent auto-stopped (run limit)",
+                                    f"It ran {settings.get('run_limit_minutes')} minutes as configured.", "overview")
+                        waited = 0
+                        continue
+                    interval = max(60, int(settings.get("agent_interval") or 300))
+                    self._stop.wait(10); waited += 10
+                    if waited >= interval:
+                        waited = 0
+                        if self.enabled() and not self._stop.is_set():
+                            self.scan_async("scheduled")
+                else:
+                    waited = 0
+                    self._stop.wait(3)
+            except Exception:
+                self._stop.wait(5)
+
+    def scan_async(self, why="manual"):
+        t = threading.Thread(target=self.scan_once, args=(why,), daemon=True)
+        t.start()
+        return t
+
+    # -- one scan cycle: pipelined bucket --------------------------------------
+    # Fetchers fill the bucket while Matching/Generation workers convert jobs
+    # to applications and the Email Agent sends approved ones — all at once,
+    # like a bucket being filled as it's emptied.
+    def scan_once(self, why="manual"):
+        if not self._scan_lock.acquire(blocking=False):
+            return {"ok": False, "detail": "scan already running"}
+        self.scanning = True
+        with self._pipe_lock:
+            self.pipeline = self._fresh_pipeline(); self.pipeline["active"] = True
+        run_id = db.new_id(); started = db.now_iso()
+        db.execute("INSERT INTO agent_runs(id,started_at,status) VALUES(?,?,?)", (run_id, started, "running"))
+        job_q = queue.Queue()
+        try:
+            if places.cache_stale(): places.refresh_async()
+            settings = db.get_settings(); profile = db.get_profile()
+            names = [s for s in (settings.get("sources") or "").split(",") if s.strip()]
+            # --- conversion workers (match -> maybe prepare/approve) ---
+            def worker():
+                while True:
+                    item = job_q.get()
+                    try:
+                        if item is None: return
+                        jid, count_new = item
+                        if count_new: self._pipe_inc("new_jobs")
+                        # duplicate application guard (incl. cross-site same listing)
+                        if db.row("SELECT id FROM applications WHERE job_id=?", (jid,)):
+                            self._pipe_inc("duplicates_skipped"); self._pipe_inc("scored"); continue
+                        res = self._score_and_maybe_apply(jid, profile, settings)
+                        self._pipe_inc("scored")
+                        app = (res or {}).get("_app") if res else None
+                        if app:
+                            self._pipe_inc("applications_created")
+                            if app.get("method") == "manual": self._pipe_inc("handoffs")
+                            if res.get("_auto_approved"): self._pipe_inc("auto_approved")
+                            if res.get("_queued_send"): self.enqueue_send(app["id"])
+                    except Exception as e:
+                        with self._pipe_lock: self.pipeline["errors"].append(f"worker: {type(e).__name__}: {e}")
+                    finally:
+                        with self._pipe_lock: self.pipeline["in_bucket"] = max(0, self.pipeline["in_bucket"] - 1)
+                        job_q.task_done()
+            workers = [threading.Thread(target=worker, daemon=True, name=f"convert-{i}") for i in range(2)]
+            for w in workers: w.start()
+            # --- producers: one fetch thread per source, streaming into the bucket ---
+            def produce(name):
+                try:
+                    fn = discovery.FETCHERS.get(name.strip().lower())
+                    if not fn: return
+                    for j in fn()[:120]:
+                        if not (j.get("title") or "").strip(): continue
+                        jid, is_new = db.upsert_job(j)
+                        self._pipe_inc("fetched")
+                        if not is_new and db.row("SELECT id FROM applications WHERE job_id=?", (jid,)):
+                            # fetched listing already applied to (cross-site dup) — still score-check below
+                            pass
+                        with self._pipe_lock: self.pipeline["in_bucket"] += 1
+                        job_q.put((jid, is_new))
+                except Exception as e:
+                    with self._pipe_lock: self.pipeline["errors"].append(f"{name}: {type(e).__name__}: {e}")
+            producers = [threading.Thread(target=produce, args=(n,), daemon=True, name=f"fetch-{n}") for n in names]
+            for t in producers: t.start()
+            for t in producers: t.join()
+            for _ in workers: job_q.put(None)
+            for w in workers: w.join()
+            job_q.join()
+            # drain the Email Agent queue for this scan's auto-approved sends
+            if not (self._send_thread and self._send_thread.is_alive()):
+                self._send_thread = threading.Thread(target=self._send_loop, daemon=True, name="jobpilot-email-agent")
+                self._send_thread.start()
+            try: self._send_q.join()
+            except Exception: pass
+            inbox_note = self._poll_inbox(settings)
+            self._followup_nudges()
+            snap = self.pipeline_snapshot()
+            detail = (f"{why}: {snap['fetched']} fetched into bucket, {snap['scored']} scored, "
+                      f"{snap['applications_created']} converted to applications "
+                      f"({snap['auto_approved']} auto-approved, {snap['sent']} sent, {snap['send_failed']} send-failed), "
+                      f"{snap['handoffs']} handoffs, {snap['duplicates_skipped']} duplicates skipped"
+                      + (f"; errors: {'; '.join(snap['errors'][:3])}" if snap["errors"] else "") + inbox_note)
+            self.last_result = detail; self.last_scan_at = db.now_iso()
+            db.execute("UPDATE agent_runs SET finished_at=?,status=?,detail=?,jobs_found=?,jobs_new=? WHERE id=?",
+                       (db.now_iso(), "done", detail, snap["fetched"], snap["new_jobs"], run_id))
+            db.log_activity("scan", "Discovery Agent: pipeline scan complete", detail)
+            if snap["applications_created"] > 0 or snap["sent"] > 0:
+                notify.push("scan",
+                            f"Scan complete — {snap['applications_created']} application(s) ready to review",
+                            f"{snap['sent']} sent · {snap['auto_approved']} auto-approved · {snap['duplicates_skipped']} duplicates skipped",
+                            "applications")
+            return {"ok": True, "detail": detail, "found": snap["fetched"], "new": snap["new_jobs"],
+                    "errors": snap["errors"], "pipeline": snap}
+        except Exception as e:
+            detail = f"{type(e).__name__}: {e}"
+            self.last_result = detail
+            db.execute("UPDATE agent_runs SET finished_at=?,status=?,detail=? WHERE id=?",
+                       (db.now_iso(), "failed", detail, run_id))
+            db.log_activity("scan", "Scan failed", detail)
+            return {"ok": False, "detail": detail}
+        finally:
+            with self._pipe_lock: self.pipeline["active"] = False
+            self.scanning = False
+            self._scan_lock.release()
+
+    # -- matching + policy ------------------------------------------------------
+    def _score_and_maybe_apply(self, job_id, profile, settings, dry_extra=False):
+        job = db.row("SELECT * FROM jobs WHERE id=?", (job_id,))
+        if not job: return None
+        res = score_job(profile, job)
+        db.execute("""INSERT INTO matches(id,job_id,score,band,explanation,missing,recommendation,created_at,scope)
+          VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET score=excluded.score,band=excluded.band,
+          explanation=excluded.explanation,missing=excluded.missing,recommendation=excluded.recommendation,
+          created_at=excluded.created_at,scope=excluded.scope""",
+          (db.new_id(), job_id, res["score"], res["band"], json.dumps(res["explanation"]),
+           json.dumps(res["missing"]), res["recommendation"], db.now_iso(), res.get("scope", "unknown")))
+        mode = settings.get("automation_mode") or profile.get("automation_mode") or "hybrid"
+        threshold = int(settings.get("match_threshold") or profile.get("match_threshold") or 70)
+        existing = db.row("SELECT id FROM applications WHERE job_id=?", (job_id,))
+        if existing: return res
+        # Approval policy:
+        #  approval = never self-approve; drafts wait for the user's Approve button
+        #  hybrid   = auto-approve (+queue send) at 85+ eligible
+        #  auto     = auto-approve (+queue send) at your threshold when eligible
+        eligible = res["recommendation"] == "eligible"
+        auto_approve = bool(eligible and (
+            (mode == "hybrid" and res["score"] >= max(threshold, 85)) or
+            (mode == "auto" and res["score"] >= threshold)))
+        if mode in ("hybrid", "auto") and eligible and res["score"] >= threshold:
+            app = prepare_application(job_id, db.get_profile(), auto_approve=auto_approve)
+            if app:
+                res["_app"] = app
+                res["_auto_approved"] = auto_approve
+                if app.get("method") == "email" and auto_approve:
+                    res["_queued_send"] = True
+                    self.enqueue_send(app["id"])
+                db.log_activity("apply",
+                                f"{'Auto-approved + queued to send' if auto_approve else 'Auto-prepared'}: {job.get('title','')} at {job.get('company','')}",
+                                f"Score {res['score']} ({res['band']}) · mode {mode} · {app.get('status')}")
+        return res
+
+    def rescore_all(self):
+        profile = db.get_profile(); settings = db.get_settings()
+        for j in db.rows("SELECT id FROM jobs"):
+            self._score_and_maybe_apply(j["id"], profile, settings)
+        db.log_activity("match", "Matching Agent: jobs rescored", "Match scores refreshed from your current profile (SQLite matches table)")
+
+    # -- inbox / follow-ups -------------------------------------------------------
+    def _poll_inbox(self, settings):
+        if not mailer.gmail_connected(settings) and not (
+                settings.get("imap_host") and settings.get("imap_user") and settings.get("imap_pass")):
+            return ""
+        try:
+            msgs = mailer.poll_imap(settings)
+        except Exception as e:
+            db.log_activity("inbox", "Inbox check failed", f"{type(e).__name__}: {e}")
+            return "; inbox failed"
+        added = 0
+        for m in msgs:
+            if db.row("SELECT id FROM messages WHERE external_id=?", (m["external_id"],)): continue
+            app_id = self._match_message(m)
+            cat = mailer.classify(m.get("subject",""), m.get("excerpt",""))
+            if cat == "Other":  # Inbox Agent: AI classification when configured
+                ai_cat = llm.classify(settings, m.get("subject",""), m.get("excerpt",""))
+                if ai_cat: cat = ai_cat
+            db.execute("""INSERT INTO messages(id,application_id,external_id,sender,subject,excerpt,category,received_at,created_at)
+              VALUES(?,?,?,?,?,?,?,?,?)""",
+              (db.new_id(), app_id, m["external_id"], m["sender"], m["subject"], m["excerpt"], cat, m["received_at"], db.now_iso()))
+            added += 1
+            if cat in ("Interview", "Offer", "Assessment"):
+                db.log_activity("inbox", f"{cat} detected", m["subject"])
+                notify.push("inbox", f"{cat} detected", m["subject"], "inbox")
+            if app_id and cat not in ("Other",):
+                db.execute("UPDATE applications SET status=?,updated_at=? WHERE id=?",
+                           ({"Interview":"Interview","Assessment":"Assessment requested","Offer":"Offer received",
+                             "Rejected":"Rejected","Acknowledgement":"Acknowledged"}.get(cat, "Submitted"), db.now_iso(), app_id))
+                db.add_event(app_id, cat, m["subject"])
+        return f"; inbox: {added} new" if added else "; inbox checked"
+
+    def _match_message(self, m):
+        subj = (m.get("subject","") + " " + m.get("sender","")).lower()
+        for a in db.rows("SELECT a.id, j.title, j.company FROM applications a JOIN jobs j ON j.id=a.job_id"):
+            comp = (a.get("company") or "").lower(); title = (a.get("title") or "").lower()
+            if (comp and comp in subj) or (title and title in subj):
+                return a["id"]
+        return ""
+
+    def _followup_nudges(self):
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
+        for a in db.rows("""SELECT a.id, a.status, a.submitted_at, j.title, j.company FROM applications a
+                             JOIN jobs j ON j.id=a.job_id WHERE a.status='Submitted'
+                             AND a.submitted_at<>'' AND a.submitted_at<? AND (a.followup_notified IS NULL OR a.followup_notified='')""", (cutoff,)):
+            db.execute("UPDATE applications SET followup_notified=?,status='Follow-up due',updated_at=? WHERE id=?",
+                       (db.now_iso(), db.now_iso(), a["id"]))
+            db.add_event(a["id"], "Follow-up due", "Submitted 7+ days ago with no linked employer reply")
+            db.log_activity("followup", f"Follow-up due: {a.get('title','')}", f"{a.get('company','')} — no reply yet")
+
+
+# ---------------------------------------------------------------------------
+def _cv_attachments():
+    doc = db.row("SELECT id,filename,storage_path FROM documents WHERE category='CV / Resume' ORDER BY created_at DESC LIMIT 1")
+    if not doc:
+        doc = db.row("SELECT id,filename,storage_path FROM documents ORDER BY created_at DESC LIMIT 1")
+    if not doc: return [], []
+    p = Path(doc["storage_path"])
+    if not p.exists(): return [], []
+    return [(doc["filename"], p.read_bytes())], [doc["filename"]]
+
+def _prepare_application_impl(job_id, profile, auto_approve=False):
+    """Create draft application (or handoff). Returns application row or None.
+    Duplicate-safe: one application per job (also across cross-site dup jobs,
+    which resolve to the same job row). Email jobs -> Prepared when the agent
+    auto-approves them, else Awaiting approval for the user's Approve button.
+    Form jobs -> Manual handoff."""
+    job = db.row("SELECT * FROM jobs WHERE id=?", (job_id,))
+    if not job: return None
+    existing = db.row("SELECT * FROM applications WHERE job_id=?", (job_id,))
+    if existing: return existing  # idempotent: no duplicate drafts/handoffs/events
+    settings = db.get_settings()
+    att_bytes, att_names = _cv_attachments()
+    email = (job.get("apply_email") or "").strip()
+    has_url = bool((job.get("url") or "").strip())
+    if email:
+        gen = _generate_smart(settings, profile, job, att_names)
+        aid = db.new_id(); ts = db.now_iso()
+        db.execute("""INSERT OR IGNORE INTO applications(id,job_id,status,method,recipient,subject,body,
+          cover_letter,attachments,prepared_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+          (aid, job_id, "Prepared" if auto_approve else "Awaiting approval", "email", email, gen["subject"], gen["body"],
+           gen["cover_letter"], json.dumps(att_names), ts, ts, ts))
+        app = db.row("SELECT * FROM applications WHERE job_id=?", (job_id,))
+        db.add_event(app["id"], "Prepared",
+                     f"Draft prepared for {email} · attachments: {', '.join(att_names) or 'none'}"
+                     + (" · AUTO-APPROVED by agent (approval policy)" if auto_approve else " · awaiting your approval"))
+        # artifact file (cover letter + email draft)
+        art = db.GENERATED_DIR / f"{app['id']}.txt"
+        art.write_text(f"Subject: {gen['subject']}\nTo: {email}\n\n{gen['body']}\n\n--- COVER LETTER ---\n{gen['cover_letter']}", encoding="utf-8")
+        db.execute("UPDATE applications SET artifact_path=? WHERE id=?", (str(art), app["id"]))
+        return app
+    # Online form / no explicit email -> manual handoff (never claim submitted)
+    aid = db.new_id(); ts = db.now_iso()
+    # Manual form text: no "Attached:" line — the user uploads files in the portal.
+    gen = _generate_smart(settings, profile, job, [])
+    db.execute("""INSERT OR IGNORE INTO applications(id,job_id,status,method,recipient,subject,body,
+      cover_letter,attachments,prepared_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+      (aid, job_id, "Manual action required", "manual", "", gen["subject"], gen["body"],
+       gen["cover_letter"], json.dumps(att_names), ts, ts, ts))
+    app = db.row("SELECT * FROM applications WHERE job_id=?", (job_id,))
+    if not app: return None
+    reason = "No employer-published application email in the listing — complete the online form yourself" if has_url \
+        else "No application email or URL in the listing — verify the source before applying"
+    db.execute("""INSERT INTO handoffs(id,job_id,application_id,url,reason,remaining,status,deadline,created_at)
+      VALUES(?,?,?,?,?,?,?,?,?)""",
+      (db.new_id(), job_id, app["id"], job.get("url",""), reason,
+       "Open the link, complete the form, upload your CV (" + (", ".join(att_names) or "upload from Career Vault") + "), then mark this handoff complete.",
+       "pending", job.get("closing_at",""), ts))
+    db.add_event(app["id"], "Manual handoff created", reason)
+    db.log_activity("handoff", f"Manual handoff: {job.get('title','')}", f"{job.get('company','')} — {reason}")
+    return app
+
+def prepare_application(job_id, profile, auto_approve=False):
+    """Thread-safe public entry (pipeline workers call concurrently)."""
+    with _PREPARE_LOCK:
+        return _prepare_application_impl(job_id, profile, auto_approve=auto_approve)
+
+def submit_application(app_id, settings=None, profile=None):
+    """Email setup is MANDATORY for sending: without complete SMTP settings
+    the send is refused (logged) and the draft stays unsent. Returns (ok, detail)."""
+    settings = settings or db.get_settings()
+    profile = profile or db.get_profile()
+    app = db.row("SELECT * FROM applications WHERE id=?", (app_id,))
+    if not app: return False, "application not found"
+    if app["status"] == "Submitted" or app.get("submitted_at"):
+        return False, "already submitted — duplicate send blocked"
+    if app.get("method") != "email" or not app.get("recipient"):
+        return False, "no verified email recipient — this application needs the manual handoff flow"
+    # Approval gate: nothing sends before approval (manual or auto-approved).
+    if app["status"] == "Awaiting approval":
+        db.add_event(app_id, "Send blocked — approval required", "Approve this draft first (or let the agent auto-approve in Hybrid/Auto mode).")
+        return False, "approval-required"
+    if app["status"] != "Prepared":
+        return False, f"not approved/prepared (status: {app['status']})"
+    # re-read current attachments (CV may have changed)
+    att_bytes, att_names = _cv_attachments()
+    missing = mailer.smtp_missing(settings)
+    if missing:
+        db.add_event(app_id, "Send blocked — email setup required",
+                     "Missing: " + ", ".join(missing) + ". Configure email in Settings to send.")
+        db.log_activity("email", "Send blocked: email setup incomplete",
+                        f"Missing {', '.join(missing)} — application NOT sent")
+        return False, "smtp-not-configured"
+    try:
+        ref = mailer.send_email(settings, profile, app, att_bytes)
+    except Exception as e:
+        db.add_event(app_id, "Send failed", f"{type(e).__name__}: {e}")
+        db.log_activity("email", "Application send failed", f"{app.get('subject','')} — {e}")
+        return False, f"{type(e).__name__}: {e}"
+    ts = db.now_iso()
+    db.execute("UPDATE applications SET status='Submitted',provider_ref=?,submitted_at=?,updated_at=?,attachments=? WHERE id=?",
+               (ref, ts, ts, json.dumps(att_names), app_id))
+    db.add_event(app_id, "Submitted by email", f"To {app['recipient']} · ref {ref} · attachments: {', '.join(att_names) or 'none'}")
+    db.log_activity("email", "Application sent", f"{app.get('subject','')} → {app['recipient']}")
+    notify.push("email", "Application sent ✓", f"{app.get('subject','')} → {app['recipient']}", "applications")
+    return True, "sent"
+
+AGENT = Agent()

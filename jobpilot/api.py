@@ -1,0 +1,772 @@
+"""HTTP API + static UI server. Stdlib only — binds 127.0.0.1, fast start."""
+import base64, json, mimetypes, re, threading, time, urllib.request as _urlreq
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+import secrets as _secrets
+from . import account as account_mod
+from . import blockers as blockers_mod
+from . import cloudflare as cf_mod
+from . import db, documents as docs_mod, formfill, llm, mailer, notify, places
+
+_SESSIONS = set()
+def _session_token(headers):
+    for part in (headers.get("Cookie") or "").split(";"):
+        kv = part.strip().split("=", 1)
+        if len(kv) == 2 and kv[0] == "jp_session": return kv[1]
+    return ""
+from .agent import AGENT, prepare_application, submit_application
+from .discovery import find_apply_email
+from .matching import score_job
+
+import sys as _sys
+_meipass = getattr(_sys, "_MEIPASS", None)
+STATIC = (Path(_meipass) / "static") if _meipass else (Path(__file__).resolve().parent.parent / "static")
+MAX_B64 = 22_000_000  # ~16 MB file
+
+def _json(obj):
+    return json.dumps(obj, ensure_ascii=False).encode("utf-8")
+
+def _pub_settings(s):
+    out = dict(s)
+    out["smtp_pass_set"] = bool(s.get("smtp_pass")); out["imap_pass_set"] = bool(s.get("imap_pass"))
+    out["ai_key_set"] = bool(s.get("ai_api_key"))
+    out["gmail_client_secret_set"] = bool(s.get("gmail_client_secret"))
+    out["gmail_connected"] = bool(s.get("gmail_refresh_token") and s.get("gmail_client_id"))
+    out["email_configured"] = mailer.smtp_ready(s)
+    out["email_missing"] = mailer.smtp_missing(s)
+    out["ai_configured"] = llm.configured(s)
+    out["ai_agents"] = {}
+    for a in llm.AGENTS:
+        pick = llm.pick_model(s, a)
+        out["ai_agents"][a] = {"configured": pick is not None,
+                               "model": pick["model"] if pick else "",
+                               "reason": llm.TASK_REASON.get(a, "")}
+    out["ai_models_pool"] = [{**e, "api_key": "", "api_key_set": bool(e.get("api_key"))}
+                             for e in llm.get_pool(s)]
+    out.pop("smtp_pass", None); out.pop("imap_pass", None); out.pop("ai_api_key", None)
+    out.pop("gmail_client_secret", None); out.pop("gmail_refresh_token", None)
+    return out
+
+def agent_status():
+    """Live orchestrator view for the status-icon panel: which specialist
+    agents exist, what engine each is delegated to, and what's running now."""
+    s = db.get_settings()
+    def ex(agent):
+        pick = llm.pick_model(s, agent)
+        if pick: return f"AI · {pick['model']} (auto: {llm.TASK_REASON.get(agent, 'best available')})"
+        return "Local rules (add a model in Settings)"
+    imap_on = bool(s.get("imap_host") and s.get("imap_user") and s.get("imap_pass"))
+    workers = [
+        {"name": "Discovery Agent", "task": "Fetch live jobs (Remotive/RemoteOK/Arbeitnow)", "engine": "Local + online APIs",
+         "status": "running" if AGENT.scanning else ("idle" if AGENT.enabled() else "paused")},
+        {"name": "Matching Agent", "task": "Score jobs vs your profile + Local/International scope", "engine": ex("matching"),
+         "status": "running" if AGENT.scanning else "idle"},
+        {"name": "Document Agent", "task": "Extract CV facts for your review", "engine": ex("document"), "status": "ready"},
+        {"name": "Generation Agent", "task": "Draft tailored emails & cover letters", "engine": ex("generation"), "status": "ready"},
+        {"name": "Email Agent", "task": "Send approved applications via SMTP", "engine": "SMTP" if mailer.smtp_ready(s) else "Locked — email setup required", "status": "ready" if mailer.smtp_ready(s) else "blocked"},
+        {"name": "Inbox Agent", "task": "Classify employer replies (IMAP)", "engine": (ex("inbox") if imap_on else ex("inbox") + " · IMAP not configured"),
+         "status": "running" if AGENT.scanning and imap_on else "ready"},
+        {"name": "Form Agent", "task": "Playwright-assisted form filling (user-triggered, never submits)", "engine": "Playwright/Chromium" if formfill.available() else "Not installed — see README", "status": "ready" if formfill.available() else "blocked"},
+        {"name": "Tracking Agent", "task": "Statuses, events, handoffs, follow-ups (SQLite)", "engine": "Local SQLite", "status": "ready"},
+    ]
+    try:
+        _cf = cf_mod.status()
+        workers.append({"name": "Cloudflare Tunnel", "task": "Secure public URL to this app",
+                        "engine": (_cf["public_url"] or "Quick tunnel available") if _cf["running"] else "Off",
+                        "status": "running" if _cf["running"] else "idle"})
+    except Exception:
+        pass
+    snap = AGENT.pipeline_snapshot()
+    running = []
+    if AGENT.scanning:
+        running = ["Discovery Agent: scanning live job sources…",
+                   "Matching Agent: scoring new jobs against your profile + scope…",
+                   f"Bucket pipeline: {snap['fetched']} fetched · {snap['applications_created']} converted to applications · "
+                   f"{snap['auto_approved']} auto-approved · {snap['sent']} sent · {snap['duplicates_skipped']} duplicates skipped · "
+                   f"{snap['bucket_depth']} in flight"]
+        if imap_on: running.append("Inbox Agent: checking for employer replies…")
+    last_run = db.row("SELECT * FROM agent_runs ORDER BY started_at DESC LIMIT 1") or {}
+    run_remaining = None
+    try:
+        _lim = int(s.get("run_limit_minutes") or 0)
+        if _lim > 0 and s.get("run_started_at"):
+            from datetime import datetime, timezone as _tz
+            _t0 = datetime.fromisoformat(s["run_started_at"].replace("Z", "+00:00"))
+            run_remaining = max(0, int(_lim * 60 - (datetime.now(_tz.utc) - _t0).total_seconds()))
+    except Exception: pass
+    return {"enabled": AGENT.enabled(), "scanning": AGENT.scanning,
+            "last_scan_at": AGENT.last_scan_at, "last_result": AGENT.last_result,
+            "run_limit_minutes": s.get("run_limit_minutes", "0"), "run_remaining_sec": run_remaining,
+            "mode": s.get("automation_mode"), "workers": workers, "running_tasks": running, "pipeline": snap,
+            "last_run": last_run,
+            "runs": db.rows("SELECT * FROM agent_runs ORDER BY started_at DESC LIMIT 8")}
+
+def dashboard():
+    prof = db.get_profile()
+    recent_order = ("COALESCE(m.score,-1) DESC, j.discovered_at DESC"
+                    if (prof.get("skills") or prof.get("full_name")) else "j.discovered_at DESC")
+    def n(q, a=()):
+        r = db.row(q, a); return list(r.values())[0] if r else 0
+    return {
+        "agent_enabled": AGENT.enabled(), "scanning": AGENT.scanning,
+        "email_configured": mailer.smtp_ready(db.get_settings()),
+        "email_missing": mailer.smtp_missing(db.get_settings()),
+        "ai_configured": llm.configured(db.get_settings()),
+        "cloud_ready": __import__("os").environ.get("JOBPILOT_HOST", "") == "0.0.0.0",
+        "last_scan_at": AGENT.last_scan_at, "last_result": AGENT.last_result,
+        "jobs_total": n("SELECT COUNT(*) FROM jobs"),
+        "jobs_today": n("SELECT COUNT(*) FROM jobs WHERE date(discovered_at)=date('now')"),
+        "strong_matches": n("SELECT COUNT(*) FROM matches WHERE score>=85"),
+        "good_matches": n("SELECT COUNT(*) FROM matches WHERE score>=70 AND score<85"),
+        "apps_total": n("SELECT COUNT(*) FROM applications"),
+        "apps_submitted": n("SELECT COUNT(*) FROM applications WHERE submitted_at<>''"),
+        "awaiting_approval": n("SELECT COUNT(*) FROM applications WHERE status='Awaiting approval'"),
+        "handoffs_pending": n("SELECT COUNT(*) FROM handoffs WHERE status='pending'"),
+        "responses": n("SELECT COUNT(*) FROM messages WHERE category<>'Other'"),
+        "interviews": n("SELECT COUNT(*) FROM applications WHERE status='Interview'"),
+        "offers": n("SELECT COUNT(*) FROM applications WHERE status='Offer received'"),
+        "followups_due": n("SELECT COUNT(*) FROM applications WHERE status='Follow-up due'"),
+        "documents": n("SELECT COUNT(*) FROM documents"),
+        "profile": db.get_profile(),
+        "settings": _pub_settings(db.get_settings()),
+        "activity": db.rows("SELECT * FROM activity ORDER BY created_at DESC LIMIT 12"),
+        "unread": n("SELECT COUNT(*) FROM activity WHERE is_read=0"),
+        "recent_jobs": db.rows(f"SELECT j.*, m.score, m.band, m.recommendation FROM jobs j LEFT JOIN matches m ON m.job_id=j.id ORDER BY {recent_order} LIMIT 6"),
+        "closing_soon": db.rows("SELECT * FROM jobs WHERE closing_at<>'' AND closing_at>=date('now') ORDER BY closing_at LIMIT 5"),
+    }
+
+def analytics():
+    def n(q, a=()):
+        r = db.row(q, a); return list(r.values())[0] if r else 0
+    submitted = n("SELECT COUNT(*) FROM applications WHERE submitted_at<>''")
+    return {
+        "jobs_discovered": n("SELECT COUNT(*) FROM jobs"),
+        "strong_matches": n("SELECT COUNT(*) FROM matches WHERE score>=85"),
+        "prepared": n("SELECT COUNT(*) FROM applications"),
+        "submitted": submitted,
+        "emails_sent": n("SELECT COUNT(*) FROM applications WHERE method='email' AND submitted_at<>''"),
+        "handoffs": n("SELECT COUNT(*) FROM handoffs"),
+        "handoffs_done": n("SELECT COUNT(*) FROM handoffs WHERE status='completed'"),
+        "responses": n("SELECT COUNT(*) FROM messages"),
+        "interviews": n("SELECT COUNT(*) FROM applications WHERE status='Interview'"),
+        "offers": n("SELECT COUNT(*) FROM applications WHERE status='Offer received'"),
+        "rejected": n("SELECT COUNT(*) FROM applications WHERE status='Rejected'"),
+        "by_status": db.rows("SELECT status, COUNT(*) c FROM applications GROUP BY status ORDER BY c DESC"),
+        "by_source": db.rows("SELECT source, COUNT(*) c FROM jobs GROUP BY source ORDER BY c DESC"),
+        "by_method": db.rows("SELECT method, COUNT(*) c FROM applications GROUP BY method"),
+        "conversion": round(100 * submitted / max(1, n("SELECT COUNT(*) FROM applications")), 1),
+    }
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+
+    # helpers -------------------------------------------------------------
+    def _send(self, code, body, ctype="application/json"):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _ok(self, obj, code=200): self._send(code, _json(obj))
+    def _err(self, msg, code=400): self._ok({"error": msg}, code)
+
+    def _body(self):
+        ln = int(self.headers.get("Content-Length") or 0)
+        if ln <= 0: return {}
+        raw = self.rfile.read(ln)
+        try: return json.loads(raw.decode("utf-8"))
+        except Exception: return {}
+
+    # routing ---------------------------------------------------------------
+    def _authed(self):
+        if not account_mod.locked(): return True
+        return _session_token(self.headers) in _SESSIONS
+
+    def _gate(self, path, method="GET"):
+        """True if the request may proceed (local sign-in lock)."""
+        if self._authed(): return True
+        if path in ("/", "/app.css", "/app.js", "/jobpilot-avatar.png", "/api/health", "/api/unlock", "/api/gmail/callback"): return True
+        return method == "GET" and path == "/api/account"
+
+    def _ok_session(self, obj):
+        """JSON response that also signs this browser in (used right after
+        setting/changing the account password so setup isn't locked out)."""
+        tok = _secrets.token_hex(24); _SESSIONS.add(tok)
+        payload = _json(obj)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Set-Cookie", f"jp_session={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000")
+        self.send_header("Content-Length", str(len(payload))); self.send_header("Cache-Control", "no-store")
+        self.end_headers(); self.wfile.write(payload)
+
+    def do_GET(self):
+        u = urlparse(self.path); path = u.path.rstrip("/") or "/"; q = parse_qs(u.query)
+        if not self._gate(path): return self._err("locked — sign in required", 401)
+        try: self._get(path, q)
+        except BrokenPipeError: pass
+        except Exception as e: self._err(f"{type(e).__name__}: {e}", 500)
+
+    def _csrf_ok(self):
+        # Mutating requests must carry our custom header (set by the app's
+        # own fetch). Cross-origin pages can't set it without a CORS
+        # preflight, which this server never approves — blocks localhost CSRF.
+        return self.headers.get("X-JobPilot") == "1"
+
+    def do_POST(self):
+        u = urlparse(self.path); path = u.path.rstrip("/") or "/"
+        if not self._gate(path, "POST"): return self._err("locked — sign in required", 401)
+        if not self._csrf_ok(): return self._err("forbidden — missing X-JobPilot header", 403)
+        try: self._post(path, self._body())
+        except BrokenPipeError: pass
+        except Exception as e: self._err(f"{type(e).__name__}: {e}", 500)
+
+    def do_PUT(self):
+        u = urlparse(self.path); path = u.path.rstrip("/") or "/"
+        if not self._gate(path, "PUT"): return self._err("locked — sign in required", 401)
+        if not self._csrf_ok(): return self._err("forbidden — missing X-JobPilot header", 403)
+        try: self._put(path, self._body())
+        except Exception as e: self._err(f"{type(e).__name__}: {e}", 500)
+
+    def do_DELETE(self):
+        u = urlparse(self.path); path = u.path.rstrip("/") or "/"
+        if not self._gate(path, "DELETE"): return self._err("locked — sign in required", 401)
+        if not self._csrf_ok(): return self._err("forbidden — missing X-JobPilot header", 403)
+        try: self._delete(path)
+        except Exception as e: self._err(f"{type(e).__name__}: {e}", 500)
+
+    # GET -------------------------------------------------------------------
+    def _get(self, path, q):
+        if path == "/api/gmail/callback":
+            # Google redirects here after consent (installed-app loopback flow).
+            code = (q.get("code", [""])[0] or ""); state = (q.get("state", [""])[0] or "")
+            s = db.get_settings()
+            page = lambda msg: self._send(200, f"<!DOCTYPE html><title>JobPilot Gmail</title><body style='font-family:system-ui;background:#0b1220;color:#e5edf9;display:grid;place-items:center;height:100vh;margin:0'><div style='text-align:center'><h2>{msg}</h2><p>You can close this tab and return to JobPilot.</p></div></body>".encode(), "text/html; charset=utf-8")
+            if not code or not state or state != (s.get("gmail_oauth_state") or ""):
+                return page("✕ Gmail connection failed (state mismatch) — try again from Settings")
+            try:
+                tok = mailer.gmail_exchange_code(s, code, s.get("gmail_oauth_redirect") or "")
+            except Exception as e:
+                return page(f"✕ Gmail token exchange failed: {type(e).__name__}")
+            if not tok.get("refresh_token"):
+                return page("✕ Google did not return a refresh token — revoke prior app access at myaccount.google.com/permissions and reconnect")
+            db.set_settings({"gmail_refresh_token": tok["refresh_token"], "gmail_oauth_state": ""})
+            db.log_activity("email", "Gmail connected (OAuth2)", "Sending/inbox now use XOAUTH2 with your refresh token")
+            return page("✓ Gmail connected to JobPilot")
+        if path == "/api/health":
+            return self._ok({"ok": True, "agent": AGENT.enabled(), "scanning": AGENT.scanning})
+        if path == "/api/account":
+            out = account_mod.public()
+            out["locked_now"] = account_mod.locked() and not self._authed()
+            return self._ok(out)
+        if path == "/api/account/avatar":
+            f = account_mod.avatar_file()
+            if not f: return self._err("no avatar", 404)
+            ctype = {".png":"image/png",".jpg":"image/jpeg",".jpeg":"image/jpeg",".webp":"image/webp",".gif":"image/gif"}.get(f.suffix.lower(), "application/octet-stream")
+            return self._send(200, f.read_bytes(), ctype)
+        if path == "/api/dashboard": return self._ok(dashboard())
+        if path == "/api/analytics": return self._ok(analytics())
+        if path == "/api/profile": return self._ok(db.get_profile())
+        if path == "/api/settings": return self._ok(_pub_settings(db.get_settings()))
+        if path == "/api/agent":
+            return self._ok(agent_status())
+        if path == "/api/places/countries":
+            rows = places.load_countries()
+            if not rows:
+                try: rows = places.refresh()
+                except Exception: rows = places.list_countries()
+            return self._ok({"source": "mledoze/countries open dataset (cached locally)" if places.load_countries() else "built-in fallback",
+                             "count": len(rows),
+                             "countries": [{"name": r.get("name"), "code2": r.get("code2",""), "code3": r.get("code3",""),
+                                            "capital": (r.get("capital") or [""])[0], "region": r.get("region","")} for r in rows]})
+        if path == "/api/activity":
+            return self._ok(db.rows("SELECT * FROM activity ORDER BY created_at DESC LIMIT 60"))
+        if path == "/api/blockers":
+            return self._ok(blockers_mod.compute())
+        if path == "/api/online":
+            # Same UA as the discovery fetchers (some job boards 403 default UAs)
+            last = ""
+            for _u in ("https://remoteok.com/api", "https://remotive.com/api/remote-jobs?limit=1"):
+                try:
+                    req = _urlreq.Request(_u, headers={"User-Agent": "JobPilotAI/1.0 (local app)"})
+                    with _urlreq.urlopen(req, timeout=8) as r:
+                        r.read(64)
+                    return self._ok({"online": True, "via": _u})
+                except Exception as e:
+                    last = f"{type(e).__name__}: {e}"
+            return self._ok({"online": False, "detail": last})
+        if path == "/api/cloud/status":
+            return self._ok(cf_mod.status())
+        if path == "/api/documents":
+            return self._ok(db.rows("""SELECT id,filename,category,mime,size,extraction_status,verified,issuer,
+                issue_date,expiry_date,created_at,substr(extracted_text,1,240) AS excerpt FROM documents ORDER BY created_at DESC"""))
+        if path == "/api/jobs":
+            search = (q.get("search", [""])[0] or "").lower(); band = q.get("band", [""])[0]
+            source = q.get("source", [""])[0]; only_strong = q.get("strong", [""])[0] == "1"
+            scope_f = q.get("scope", [""])[0]
+            sql = """SELECT j.id,j.title,j.company,j.location,j.arrangement,j.salary,j.url,j.apply_email,j.source,
+              j.published_at,j.closing_at,j.discovered_at,j.status,substr(j.description,1,400) AS excerpt,
+              m.score,m.band,m.recommendation,m.scope,
+              (SELECT status FROM applications a WHERE a.job_id=j.id) AS app_status
+              FROM jobs j LEFT JOIN matches m ON m.job_id=j.id WHERE 1=1"""
+            args = []
+            if search:
+                sql += " AND (lower(j.title) LIKE ? OR lower(j.company) LIKE ? OR lower(j.description) LIKE ?)"; args += [f"%{search}"]*3
+            if band: sql += " AND m.band=?"; args.append(band)
+            if source: sql += " AND j.source=?"; args.append(source)
+            if only_strong: sql += " AND m.score>=85"
+            if scope_f in ("local", "international"):
+                sql += " AND (m.scope=? OR m.scope IN ('worldwide','unknown'))"; args.append(scope_f)
+            elif scope_f == "worldwide":
+                sql += " AND m.scope='worldwide'"
+            sql += " ORDER BY COALESCE(m.score,-1) DESC, j.discovered_at DESC LIMIT 300"
+            return self._ok(db.rows(sql, args))
+        m = re.match(r"^/api/jobs/([\w-]+)$", path)
+        if m:
+            job = db.row("SELECT * FROM jobs WHERE id=?", (m.group(1),))
+            if not job: return self._err("job not found", 404)
+            job["match"] = db.row("SELECT * FROM matches WHERE job_id=?", (job["id"],))
+            job["application"] = db.row("SELECT * FROM applications WHERE job_id=?", (job["id"],))
+            return self._ok(job)
+        m = re.match(r"^/api/documents/([\w-]+)$", path)
+        if m:
+            d = db.row("SELECT * FROM documents WHERE id=?", (m.group(1),))
+            return self._ok(d) if d else self._err("not found", 404)
+        if path == "/api/applications":
+            status = q.get("status", [""])[0]
+            sql = """SELECT a.*, j.title, j.company, j.url AS job_url, j.source, m.score
+                     FROM applications a JOIN jobs j ON j.id=a.job_id LEFT JOIN matches m ON m.job_id=j.id WHERE 1=1"""
+            args = []
+            if status: sql += " AND a.status=?"; args.append(status)
+            return self._ok(db.rows(sql + " ORDER BY a.updated_at DESC LIMIT 300", args))
+        m = re.match(r"^/api/applications/([\w-]+)$", path)
+        if m:
+            a = db.row("""SELECT a.*, j.title, j.company, j.url AS job_url, j.source, j.description AS job_desc, m.score
+                          FROM applications a JOIN jobs j ON j.id=a.job_id LEFT JOIN matches m ON m.job_id=j.id WHERE a.id=?""", (m.group(1),))
+            if not a: return self._err("not found", 404)
+            a["events"] = db.rows("SELECT * FROM app_events WHERE application_id=? ORDER BY created_at", (a["id"],))
+            a["messages"] = db.rows("SELECT * FROM messages WHERE application_id=? ORDER BY created_at", (a["id"],))
+            return self._ok(a)
+        m = re.match(r"^/api/applications/([\w-]+)/eml$", path)
+        if m:
+            a = db.row("SELECT * FROM applications WHERE id=?", (m.group(1),))
+            if not a: return self._err("not found", 404)
+            if a.get("method") != "email":
+                return self._err("this application has no email draft (manual handoff)", 400)
+            if not mailer.smtp_ready(db.get_settings()):
+                return self._err("email setup is required before sending — configure SMTP in Settings (missing: "
+                                 + ", ".join(mailer.smtp_missing(db.get_settings())) + ")", 400)
+            att = []
+            for fn in json.loads(a.get("attachments") or "[]"):
+                d = db.row("SELECT storage_path FROM documents WHERE filename=? ORDER BY created_at DESC LIMIT 1", (fn,))
+                if d and Path(d["storage_path"]).exists(): att.append((fn, Path(d["storage_path"]).read_bytes()))
+            data = mailer.eml_bytes(db.get_settings(), db.get_profile(), a, att)
+            self.send_response(200)
+            self.send_header("Content-Type", "message/rfc822")
+            self.send_header("Content-Disposition", f'attachment; filename="application-{a["id"][:8]}.eml"')
+            self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+            return
+        if path == "/api/handoffs":
+            return self._ok(db.rows("""SELECT h.*, j.title, j.company, j.closing_at AS job_deadline
+                FROM handoffs h LEFT JOIN jobs j ON j.id=h.job_id ORDER BY h.created_at DESC"""))
+        if path == "/api/messages":
+            return self._ok(db.rows("""SELECT m.*, j.title AS job_title, j.company AS job_company
+                FROM messages m LEFT JOIN applications a ON a.id=m.application_id
+                LEFT JOIN jobs j ON j.id=a.job_id ORDER BY m.created_at DESC LIMIT 200"""))
+        if path == "/api/export":
+            data = {"exported_at": db.now_iso(), "profile": db.get_profile(),
+                    "documents": db.rows("SELECT id,filename,category,size,extraction_status,created_at FROM documents"),
+                    "jobs": db.rows("SELECT id,title,company,url,source,discovered_at FROM jobs"),
+                    "applications": db.rows("SELECT * FROM applications"),
+                    "messages": db.rows("SELECT * FROM messages"),
+                    "activity": db.rows("SELECT * FROM activity ORDER BY created_at DESC LIMIT 200")}
+            return self._ok(data)
+        # static (only files directly inside static/, no traversal)
+        name = "index.html" if path == "/" else path.lstrip("/")
+        if "/" in name or "\\" in name or ".." in name:
+            return self._err("not found", 404)
+        f = STATIC / name
+        if f.is_file():
+            ctype = mimetypes.guess_type(f.name)[0] or "application/octet-stream"
+            if f.suffix == ".html": ctype = "text/html; charset=utf-8"
+            elif f.suffix == ".css": ctype = "text/css; charset=utf-8"
+            elif f.suffix == ".js": ctype = "application/javascript; charset=utf-8"
+            return self._send(200, f.read_bytes(), ctype)
+        return self._err("not found", 404)
+
+    # POST --------------------------------------------------------------------
+    def _post(self, path, body):
+        if path == "/api/profile":
+            p = db.update_profile(body or {})
+            db.log_activity("profile", "Profile saved", "Career profile updated")
+            return self._ok(p)
+        if path == "/api/settings":
+            patch = {k: v for k, v in (body or {}).items() if v not in (None, "") or k in ("smtp_host","imap_host")}
+            # empty string clears a field when explicitly sent as ""
+            for k in ("smtp_host","smtp_user","smtp_from","imap_host","imap_user"):
+                if k in (body or {}): patch[k] = body[k]
+            if (body or {}).get("clear_smtp_pass"): patch["smtp_pass"] = ""
+            if (body or {}).get("clear_ai_key"): patch["ai_api_key"] = ""
+            if (body or {}).get("clear_imap_pass"): patch["imap_pass"] = ""
+            # model pool: blank api_key per entry means "keep the saved key for this id"
+            if "ai_models_pool" in patch:
+                try:
+                    new_pool = json.loads(patch["ai_models_pool"])
+                    old_by_id = {e["id"]: e for e in llm.get_pool(db.get_settings())}
+                    if isinstance(new_pool, list):
+                        for e in new_pool:
+                            if isinstance(e, dict) and not e.get("api_key") and e.get("id") in old_by_id:
+                                e["api_key"] = old_by_id[e["id"]]["api_key"]
+                        patch["ai_models_pool"] = json.dumps(new_pool)
+                except Exception:
+                    patch.pop("ai_models_pool", None)
+            s = db.set_settings(patch)
+            # keep profile mode/threshold in sync
+            if "automation_mode" in patch or "match_threshold" in patch:
+                db.update_profile({"automation_mode": s.get("automation_mode","hybrid"),
+                                   "match_threshold": s.get("match_threshold",70)})
+            return self._ok(_pub_settings(s))
+        if path == "/api/agent/start":
+            AGENT.set_enabled(True); AGENT.scan_async("started")
+            return self._ok({"enabled": True})
+        if path == "/api/agent/pause":
+            AGENT.set_enabled(False); return self._ok({"enabled": False})
+        if path == "/api/agent/scan-now":
+            AGENT.scan_async("manual scan now"); return self._ok({"scanning": True})
+        if path == "/api/agent/rescore":
+            AGENT.rescore_all(); return self._ok({"ok": True})
+        if path == "/api/activity/read":
+            db.execute("UPDATE activity SET is_read=1"); return self._ok({"ok": True})
+        m = re.match(r"^/api/documents/([\w-]+)/reparse$", path)
+        if m:
+            doc = db.row("SELECT * FROM documents WHERE id=?", (m.group(1),))
+            if not doc: return self._err("document not found", 404)
+            text = doc.get("extracted_text") or ""
+            if not text.strip():
+                # Re-run extraction on the stored original (now OCR-capable).
+                try:
+                    raw = Path(doc["storage_path"]).read_bytes() if doc.get("storage_path") else b""
+                except Exception:
+                    raw = b""
+                if raw:
+                    text, status = docs_mod.extract(doc.get("filename", ""), raw)
+                    if text.strip():
+                        db.execute("UPDATE documents SET extracted_text=?,extraction_status=? WHERE id=?",
+                                   (text, status, doc["id"]))
+                if not text.strip():
+                    return self._err("no extracted text in this document (scanned/image files need OCR) — upload a text-based PDF/DOCX/TXT CV, or install Tesseract OCR + pytesseract and re-parse")
+            suggestion = docs_mod.suggest_profile_fields(text)
+            ai_used = False
+            settings = db.get_settings()
+            if llm.configured_for(settings, "document"):
+                ai_sug = llm.extract_profile(settings, text)
+                if ai_sug:
+                    suggestion = {**suggestion, **ai_sug}; ai_used = True
+            db.log_activity("document", f"Document Agent re-parsed: {doc.get('filename','')}",
+                            ("AI-enhanced" if ai_used else "Built-in parser") + f" · {len(suggestion)} field(s) suggested for review")
+            return self._ok({"suggested_profile": suggestion, "ai_used": ai_used, "category": doc.get("category","")})
+        if path == "/api/documents":
+            return self._upload(body or {})
+        if path == "/api/jobs/scan":
+            AGENT.scan_async("manual"); return self._ok({"scanning": True})
+        if path == "/api/jobs/manual":
+            job = {"title": body.get("title",""), "company": body.get("company",""),
+                   "description": body.get("description",""), "requirements": body.get("requirements",""),
+                   "location": body.get("location",""), "arrangement": body.get("arrangement",""),
+                   "salary": body.get("salary",""), "url": body.get("url",""),
+                   "apply_email": body.get("apply_email","") or find_apply_email(body.get("description","")),
+                   "source": "Added by you", "published_at": "", "closing_at": body.get("closing_at","")}
+            if not job["title"].strip(): return self._err("job title is required")
+            jid, is_new = db.upsert_job(job)
+            res = score_job(db.get_profile(), db.row("SELECT * FROM jobs WHERE id=?", (jid,)))
+            AGENT._score_and_maybe_apply(jid, db.get_profile(), db.get_settings())
+            return self._ok({"id": jid, "is_new": is_new, "match": res}, 201)
+        m = re.match(r"^/api/jobs/([\w-]+)/prepare$", path)
+        if m:
+            app = prepare_application(m.group(1), db.get_profile())
+            if not app: return self._err("could not prepare (job not found or duplicate)", 404)
+            return self._ok(app, 201)
+        m = re.match(r"^/api/jobs/([\w-]+)/match$", path)
+        if m:
+            AGENT._score_and_maybe_apply(m.group(1), db.get_profile(), db.get_settings())
+            return self._ok(db.row("SELECT * FROM matches WHERE job_id=?", (m.group(1),)))
+        m = re.match(r"^/api/applications/([\w-]+)/(approve|submit|status)$", path)
+        if m:
+            aid, action = m.group(1), m.group(2)
+            app = db.row("SELECT * FROM applications WHERE id=?", (aid,))
+            if not app: return self._err("not found", 404)
+            if action == "approve":
+                if app["status"] == "Awaiting approval":
+                    db.execute("UPDATE applications SET status='Prepared',updated_at=? WHERE id=?", (db.now_iso(), aid))
+                    db.add_event(aid, "Approved", "Approved by user — ready to send")
+                return self._ok(db.row("SELECT * FROM applications WHERE id=?", (aid,)))
+            if action == "submit":
+                ok, detail = submit_application(aid)
+                return self._ok({"ok": ok, "detail": detail, "application": db.row("SELECT * FROM applications WHERE id=?", (aid,))})
+            # status
+            st = (body or {}).get("status", "")
+            allowed = ["Prepared","Awaiting approval","Submitted","Manual action required","Follow-up due",
+                       "Interview","Assessment requested","Rejected","Offer received","Accepted","Declined","Withdrawn","Failed / expired"]
+            if st not in allowed: return self._err("invalid status")
+            db.execute("UPDATE applications SET status=?,updated_at=? WHERE id=?", (st, db.now_iso(), aid))
+            db.add_event(aid, f"Status → {st}", (body or {}).get("note",""))
+            return self._ok(db.row("SELECT * FROM applications WHERE id=?", (aid,)))
+        m = re.match(r"^/api/handoffs/([\w-]+)/assist$", path)
+        if m:
+            h = db.row("SELECT * FROM handoffs WHERE id=?", (m.group(1),))
+            if not h: return self._err("handoff not found", 404)
+            if h.get("status") != "pending": return self._err("this handoff is already closed")
+            job = db.row("SELECT * FROM jobs WHERE id=?", (h.get("job_id"),))
+            if not job: return self._err("job not found", 404)
+            app = db.row("SELECT * FROM applications WHERE id=?", (h.get("application_id"),)) if h.get("application_id") else None
+            cv_doc = db.row("SELECT storage_path FROM documents WHERE category='CV / Resume' ORDER BY created_at DESC LIMIT 1") \
+                or db.row("SELECT storage_path FROM documents ORDER BY created_at DESC LIMIT 1")
+            cv_path = cv_doc["storage_path"] if cv_doc and cv_doc.get("storage_path") else None
+            started, detail = formfill.start_assist(job, app or {}, db.get_profile(), cv_path, h["id"])
+            if not started: return self._err(detail)
+            db.log_activity("handoff", f"Assisted form opening: {job.get('title','')}", detail)
+            return self._ok({"ok": True, "detail": detail})
+        m = re.match(r"^/api/handoffs/([\w-]+)/(complete|skip)$", path)
+        if m:
+            hid, action = m.group(1), m.group(2)
+            h = db.row("SELECT * FROM handoffs WHERE id=?", (hid,))
+            if not h: return self._err("not found", 404)
+            st = "completed" if action == "complete" else "skipped"
+            db.execute("UPDATE handoffs SET status=? WHERE id=?", (st, hid))
+            if h.get("application_id"):
+                if action == "complete":
+                    db.execute("UPDATE applications SET status='Submitted',submitted_at=?,updated_at=? WHERE id=?",
+                               (db.now_iso(), db.now_iso(), h["application_id"]))
+                    db.add_event(h["application_id"], "Handoff completed by user", "User confirmed manual submission")
+                else:
+                    db.execute("UPDATE applications SET status='Withdrawn',updated_at=? WHERE id=?", (db.now_iso(), h["application_id"]))
+                    db.add_event(h["application_id"], "Handoff skipped", "User chose not to pursue")
+            return self._ok({"ok": True})
+        if path == "/api/messages":
+            subj = (body or {}).get("subject",""); excerpt = (body or {}).get("excerpt","") or (body or {}).get("body","")
+            cat = (body or {}).get("category") or mailer.classify(subj, excerpt)
+            if cat == "Other":
+                ai_cat = llm.classify(db.get_settings(), subj, excerpt)
+                if ai_cat: cat = ai_cat
+            aid = (body or {}).get("application_id","")
+            db.execute("""INSERT INTO messages(id,application_id,sender,subject,excerpt,category,received_at,deadline,created_at)
+              VALUES(?,?,?,?,?,?,?,?,?)""",
+              (db.new_id(), aid, (body or {}).get("sender","You (manual log)"), subj, excerpt[:2000], cat,
+               (body or {}).get("received_at",""), (body or {}).get("deadline",""), db.now_iso()))
+            if aid and cat in ("Interview","Assessment","Offer","Rejected","Acknowledgement"):
+                st = {"Interview":"Interview","Assessment":"Assessment requested","Offer":"Offer received",
+                      "Rejected":"Rejected","Acknowledgement":"Acknowledged"}[cat]
+                db.execute("UPDATE applications SET status=?,updated_at=? WHERE id=?", (st, db.now_iso(), aid))
+                db.add_event(aid, cat, subj)
+            db.log_activity("inbox", f"Response logged: {cat}", subj)
+            return self._ok({"ok": True, "category": cat}, 201)
+        if path == "/api/gmail/auth-url":
+            patch = {}
+            if (body or {}).get("gmail_client_id"): patch["gmail_client_id"] = body["gmail_client_id"]
+            if (body or {}).get("gmail_client_secret"): patch["gmail_client_secret"] = body["gmail_client_secret"]
+            if (body or {}).get("smtp_user"): patch["smtp_user"] = body["smtp_user"]
+            if (body or {}).get("smtp_from"): patch["smtp_from"] = body["smtp_from"]
+            if patch: db.set_settings(patch)
+            s = db.get_settings()
+            if not s.get("gmail_client_id") or not s.get("gmail_client_secret"):
+                return self._err("Add your Google OAuth client ID + secret first (Google Cloud Console → APIs & Services → Credentials → OAuth client, type: Desktop app)")
+            host = self.headers.get("Host") or "127.0.0.1:8765"
+            redirect_uri = f"http://{host}/api/gmail/callback"
+            state = _secrets.token_urlsafe(24)
+            db.set_settings({"gmail_oauth_state": state, "gmail_oauth_redirect": redirect_uri})
+            return self._ok({"url": mailer.gmail_auth_url(s["gmail_client_id"], redirect_uri, state),
+                             "redirect_uri": redirect_uri})
+        if path == "/api/gmail/exchange":
+            # Manual fallback: paste the `code` from the redirect URL instead
+            # of using the automatic callback.
+            code = ((body or {}).get("code") or "").strip()
+            if not code: return self._err("paste the authorization code from Google's redirect URL")
+            s = db.get_settings()
+            if not s.get("gmail_client_id"): return self._err("Gmail client ID/secret not saved yet")
+            try:
+                tok = mailer.gmail_exchange_code(s, code, s.get("gmail_oauth_redirect") or "")
+            except Exception as e:
+                return self._err(f"token exchange failed: {type(e).__name__}: {e}")
+            if not tok.get("refresh_token"):
+                return self._ok({"ok": False, "detail": "no refresh_token returned — revoke prior access at myaccount.google.com/permissions and retry"})
+            db.set_settings({"gmail_refresh_token": tok["refresh_token"], "gmail_oauth_state": ""})
+            db.log_activity("email", "Gmail connected (OAuth2, manual code)", "Refresh token stored encrypted")
+            return self._ok({"ok": True})
+        if path == "/api/gmail/disconnect":
+            db.set_settings({"gmail_refresh_token": "", "gmail_oauth_state": ""})
+            db.log_activity("email", "Gmail disconnected", "OAuth refresh token removed; app-password SMTP still applies if configured")
+            return self._ok({"ok": True})
+        if path == "/api/ai/test":
+            settings = db.get_settings()
+            if not llm.configured(settings):
+                return self._err("AI not configured — add API key, base URL and model in Settings")
+            try:
+                out, entry = llm.chat_auto(settings, "generation", "Reply with exactly: OK", "ping", max_tokens=10, timeout=30)
+                return self._ok({"ok": True, "reply": out[:120], "model": entry["model"]})
+            except Exception as e:
+                return self._err(f"AI connection failed: {type(e).__name__}: {e}")
+        m = re.match(r"^/api/jobs/([\w-]+)/ai-summary$", path)
+        if m:
+            settings = db.get_settings()
+            if not llm.configured_for(settings, "matching"):
+                return self._err("Matching Agent is on local rules — enable its AI in Settings (AI provider + agent toggle) for an AI summary")
+            job = db.row("SELECT * FROM jobs WHERE id=?", (m.group(1),))
+            match = db.row("SELECT * FROM matches WHERE job_id=?", (m.group(1),))
+            if not job or not match: return self._err("job/match not found", 404)
+            summary = llm.summarize_match(settings, db.get_profile(), job, match)
+            if not summary: return self._err("AI summary failed — check provider settings/connection")
+            db.log_activity("ai", "Matching Agent (AI) explained a match", f"{job.get('title','')} · score {match.get('score')}")
+            return self._ok({"summary": summary, "model": llm.agent_cfg(settings, "matching")[1]})
+        if path == "/api/unlock":
+            if not account_mod.locked(): return self._ok({"unlocked": True})
+            if not account_mod.verify((body or {}).get("password","")):
+                return self._err("wrong password", 401)
+            tok = _secrets.token_hex(24); _SESSIONS.add(tok)
+            payload = _json({"unlocked": True})
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Set-Cookie", f"jp_session={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000")
+            self.send_header("Content-Length", str(len(payload))); self.send_header("Cache-Control", "no-store")
+            self.end_headers(); self.wfile.write(payload)
+            return
+        if path == "/api/logout":
+            _SESSIONS.discard(_session_token(self.headers))
+            payload = _json({"ok": True})
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Set-Cookie", "jp_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+            self.send_header("Content-Length", str(len(payload))); self.send_header("Cache-Control", "no-store")
+            self.end_headers(); self.wfile.write(payload)
+            return
+        if path == "/api/account":
+            pw = (body or {}).get("password") or None
+            if pw and len(pw.strip()) < 8: return self._err("password must be at least 8 characters")
+            out = account_mod.update(name=(body or {}).get("name"), email=(body or {}).get("email"),
+                                     password=pw, require_lock=(body or {}).get("require_lock"),
+                                     setup_complete=(body or {}).get("setup_complete"))
+            db.log_activity("account", "Account updated", out.get("email",""))
+            return self._ok_session(out)
+        if path == "/api/account/password":
+            new_pw = (body or {}).get("new_password") or ""
+            if len(new_pw.strip()) < 8: return self._err("new password must be at least 8 characters")
+            cur = account_mod.public()
+            if cur["has_password"] and not account_mod.verify((body or {}).get("current_password","")):
+                return self._err("current password is wrong", 401)
+            return self._ok_session(account_mod.update(password=new_pw))
+        if path == "/api/account/avatar":
+            try: data = account_mod.decode_b64((body or {}).get("content_b64",""))
+            except Exception as e: return self._err(str(e))
+            if not data: return self._err("empty image")
+            account_mod.set_avatar((body or {}).get("filename","avatar.png"), data)
+            return self._ok(account_mod.public())
+        if path == "/api/cloud/login/start":
+            if not cf_mod.cloudflared_path(): return self._err("cloudflared not installed (tools/cloudflared.exe missing)")
+            return self._ok(cf_mod.start_login())
+        if path == "/api/cloud/named/setup":
+            try: return self._ok(cf_mod.setup_named((body or {}).get("name"), (body or {}).get("hostname")))
+            except Exception as e: return self._err(str(e)[:500])
+        if path == "/api/cloud/named/run":
+            try: return self._ok(cf_mod.run_named())
+            except Exception as e: return self._err(str(e)[:500])
+        if path == "/api/cloud/quick/start":
+            try: return self._ok(cf_mod.start_quick(self.server.server_address[1]))
+            except Exception as e: return self._err(str(e)[:500])
+        if path == "/api/cloud/stop":
+            return self._ok(cf_mod.stop())
+        if path == "/api/app/quit":
+            def _quit(srv):
+                time.sleep(0.4)
+                try: cf_mod.stop()
+                except Exception: pass
+                try: AGENT.request_stop()
+                except Exception: pass
+                try: srv.shutdown()
+                except Exception: pass
+            threading.Thread(target=_quit, args=(self.server,), daemon=True).start()
+            return self._ok({"ok": True, "quitting": True})
+        if path == "/api/notify/test":
+            notify.push("test", "JobPilot test notification",
+                        "Push notifications are working. New applications and replies will alert you here.", "overview")
+            return self._ok({"ok": True, "note": "In-app notification recorded; Windows toast + browser notification fire when enabled."})
+        m = re.match(r"^/api/blockers/([\w-]+)/ai-fix$", path)
+        if m:
+            prop = blockers_mod.propose_fix(m.group(1))
+            if not prop: return self._err("blocker not found (it may already be resolved)", 404)
+            return self._ok(prop)
+        m = re.match(r"^/api/blockers/([\w-]+)/apply-fix$", path)
+        if m:
+            ok, detail = blockers_mod.apply_fix(m.group(1), (body or {}).get("proposal") or {})
+            return self._ok({"ok": ok, "detail": detail, "blockers": blockers_mod.compute()})
+        if path == "/api/data/reset":
+            db.reset_all(); AGENT.set_enabled(False)
+            db.log_activity("data", "Data reset", "All local JobPilot data cleared")
+            return self._ok({"ok": True})
+        return self._err("not found", 404)
+
+    def _upload(self, body):
+        fname = body.get("filename","") or "document"
+        b64 = body.get("content_b64","")
+        if not b64 or len(b64) > MAX_B64: return self._err("file missing or too large (max ~16 MB)")
+        try: data = base64.b64decode(b64, validate=False)
+        except Exception: return self._err("invalid file data")
+        if len(data) > 16 * 1024 * 1024: return self._err("file too large (max 16 MB)")
+        text, status = docs_mod.extract(fname, data)
+        cat = body.get("category") or docs_mod.classify(fname, text)
+        did = db.new_id()
+        dest = db.VAULT_DIR / f"{did}_{re.sub(r'[^A-Za-z0-9._-]+','_',fname)[:80]}"
+        dest.write_bytes(data)
+        db.execute("""INSERT INTO documents(id,filename,category,mime,size,storage_path,extracted_text,
+          extraction_status,created_at) VALUES(?,?,?,?,?,?,?,?,?)""",
+          (did, fname, cat, body.get("mime",""), len(data), str(dest), text, status, db.now_iso()))
+        suggestion = docs_mod.suggest_profile_fields(text)
+        ai_used = False
+        settings = db.get_settings()
+        if llm.configured_for(settings, "document"):
+            ai_sug = llm.extract_profile(settings, text)
+            if ai_sug:
+                suggestion = {**suggestion, **ai_sug}; ai_used = True
+        db.log_activity("document", f"Document added: {fname}",
+                        f"{cat} · {status}" + (" · Document Agent (AI) extracted profile facts" if ai_used else ""))
+        return self._ok({"id": did, "category": cat, "extraction_status": status, "ai_used": ai_used,
+                         "excerpt": text[:500], "suggested_profile": suggestion,
+                         "message": "Review the suggestion in My Profile — nothing was saved to your profile automatically."}, 201)
+
+    # PUT ----------------------------------------------------------------------
+    def _put(self, path, body):
+        m = re.match(r"^/api/documents/([\w-]+)$", path)
+        if m:
+            d = db.row("SELECT * FROM documents WHERE id=?", (m.group(1),))
+            if not d: return self._err("not found", 404)
+            patch = {k: body[k] for k in ("category","verified","issuer","issue_date","expiry_date") if k in (body or {})}
+            if patch:
+                cols = ", ".join(f"{k}=?" for k in patch)
+                db.execute(f"UPDATE documents SET {cols} WHERE id=?", (*patch.values(), m.group(1)))
+            return self._ok(db.row("SELECT * FROM documents WHERE id=?", (m.group(1),)))
+        return self._err("not found", 404)
+
+    # DELETE ---------------------------------------------------------------------
+    def _delete(self, path):
+        m = re.match(r"^/api/documents/([\w-]+)$", path)
+        if m:
+            d = db.row("SELECT * FROM documents WHERE id=?", (m.group(1),))
+            if d:
+                try: Path(d["storage_path"]).unlink(missing_ok=True)
+                except Exception: pass
+                db.execute("DELETE FROM documents WHERE id=?", (m.group(1),))
+            return self._ok({"ok": True})
+        m = re.match(r"^/api/messages/([\w-]+)$", path)
+        if m:
+            db.execute("DELETE FROM messages WHERE id=?", (m.group(1),)); return self._ok({"ok": True})
+        return self._err("not found", 404)
+
+def serve(host="127.0.0.1", port=8765):
+    db.connect()
+    AGENT.start_thread()
+    cf_mod.ensure_persisted(port)
+    srv = ThreadingHTTPServer((host, port), Handler)
+    srv.daemon_threads = True
+    return srv

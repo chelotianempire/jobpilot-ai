@@ -1,0 +1,173 @@
+"""Blockers centre: things preventing progress, each with a Review target
+and an approve-before-apply fix. Fixes are proposed (by AI when configured,
+else deterministically for email/profile) and only applied after the user
+approves them in the UI. Nothing here silently changes settings."""
+import json, re
+
+from . import db, llm, mailer
+from .documents import suggest_profile_fields
+
+PRESETS = [
+    # domain fragment -> (host, port, tls)
+    ("gmail.com", "smtp.gmail.com", 587, "true"), ("googlemail.com", "smtp.gmail.com", 587, "true"),
+    ("outlook.", "smtp-mail.outlook.com", 587, "true"), ("hotmail.", "smtp-mail.outlook.com", 587, "true"),
+    ("live.", "smtp-mail.outlook.com", 587, "true"), ("yahoo.", "smtp.mail.yahoo.com", 465, "true"),
+    ("zoho.", "smtp.zoho.com", 587, "true"), ("icloud.com", "smtp.mail.me.com", 587, "true"),
+    ("proton.me", "127.0.0.1", 1025, "false"),
+]
+def email_preset(email):
+    e = (email or "").lower()
+    for frag, host, port, tls in PRESETS:
+        if frag in e:
+            return {"smtp_host": host, "smtp_port": str(port), "smtp_from": email,
+                    "smtp_user": email, "smtp_tls": tls}
+    return None
+
+def compute(settings=None, profile=None):
+    settings = settings or db.get_settings(); profile = profile or db.get_profile()
+    out = []
+    def n(q):
+        r = db.row(q); return list(r.values())[0] if r else 0
+    missing_email = mailer.smtp_missing(settings)
+    if missing_email:
+        out.append({"id": "email-not-configured", "severity": "blocker",
+                    "title": "Email setup required before sending",
+                    "detail": "Missing: " + ", ".join(missing_email) + ". Applications can be prepared/approved but not sent.",
+                    "view": "settings", "fix": "email_preset"})
+    needed = [("full_name","full name"),("email","email"),("skills","skills"),
+              ("target_titles","target job titles"),("home_country","home country")]
+    missing_p = [label for k, label in needed if not str(profile.get(k) or "").strip()]
+    if missing_p:
+        out.append({"id": "profile-incomplete", "severity": "blocker",
+                    "title": "Profile incomplete — matching is only a preview",
+                    "detail": "Missing: " + ", ".join(missing_p) + ".",
+                    "view": "profile", "fix": "profile_from_cv"})
+    failed_sends = n("SELECT COUNT(*) FROM app_events WHERE event='Send failed'")
+    if failed_sends:
+        ev = db.row("SELECT detail FROM app_events WHERE event='Send failed' ORDER BY created_at DESC LIMIT 1") or {}
+        out.append({"id": "smtp-send-failing", "severity": "warning",
+                    "title": f"SMTP send failing ({failed_sends} failed attempt{'s' if failed_sends>1 else ''})",
+                    "detail": (ev.get("detail") or "")[:220],
+                    "view": "settings", "fix": "diagnose"})
+    last_run = db.row("SELECT detail FROM agent_runs ORDER BY started_at DESC LIMIT 1") or {}
+    if last_run.get("detail") and "errors:" in (last_run.get("detail") or ""):
+        out.append({"id": "source-errors", "severity": "warning",
+                    "title": "A job source had errors on the last scan",
+                    "detail": (last_run.get("detail") or "")[:260], "view": "jobs", "fix": "rescan"})
+    inbox_fail = db.row("SELECT detail FROM activity WHERE kind='inbox' AND title LIKE '%failed%' ORDER BY created_at DESC LIMIT 1")
+    if inbox_fail:
+        out.append({"id": "imap-failing", "severity": "warning",
+                    "title": "Inbox check failing (IMAP)",
+                    "detail": (inbox_fail.get("detail") or "")[:220], "view": "settings", "fix": "diagnose"})
+    awaiting = n("SELECT COUNT(*) FROM applications WHERE status='Awaiting approval'")
+    if awaiting:
+        out.append({"id": "awaiting-approval", "severity": "info",
+                    "title": f"{awaiting} application(s) awaiting your approval",
+                    "detail": "Review and approve, or switch to Hybrid/Auto approval in Settings.",
+                    "view": "applications", "fix": "none"})
+    handoffs = n("SELECT COUNT(*) FROM handoffs WHERE status='pending'")
+    if handoffs:
+        out.append({"id": "handoffs-pending", "severity": "info",
+                    "title": f"{handoffs} manual handoff(s) need you",
+                    "detail": "Open each continuation link, submit, then mark it complete.",
+                    "view": "handoffs", "fix": "none"})
+    docs = n("SELECT COUNT(*) FROM documents")
+    if not docs:
+        out.append({"id": "no-cv", "severity": "warning",
+                    "title": "No CV in Career Vault yet",
+                    "detail": "Upload your CV — applications attach it and Profile can auto-complete from it.",
+                    "view": "vault", "fix": "profile_from_cv"})
+    return out
+
+def _deterministic_fix(blocker_id, settings, profile):
+    if blocker_id == "email-not-configured":
+        email = (settings.get("smtp_from") or profile.get("email") or "").strip()
+        patch = email_preset(email) if "@" in email else None
+        if patch:
+            return {"summary": f"Use {patch['smtp_host']}:{patch['smtp_port']} for {email}. You still need to enter the account password/app password in Settings (AI can't invent it).",
+                    "action": "apply_patch", "target": "settings", "patch": patch}
+        return {"summary": "No preset matched this email domain — enter your provider's SMTP host/port/username/app password in Settings.",
+                "action": "goto", "target": "settings", "patch": {}}
+    if blocker_id in ("profile-incomplete", "no-cv"):
+        doc = db.row("SELECT extracted_text FROM documents ORDER BY created_at DESC LIMIT 1")
+        if doc and (doc.get("extracted_text") or "").strip():
+            sug = suggest_profile_fields(doc["extracted_text"])
+            patch = {k: v for k, v in sug.items() if v and not str(profile.get(k) or "").strip()}
+            if patch:
+                return {"summary": "Fill blank profile fields from your newest CV: " + ", ".join(patch.keys()) + ". Review in My Profile after applying.",
+                        "action": "apply_patch", "target": "profile", "patch": patch}
+        return {"summary": "Upload a text-based CV (PDF/DOCX/TXT) in Career Vault or My Profile → Auto-complete, then review the extracted fields.",
+                "action": "goto", "target": "vault", "patch": {}}
+    if blocker_id == "source-errors":
+        return {"summary": "Re-run a scan now — transient source errors often clear on retry.",
+                "action": "rescan", "target": "jobs", "patch": {}}
+    if blocker_id in ("smtp-send-failing", "imap-failing"):
+        return {"summary": "Open Settings and re-check host/port/username. For Gmail/Outlook use an App Password (not your account password) and confirm the From address matches the signed-in account.",
+                "action": "goto", "target": "settings", "patch": {}}
+    return {"summary": "Review this item manually.", "action": "goto", "target": "overview", "patch": {}}
+
+def propose_fix(blocker_id, settings=None, profile=None):
+    """AI proposal when the Matching/Generation-style AI is configured,
+    else the deterministic fix. Returns {summary, action, target, patch, via}."""
+    settings = settings or db.get_settings(); profile = profile or db.get_profile()
+    blockers = {b["id"]: b for b in compute(settings, profile)}
+    b = blockers.get(blocker_id)
+    if not b: return None
+    det = _deterministic_fix(blocker_id, settings, profile)
+    if llm.configured_for(settings, "matching"):
+        system = ("You are JobPilot's problem-solving agent. Propose ONE concrete fix for the blocker. "
+                  "Never invent credentials, passwords, hosts for unknown providers, or personal facts. "
+                  'Reply ONLY with JSON: {"summary":"...","action":"apply_patch|goto|rescan","target":"settings|profile|jobs|vault|overview","patch":{...}} '
+                  "patch may only contain settings keys (smtp_host,smtp_port,smtp_from,smtp_user,smtp_tls) for email blockers "
+                  "or profile keys (full_name,email,phone,location,skills,education,experience,languages,home_country,target_titles) for profile blockers.")
+        try:
+            raw = llm.chat(settings, system, json.dumps({"blocker": b, "deterministic_suggestion": det})[:5000],
+                           max_tokens=500, model=llm.agent_cfg(settings, "matching")[1])
+            obj = llm._parse_json_obj(raw)
+            if obj and obj.get("summary"):
+                action = obj.get("action") if obj.get("action") in ("apply_patch", "goto", "rescan") else "goto"
+                patch = obj.get("patch") if isinstance(obj.get("patch"), dict) else {}
+                if blocker_id == "email-not-configured" and action == "apply_patch":
+                    allowed = {"smtp_host","smtp_port","smtp_from","smtp_user","smtp_tls"}
+                    patch = {k: str(v) for k, v in patch.items() if k in allowed}
+                    # never let AI override the deterministic host unless it matches the preset domain logic
+                    preset = email_preset(settings.get("smtp_from") or profile.get("email") or "")
+                    if preset: patch = preset
+                if blocker_id in ("profile-incomplete", "no-cv") and action == "apply_patch":
+                    allowed = {"full_name","email","phone","location","skills","education","experience","languages","home_country","target_titles"}
+                    patch = {k: str(v)[:500] for k, v in patch.items() if k in allowed and str(v or "").strip()}
+                return {"summary": str(obj["summary"])[:600], "action": action,
+                        "target": str(obj.get("target") or det["target"]), "patch": patch, "via": "ai"}
+        except Exception:
+            pass
+    return {**det, "via": "local-rules"}
+
+def apply_fix(blocker_id, proposal, settings=None, profile=None):
+    """Execute an APPROVED proposal. Returns (ok, detail)."""
+    settings = settings or db.get_settings()
+    action = (proposal or {}).get("action", ""); target = (proposal or {}).get("target", "")
+    patch = (proposal or {}).get("patch") or {}
+    if action == "noop": return False, "no fix to apply"
+    if action == "rescan":
+        from .agent import AGENT
+        AGENT.scan_async("blocker fix: rescan")
+        return True, "Rescan started — watch the status panel."
+    if action == "apply_patch" and target == "settings":
+        allowed = {"smtp_host","smtp_port","smtp_from","smtp_user","smtp_tls"}
+        clean = {k: str(v) for k, v in patch.items() if k in allowed}
+        if not clean: return False, "nothing to apply"
+        # re-validate through the deterministic preset for known domains
+        if blocker_id == "email-not-configured":
+            preset = email_preset(clean.get("smtp_from") or "")
+            if preset: clean = preset
+        db.set_settings(clean)
+        db.log_activity("blocker", "Fix applied: email settings", ", ".join(clean.keys()))
+        return True, "Email settings applied. Enter your password/app password in Settings, then send."
+    if action == "apply_patch" and target == "profile":
+        allowed = {"full_name","email","phone","location","skills","education","experience","languages","home_country","target_titles"}
+        clean = {k: str(v)[:500] for k, v in patch.items() if k in allowed and str(v or "").strip()}
+        if not clean: return False, "nothing to apply"
+        db.update_profile(clean)
+        db.log_activity("blocker", "Fix applied: profile fields from CV", ", ".join(clean.keys()))
+        return True, "Profile fields filled from your CV — review them in My Profile."
+    return False, "This blocker needs a manual step — Review opens the right screen."

@@ -1,0 +1,61 @@
+# Changelog
+
+## v1.1.0 — Assisted forms, OCR, encrypted credentials, Gmail OAuth2
+
+### Highlights
+- **Assisted online-form filling (Phase 4, safe mode):** manual handoffs gain an
+  “✦ Assist form” button that opens the employer's form in a headed Playwright/
+  Chromium browser and fills only empty fields mappable to your confirmed profile
+  facts (name, email, phone, location, summary, skills, education, experience,
+  availability, languages, cover letter) plus your CV upload. It **never clicks
+  submit**, leaves passwords/salary/work-authorisation/assessment questions
+  blank, detects CAPTCHA/MFA/login walls and leaves the browser open for you.
+  Requires `pip install playwright && playwright install chromium` (source runs;
+  the .exe build reports this if the browser is missing).
+- **OCR for scanned documents:** image CVs (PNG/JPG/…) and scanned/image-only
+  PDFs are OCR'd when Tesseract + pytesseract are installed
+  (`pip install pytesseract` + Tesseract binary, or set `TESSERACT_CMD`);
+  status messages say exactly what is missing otherwise. Vault “re-parse”
+  re-runs extraction (incl. OCR) on the stored original.
+- **Credentials encrypted at rest:** SMTP/IMAP passwords, AI API keys (incl. the
+  model pool) and Gmail OAuth secrets are stored Fernet-encrypted
+  (`enc:v1:…`) with the key in `data\secret.key`; existing databases migrate
+  automatically on connect. The whole `data\` folder must still stay private
+  (the key lives beside the DB — this protects the `.db` file on its own).
+- **Gmail OAuth2:** optionally connect Gmail with your own Google OAuth client
+  (Desktop app type) in Settings → Email; sending and IMAP polling then use
+  XOAUTH2 with a stored (encrypted) refresh token instead of an app password.
+  App-password SMTP/IMAP continues to work unchanged.
+- Code-signing helper `installer\sign-exe.ps1` (signs with your certificate
+  when one is configured; the release .exe remains unsigned until then).
+
+### Known limitations (v1.1.0)
+- Assisted filling never submits and never bypasses CAPTCHA/MFA — by design.
+- OCR needs the external Tesseract binary; without it scanned files are
+  stored with a clear “OCR unavailable” status.
+- Gmail OAuth needs your own Google Cloud OAuth client (Desktop app) —
+  Google does not allow shipping a shared client secret in apps like this.
+- Multi-tenancy/billing (original design Phase 6) remains out of scope: this
+  is a single-user local app by design (see README).
+
+## v1.0.0 — First production release
+
+### Highlights
+- Standalone local app (Python + SQLite, zero install for the .exe build) with a background job-application agent that works while you do other things.
+- First-run setup wizard: account + profile picture + hashed password & optional app lock, mandatory profile essentials, CV auto-complete with review, mandatory-to-send email setup, optional IMAP/AI, and a Connect step.
+- Live job discovery (Remotive, RemoteOK, Arbeitnow) pipelined into a conversion bucket: fetch → score → convert to applications → auto-approve (Hybrid/Auto) or manual Approve → send, all concurrently, with bucket counters in the agent status panel.
+- Cross-site duplicate prevention: same listing on different boards merges to one job/application; duplicates are also blocked at send time.
+- Local / International / All scope using the open mledoze/countries dataset (245 countries, cached locally), with a searchable country picker.
+- Email-first applications with mandatory SMTP setup (send stays locked until configured), manual handoffs with direct links for online forms, IMAP inbox classification, and follow-up nudges.
+- AI model pool: preconfigured free/open providers (OpenRouter free, Groq, Gemini, Mistral, DeepSeek, local Ollama, OpenAI) — paste a key and JobPilot auto-delegates each task to the best available model by ability, falling through to the next model, then built-in local agents. Custom endpoints can be added.
+- Notifications with Review buttons (in-app bell, Windows toasts, browser notifications) carrying your profile picture.
+- Blockers centre: problems are surfaced with Review targets and AI-proposed fixes that apply only after you approve.
+- Cloud run: Docker image + compose, Render blueprint, GitHub Actions scheduled headless agent (`--headless-scan`), and in-app Cloudflare Tunnel provisioning (Quick Tunnel without an account; Named Tunnel with your free Cloudflare account; exactly one tunnel at a time, persists across logout/restart until you press Stop).
+- Security hardening for release: CSRF header required on all mutating requests, PBKDF2 password hashing, HttpOnly session cookie, localhost-only binding by default.
+
+### Known limitations
+- Online application forms are handed off to you (no CAPTCHA/MFA bypass, by design); browser form automation is a later phase.
+- Scanned/image CVs are stored but not OCR'd locally.
+- SMTP/AI credentials are stored in the local SQLite DB (single-user device trust model) — protect the machine; a/bits-level encryption at rest is a future enhancement.
+- Windows toast registration is best-effort (in-app + browser notifications are the reliable channels).
+- The .exe is unsigned — Windows SmartScreen may warn on first run (More info → Run anyway).

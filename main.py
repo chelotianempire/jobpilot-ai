@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""JobPilot AI launcher — fast, standalone, local.
+
+Double-click Start JobPilot.bat (or run: python main.py).
+- Binds 127.0.0.1:8765, opens your browser.
+- The background agent keeps running even if you close/minimize the browser.
+- Running it again while already open just re-opens the UI (single instance).
+"""
+import subprocess, sys, time, urllib.request, webbrowser
+from pathlib import Path
+
+_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+import json, os
+# Cloud deployment sets JOBPILOT_HOST=0.0.0.0 and JOBPILOT_PORT (see Dockerfile).
+# Render/Railway/Fly inject PORT instead — honour that too.
+HOST = os.environ.get("JOBPILOT_HOST", "127.0.0.1")
+PORT = int(os.environ.get("JOBPILOT_PORT") or os.environ.get("PORT") or "8765")
+URL = f"http://{HOST}:{PORT}/"
+
+def _browser_url():
+    h = "127.0.0.1" if HOST in ("0.0.0.0", "::") else HOST
+    return f"http://{h}:{PORT}/"
+
+def already_running():
+    try:
+        with urllib.request.urlopen(f"http://{HOST}:{PORT}/api/health", timeout=1.2) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+def _pid_alive(pid):
+    if not pid: return False
+    try:
+        if sys.platform == "win32":
+            r = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+                               capture_output=True, text=True, timeout=10, creationflags=_NO_WINDOW)
+            return str(pid) in (r.stdout or "")
+        os.kill(pid, 0); return True
+    except Exception:
+        return False
+
+def acquire_instance_lock():
+    """Single-instance guard: a second launch (same data dir) must not spawn
+    another server/agent — it just reopens the UI of the running one."""
+    try:
+        from jobpilot.db import DATA_DIR
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        lock = DATA_DIR / "jobpilot.lock"
+        if lock.exists():
+            try:
+                old = int((lock.read_text(encoding="utf-8").strip() or "0"))
+            except Exception:
+                old = 0
+            if old and old != os.getpid() and _pid_alive(old):
+                return False
+        lock.write_text(str(os.getpid()), encoding="utf-8")
+        return True
+    except Exception:
+        return True  # never block startup on lock errors
+
+def _release_instance_lock():
+    try:
+        from jobpilot.db import DATA_DIR
+        lock = DATA_DIR / "jobpilot.lock"
+        if lock.exists() and (lock.read_text(encoding="utf-8").strip() or "") == str(os.getpid()):
+            lock.unlink()
+    except Exception:
+        pass
+
+def main():
+    if "--headless-scan" in sys.argv:
+        """Cloud/cron mode (GitHub Actions, serverless cron): run one full
+        pipeline scan (fetch -> score -> convert -> auto-approve -> send),
+        print a JSON summary and exit. No web server, no browser."""
+        from jobpilot import db as _db
+        _db.connect()
+        from jobpilot.agent import AGENT
+        res = AGENT.scan_once("headless cloud run")
+        print(json.dumps(res, default=str))
+        sys.exit(0 if res.get("ok") else 1)
+    if "--stop" in sys.argv:
+        print("Stop: close the JobPilot window / use Stop JobPilot.bat, or end pythonw running main.py")
+        return
+    if already_running():
+        webbrowser.open(_browser_url())
+        print(f"JobPilot already running — opened {_browser_url()}")
+        return
+    if not acquire_instance_lock():
+        webbrowser.open(_browser_url())
+        print(f"JobPilot already running — opened {_browser_url()}")
+        return
+    from jobpilot.api import serve
+    try:
+        srv = serve(HOST, PORT)
+    except OSError:
+        # Lost a simultaneous-launch race on the port: the other instance won.
+        if already_running():
+            webbrowser.open(_browser_url())
+            print(f"JobPilot already running — opened {_browser_url()}")
+            return
+        raise
+    print(f"JobPilot AI running at {_browser_url()}  (agent works in the background — close the browser anytime)")
+    webbrowser.open(_browser_url())
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        srv.shutdown()
+    finally:
+        _release_instance_lock()
+
+if __name__ == "__main__":
+    main()

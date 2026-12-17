@@ -1,0 +1,442 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JobPilot AI — Local Job Application Agent</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='24' fill='%2334d399'/><text x='50' y='68' font-size='58' font-family='Arial' font-weight='900' text-anchor='middle' fill='%2304121c'>J</text></svg>">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div class="layout">
+  <aside class="side">
+    <div class="brand"><div class="logo" id="brandLogo">J</div><div><b>JobPilot AI</b><small>Local · Background agent</small></div></div>
+    <nav id="nav"></nav>
+  </aside>
+
+  <main class="main">
+    <div class="topbar">
+      <div><h1 id="pageTitle">Overview</h1><div class="sub" id="pageSub">Your job search at a glance</div></div>
+      <div class="search"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg><input id="globalSearch" placeholder="Search jobs, companies…"></div>
+      <div class="statuswrap">
+        <button class="iconbtn" id="agentStatusBtn" title="Agent status — click to see what's running"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg><span class="dot" id="agentStatusDot" style="position:absolute;top:5px;right:5px"></span></button>
+        <div id="agentPanel" class="agentpanel" style="display:none"></div>
+      </div>
+      <div class="statuswrap">
+        <button class="iconbtn" id="bellBtn" title="Notifications — completed scans, sends & replies, with Review"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg><span class="nb" id="bellBadge" style="display:none">0</span></button>
+        <div id="notifPanel" class="agentpanel" style="display:none"></div>
+      </div>
+      <button class="btn ghost" id="agentToggleTop" title="Start or pause the background agent"><span class="dot" id="agentDotTop" style="display:inline-block"></span><span id="agentToggleTopLbl">Start agent</span></button>
+      <button class="btn" id="quickScanTop">Find jobs</button>
+    </div>
+
+    <!-- OVERVIEW -->
+    <section class="view" id="view-overview">
+      <div id="setupCard" class="card mb" style="border-color:#2b4a7d"></div>
+      <div id="blockersCard" class="card mb" style="display:none;border-color:#881337"></div>
+      <div class="stats" id="statCards"></div>
+      <div class="cols">
+        <div class="stack">
+          <div class="card"><div class="row-between mb"><div><h3 id="topJobsTitle">Top matches right now</h3><p class="hint" id="topJobsNote"></p></div><button class="btn ghost sm" data-go="jobs">View all jobs</button></div><div id="topJobs" class="stack" style="gap:10px"></div></div>
+          <div class="card"><h3 class="mb">Needs your attention</h3><div id="attention"></div></div>
+        </div>
+        <div class="stack">
+          <div class="card"><h3 class="mb">Recent activity</h3><div id="activityList"></div></div>
+          <div class="card"><h3>How the agent works</h3><p class="hint mt">Discovers real openings online → scores them against your verified profile → prepares tailored applications → sends by email when you’ve configured SMTP, or hands you a direct link when a form needs a human. It runs locally and keeps going in the background.</p></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- VAULT -->
+    <section class="view" id="view-vault">
+      <div class="drop mb" id="dropZone">
+        <svg width="38" height="38" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" style="display:block;margin:0 auto 8px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/></svg>
+        <b style="color:var(--text);font-size:16px">Drop your CV &amp; credentials here</b><br>PDF, DOCX, TXT or scanned images (OCR when Tesseract is installed) · up to 16 MB each · stored only on this computer<br><span class="btn sm mt" style="pointer-events:none">Browse files</span><br>
+        <span class="hint">Text is extracted locally and suggested for your profile — you review &amp; save it yourself. Nothing is invented.</span>
+      </div>
+      <input type="file" id="fileInput" multiple accept=".pdf,.docx,.txt,.md,.csv,.png,.jpg,.jpeg" hidden>
+      <div class="filters">
+        <div class="field"><label>Category</label><select class="inp" id="vaultFilter"><option value="">All documents</option></select></div>
+        <span class="muted" id="vaultCount"></span>
+      </div>
+      <div class="docgrid" id="docGrid"></div>
+      <div class="empty" id="vaultEmpty" style="display:none"><b>No documents yet</b>Upload your CV first — it powers matching and every application.</div>
+    </section>
+
+    <!-- PROFILE -->
+    <section class="view" id="view-profile">
+      <div class="card mb">
+        <div class="row-between"><div><h3>Career profile</h3><p class="hint">Only facts you save here are used in applications. Blank = omitted, never guessed.</p></div><span class="pill violet" id="profilePct">0% complete</span></div>
+        <div class="progress mt"><i id="profileBar" style="width:0%"></i></div>
+      </div>
+      <div class="card mb" style="border-color:#2b4a7d">
+        <div class="row-between"><div><h3>✦ Auto-complete from CV</h3>
+        <p class="hint mt">Upload your CV and JobPilot will extract your details for review. Nothing is saved automatically —
+        you check every field, fix anything misparsed, tick only what to keep, then apply.</p></div>
+        <div style="display:flex;gap:8px;align-items:center;flex:none">
+          <input type="file" id="profileCvInput" accept=".pdf,.docx,.txt,.md" hidden>
+          <button class="btn" type="button" id="profileCvBtn">Upload CV &amp; auto-fill</button>
+          <button class="btn ghost" type="button" id="reparseLatestBtn" title="Re-analyze the newest CV in your Vault (with AI if connected)">Re-parse latest CV</button>
+        </div></div>
+        <div id="suggestionReview" class="mt" style="display:none"></div>
+      </div>
+      <form id="profileForm" class="stack">
+        <div class="card"><h3 class="mb">Identity &amp; contact</h3>
+          <div class="grid3">
+            <div class="field"><label>Full name</label><input class="inp" name="full_name"></div>
+            <div class="field"><label>Email</label><input class="inp" name="email" type="email" placeholder="you@example.com"></div>
+            <div class="field"><label>Phone</label><input class="inp" name="phone"></div>
+            <div class="field"><label>Location (city, country)</label><input class="inp" name="location"></div>
+            <div class="field"><label>Availability</label><input class="inp" name="availability" placeholder="e.g. Immediate, 2 weeks notice"></div>
+            <div class="field"><label>Languages</label><input class="inp" name="languages" placeholder="e.g. English, Swahili"></div>
+          </div>
+          <div class="field mt"><label>Professional summary</label><textarea class="inp" name="summary_main" placeholder="2–4 sentences: what you do, your strongest areas, years of experience"></textarea></div>
+        </div>
+        <div class="card"><h3 class="mb">Background</h3>
+          <div class="grid2">
+            <div class="field"><label>Education</label><textarea class="inp" name="education" placeholder="e.g. BSc Computer Science, University of Nairobi, 2021"></textarea></div>
+            <div class="field"><label>Experience</label><textarea class="inp" name="experience" placeholder="e.g. 3 years as Accountant at …; key duties…"></textarea></div>
+            <div class="field"><label>Skills (comma separated)</label><textarea class="inp" name="skills" placeholder="Python, Excel, Customer support…"></textarea></div>
+            <div class="field"><label>Certifications</label><textarea class="inp" name="certifications" placeholder="e.g. CPA Part II, 2024"></textarea></div>
+          </div>
+        </div>
+        <div class="card"><h3 class="mb">Job preferences</h3>
+          <div class="grid3">
+            <div class="field"><label>Target job titles</label><input class="inp" name="target_titles" placeholder="Accountant, Finance Officer"></div>
+            <div class="field"><label>Industries</label><input class="inp" name="industries"></div>
+            <div class="field"><label>Preferred locations</label><input class="inp" name="locations_pref" placeholder="Nairobi, Remote"></div>
+            <div class="field"><label>Work arrangement</label><select class="inp" name="remote_pref"><option>Remote or hybrid</option><option>Remote only</option><option>Any</option><option>On-site</option></select></div>
+            <div class="field"><label>Minimum salary</label><input class="inp" name="min_salary" placeholder="e.g. 80000"></div>
+            <div class="field"><label>Currency</label><input class="inp" name="currency" placeholder="KES / USD"></div>
+            <div class="field"><label>Your country (for Local scope)</label><div class="countrywrap"><input class="inp" name="home_country" id="homeCountryInput" placeholder="Start typing — e.g. Kenya" autocomplete="off"><div class="countrydrop" id="homeCountryDrop" style="display:none"></div></div><span class="hint">From the open mledoze/countries places dataset (245 countries — type to search, click to select).</span></div>
+            <div class="field"><label>Apply to</label><select class="inp" name="apply_scope">
+              <option value="all">All countries</option><option value="local">Local only — your country</option><option value="international">International only — outside your country</option></select>
+              <span class="hint">Local/International exclude the other side (worldwide-remote passes both). All = no filtering.</span></div>
+          </div>
+          <div class="field mt"><label>Exclusions (keywords — jobs matching these are excluded)</label><input class="inp" name="exclusions" placeholder="e.g. cold calling, night shift"></div>
+        </div>
+        <div><button class="btn" type="submit" id="saveProfileBtn">Save profile &amp; rescore jobs</button> <span class="muted" id="profileSavedAt"></span></div>
+      </form>
+    </section>
+
+    <!-- JOBS -->
+    <section class="view" id="view-jobs">
+      <div class="filters card" style="padding:14px">
+        <div class="field"><label>Search</label><input class="inp" id="jobSearch" placeholder="Title, company, keyword…"></div>
+        <div class="field"><label>Match band</label><select class="inp" id="jobBand"><option value="">All bands</option><option>Strong match</option><option>Good match</option><option>Review</option><option>Below threshold</option></select></div>
+        <div class="field"><label>Source</label><select class="inp" id="jobSource"><option value="">All sources</option><option>Remotive</option><option>RemoteOK</option><option>Arbeitnow</option><option>Added by you</option></select></div>
+        <div class="field"><label>Scope</label><select class="inp" id="jobScope"><option value="">All scopes</option><option value="local">Local (+ worldwide)</option><option value="international">International (+ worldwide)</option><option value="worldwide">Worldwide only</option></select></div>
+        <label style="display:flex;gap:7px;align-items:center;font-size:13px;font-weight:600"><input type="checkbox" id="jobStrong"> Strong (85+) only</label>
+        <button class="btn ghost sm" id="rescoreBtn">Rescore all</button>
+        <button class="btn ghost sm" id="addJobBtn">+ Add a job manually</button>
+        <span class="muted" id="jobCount"></span>
+      </div>
+      <div class="jobgrid" id="jobGrid"></div>
+      <div class="empty" id="jobsEmpty" style="display:none"><b>No jobs found yet</b>Click “Find jobs” (top right) — the agent fetches live openings from Remotive, RemoteOK and Arbeitnow, then scores them against your profile.</div>
+    </section>
+
+    <!-- APPLICATIONS -->
+    <section class="view" id="view-applications">
+      <div class="filters">
+        <div class="field"><label>Status</label><select class="inp" id="appStatusFilter"><option value="">All statuses</option></select></div>
+        <span class="muted" id="appCount"></span>
+      </div>
+      <div class="tblwrap" id="appTableWrap"><table><thead><tr><th>Role / Company</th><th>Match</th><th>Method</th><th>Status</th><th>Updated</th><th></th></tr></thead><tbody id="appRows"></tbody></table></div>
+      <div class="empty mt" id="appsEmpty" style="display:none"><b>No applications yet</b>Open a job and click “Prepare application”.</div>
+    </section>
+
+    <!-- HANDOFFS -->
+    <section class="view" id="view-handoffs">
+      <p class="hint mb">When a form needs a human (CAPTCHA, login, tests, sensitive questions), JobPilot stops safely and gives you the exact link — it never marks these as submitted for you. <b>✦ Assist form</b> opens the form in a browser and fills the fields it can map to your verified profile (plus your CV upload) — it leaves passwords, salary, work-authorisation and assessment questions blank, <b>never submits</b>, and leaves the browser open for you to finish.</p>
+      <div id="handoffList" class="stack"></div>
+      <div class="empty" id="handoffsEmpty" style="display:none"><b>No manual handoffs</b>Forms that can’t be emailed will appear here with a direct continue link.</div>
+    </section>
+
+    <!-- INBOX -->
+    <section class="view" id="view-inbox">
+      <div class="cols">
+        <div class="card"><h3>Employer responses</h3><p class="hint mb">With IMAP configured in Settings, new mail is classified automatically in the background. You can also log a response manually.</p><div id="msgList"></div>
+          <div class="empty mt" id="msgsEmpty" style="display:none"><b>No responses yet</b>Acknowledgements, interviews, assessments and rejections will appear here.</div></div>
+        <div class="card"><h3 class="mb">Log a response manually</h3>
+          <form id="msgForm" class="stack" style="gap:11px">
+            <div class="field"><label>Linked application</label><select class="inp" id="msgApp"><option value="">— none —</option></select></div>
+            <div class="field"><label>Subject</label><input class="inp" id="msgSubject" required placeholder="Interview invitation…"></div>
+            <div class="field"><label>From</label><input class="inp" id="msgSender" placeholder="HR, Company Ltd"></div>
+            <div class="field"><label>Category (blank = auto-detect)</label><select class="inp" id="msgCat"><option value="">Auto-detect</option><option>Acknowledgement</option><option>Interview</option><option>Assessment</option><option>Document request</option><option>Offer</option><option>Rejected</option><option>Other</option></select></div>
+            <div class="field"><label>Details / excerpt</label><textarea class="inp" id="msgExcerpt" placeholder="Paste the key part of the message…"></textarea></div>
+            <div class="field"><label>Interview / deadline date</label><input class="inp" id="msgDeadline" type="date"></div>
+            <button class="btn" type="submit">Save response</button>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- ANALYTICS -->
+    <section class="view" id="view-analytics">
+      <div class="stats" id="anaStats"></div>
+      <div class="cols">
+        <div class="card"><h3 class="mb">Applications by status</h3><div id="anaStatus"></div></div>
+        <div class="card"><h3 class="mb">Jobs discovered by source</h3><div id="anaSource"></div><p class="hint mt">Rates use real denominators from your local database — no invented numbers.</p></div>
+      </div>
+    </section>
+
+    <!-- SETTINGS -->
+    <section class="view" id="view-settings">
+      <div class="stack">
+        <form class="settings-group card" data-group="Automation"><h3>Automation policy</h3><p class="hint mb">How willingly the background agent acts without asking you each time. Each card below saves independently.</p>
+          <div class="grid3">
+            <div class="field"><label>Approval mode</label><select class="inp" name="automation_mode"><option value="approval">Manual approval — you approve each</option><option value="hybrid">Hybrid — auto-approve strong (85+)</option><option value="auto">Auto — auto-approve at threshold</option></select><span class="hint">Manual: drafts wait for your Approve button. Hybrid/Auto: the agent approves itself and queues the send (email setup still required to actually send).</span></div>
+            <div class="field"><label>Background scan every (minutes)</label><input class="inp" name="agent_interval" type="number" min="1" max="1440"></div>
+            <div class="field"><label>Match threshold (0–100)</label><input class="inp" name="match_threshold" type="number" min="0" max="100"></div>
+            <div class="field"><label>Run agents for (minutes)</label><input class="inp" name="run_limit_minutes" type="number" min="0" placeholder="0"><span class="hint">0 = run until you pause. Otherwise agents auto-stop after this long.</span></div>
+            <div class="field"><label>Push notifications</label><label style="display:flex;gap:8px;align-items:center;font-size:13.5px;padding:9px 0"><input type="checkbox" name="notifications" style="width:16px;height:16px"> Notify on completed scans, sends &amp; employer replies</label><span class="hint">In-app + Windows toast + browser notification, each with a Review button.</span></div>
+          </div>
+          <div class="field mt"><label>Job sources (comma separated)</label><input class="inp" name="sources" placeholder="remotive, remoteok, arbeitnow"><span class="hint">Live public feeds — no API key needed.</span></div>
+          <div class="mt" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center"><button class="btn sm" type="submit">Save automation</button><button class="btn ghost sm" type="button" id="notifyTestBtn">Send test notification</button></div>
+        </form>
+        <form class="settings-group card" data-group="Email (SMTP)"><div class="row-between"><h3>Email sending (SMTP) — required to send</h3><span class="pill amber" id="smtpStatus">Not configured</span></div><p class="hint mb mt">Email setup is <b>mandatory before any application can be sent</b> — the Send button stays locked until host, port, From address and password are saved here. Stored only on this PC in the local SQLite database.</p>
+          <div class="grid3">
+            <div class="field"><label>SMTP host</label><input class="inp" name="smtp_host" placeholder="smtp.gmail.com"></div>
+            <div class="field"><label>Port</label><input class="inp" name="smtp_port" type="number" placeholder="587"></div>
+            <div class="field"><label>From address</label><input class="inp" name="smtp_from" placeholder="you@gmail.com"></div>
+            <div class="field"><label>SMTP username</label><input class="inp" name="smtp_user"></div>
+            <div class="field"><label>SMTP password / app password</label><input class="inp" name="smtp_pass" type="password" autocomplete="new-password" placeholder="Leave blank to keep saved"><span class="hint" id="smtpPassState"></span></div>
+            <div class="field"><label>TLS</label><select class="inp" name="smtp_tls"><option value="true">Yes (STARTTLS / SSL)</option><option value="false">No</option></select></div>
+          </div>
+          <div class="mt" style="border-top:1px solid var(--line);padding-top:12px">
+            <div class="row-between"><b>Gmail OAuth2 (alternative to an app password)</b><span class="pill grey" id="gmailState">Not connected</span></div>
+            <p class="hint mt">Connect Gmail with <b>your own</b> Google OAuth client: Google Cloud Console → APIs &amp; Services → Credentials → Create OAuth client (type <b>Desktop app</b>) → paste the Client ID + secret below → Save email settings → Connect Gmail. JobPilot stores the refresh token encrypted and sends/polls via XOAUTH2 — no app password needed. Leave both fields blank if you use an app password instead.</p>
+            <div class="grid2 mt">
+              <div class="field"><label>Gmail OAuth Client ID</label><input class="inp" name="gmail_client_id" placeholder="….apps.googleusercontent.com" autocomplete="off"></div>
+              <div class="field"><label>Gmail OAuth Client secret</label><input class="inp" name="gmail_client_secret" type="password" autocomplete="new-password" placeholder="Leave blank to keep saved"><span class="hint" id="gmailSecretState"></span></div>
+            </div>
+            <div class="mt" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+              <button class="btn sm" type="button" id="gmailConnectBtn">Connect Gmail</button>
+              <button class="btn ghost sm" type="button" id="gmailDisconnectBtn">Disconnect Gmail</button>
+              <span class="hint" id="gmailOut"></span>
+            </div>
+          </div>
+          <div class="mt"><button class="btn sm" type="submit">Save email settings</button></div>
+        </form>
+        <form class="settings-group card" data-group="Inbox (IMAP)"><h3>Inbox monitoring (IMAP) — optional</h3><p class="hint mb">Lets the background agent detect replies, interviews and offers by itself. Use an app password, never your main password if your provider offers app passwords.</p>
+          <div class="grid3">
+            <div class="field"><label>IMAP host</label><input class="inp" name="imap_host" placeholder="imap.gmail.com"></div>
+            <div class="field"><label>Port</label><input class="inp" name="imap_port" type="number" placeholder="993"></div>
+            <div class="field"><label>IMAP username</label><input class="inp" name="imap_user"></div>
+            <div class="field"><label>IMAP password / app password</label><input class="inp" name="imap_pass" type="password" autocomplete="new-password" placeholder="Leave blank to keep saved"><span class="hint" id="imapPassState"></span></div>
+          </div>
+          <div class="mt"><button class="btn sm" type="submit">Save inbox settings</button></div>
+        </form>
+        <form class="settings-group card" data-group="AI agents"><div class="row-between"><h3>AI agents (optional)</h3><span class="pill grey" id="aiStatus">Local agents only</span></div>
+          <p class="hint mb mt"><b>You only paste keys — JobPilot delegates automatically.</b> Popular free/open providers are preconfigured below: paste your key into a row and Save (Ollama needs none). Add any other OpenAI-compatible endpoint with “+ Add a model”. For each task the app picks the best available model by ability — strongest writer for applications, fastest for extraction/summaries/classification — and falls through to the next model, then local rules, if one fails. Keys stay only in your local SQLite database and are never shown again.</p>
+          <div id="aiPoolList"></div>
+          <div class="mt"><button class="btn ghost sm" type="button" id="aiAddBtn">+ Add a model</button></div>
+          <div id="aiAutoAssign" class="hint mt" style="background:#0a1120;border:1px solid var(--line);border-radius:11px;padding:10px 12px">No models added yet — every specialist uses its built-in local engine.</div>
+          <p class="hint mt">Always local: <b>Discovery Agent</b> (live job APIs), <b>Email Agent</b> (SMTP — locked until email setup), <b>Tracking Agent</b> (SQLite statuses/handoffs).</p>
+          <div class="mt"><button class="btn ghost sm" type="button" id="aiTestBtn">Test AI connection</button> <span class="hint" id="aiTestOut"></span></div>
+          <div class="mt"><button class="btn sm" type="submit">Save AI settings</button></div>
+        </form>
+        <form id="accountForm" class="card"><div class="row-between"><h3>Account &amp; sign-in</h3><span class="pill grey" id="accountState">Local account</span></div>
+          <p class="hint mb mt">Your local JobPilot account. The password is stored hashed (PBKDF2) in <span class="kbd">data\account.json</span>. If you turn on “Require password”, the app asks for it on open — this is also what protects a cloud deployment. Locked out? Stop the app and delete <span class="kbd">data\account.json</span>; your SQLite profile data is kept and the wizard runs again.</p>
+          <div style="display:flex;gap:14px;align-items:center" class="mb">
+            <img id="accountAvatar" style="display:none;width:64px;height:64px;border-radius:50%;object-fit:cover;border:1px solid var(--line)" alt="Profile picture">
+            <div><div class="field"><label>Profile picture</label><input type="file" id="accountAvatarInput" accept="image/*" hidden><button class="btn ghost sm" type="button" id="accountAvatarBtn">Upload picture</button></div></div>
+          </div>
+          <div class="grid2">
+            <div class="field"><label>Full name</label><input class="inp" id="acctName"></div>
+            <div class="field"><label>Email</label><input class="inp" id="acctEmail" type="email"></div>
+            <div class="field"><label>New password (blank = keep)</label><input class="inp" id="acctNewPass" type="password" autocomplete="new-password" placeholder="At least 8 characters"></div>
+            <div class="field"><label>Confirm new password</label><input class="inp" id="acctNewPass2" type="password" autocomplete="new-password"></div>
+            <div class="field"><label>Current password (required to change it)</label><input class="inp" id="acctCurPass" type="password" autocomplete="current-password"></div>
+            <div class="field"><label>App lock</label><label style="display:flex;gap:8px;align-items:center;font-size:13.5px;padding:9px 0"><input type="checkbox" id="acctLock" style="width:16px;height:16px"> Require password when opening JobPilot</label></div>
+          </div>
+          <div class="mt" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <button class="btn sm" type="submit">Save account</button>
+            <button class="btn ghost sm" type="button" id="runWizardBtn">Run setup wizard</button>
+            <button class="btn danger sm" type="button" id="logoutBtn">Sign out</button>
+            <button class="btn danger sm" type="button" id="quitAppBtn" title="Stops the agent, tunnel and server completely">Quit JobPilot AI</button>
+            <span class="hint" id="accountHint"></span>
+          </div>
+        </form>
+        <div class="card"><div class="row-between"><h3>Cloud run — work from anywhere</h3><span class="pill grey" id="cloudStatus">Local only</span></div>
+          <p class="hint mb mt"><b>Connect your Cloudflare account right here</b> (free): sign in, create a named tunnel for your domain, and start it — your permanent public URL appears below. No account? Use a Quick Tunnel instead (temporary URL, no sign-up) — this machine must stay on either way. For 24/7 server deployment the project also ships a <span class="kbd">Dockerfile</span> + <span class="kbd">docker-compose.yml</span>, a <b>Render blueprint</b> (<span class="kbd">render.yaml</span>) and a <b>GitHub Actions</b> scheduled workflow (<span class="kbd">.github/workflows/jobpilot-agent.yml</span>, private repo only). Cloudflare Pages/Workers can't run this Python+SQLite app without a rewrite.</p>
+          <div data-cf-root>
+            <div class="cf-status hint mb" style="background:#0a1120;border:1px solid var(--line);border-radius:11px;padding:10px 12px">Checking Cloudflare connection…</div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center" class="mb">
+              <button class="btn sm cf-login-btn" type="button">1 · Sign in to Cloudflare (free account)</button>
+              <span class="hint">Opens cloudflared login — pick the account you want to connect.</span>
+            </div>
+            <div class="grid2 mb">
+              <div class="field"><label>Subdomain hostname</label><input class="inp cf-domain" placeholder="jobpilot.yourdomain.com"></div>
+              <div class="field"><label>Tunnel name</label><input class="inp cf-name" value="jobpilot"></div>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap" class="mb">
+              <button class="btn sm cf-setup-btn" type="button">2 · Create tunnel &amp; route domain</button>
+              <button class="btn sm cf-run-btn" type="button">3 · Start named tunnel</button>
+              <button class="btn ghost sm cf-quick-btn" type="button">No account — start Quick Tunnel (temporary URL)</button>
+              <button class="btn danger sm cf-stop-btn" type="button">Stop tunnel</button>
+            </div>
+            <div class="cf-url hint"></div>
+          </div>
+        </div>
+        <div class="card"><h3>Local database (SQLite) — live</h3><p class="hint mb">Every number in this app is a real query against the SQLite database on this PC (<span class="kbd">data\jobpilot.db</span>) — no dummy data.</p><div id="dbCounts" class="muted">Loading live counts…</div>
+          <div class="mt" style="display:flex;gap:9px;flex-wrap:wrap"><button class="btn ghost sm" type="button" id="exportBtn">Export my data (JSON)</button>
+          <button class="btn danger sm" type="button" id="resetBtn">Reset all local data</button></div>
+          <span class="hint">Local mode binds only to 127.0.0.1. Reset also clears settings — your account file stays unless you delete it manually.</span></div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- Job detail modal -->
+<div class="modal" id="jobModal"><div class="modalbox"><div class="row-between"><div><h2 id="jmTitle"></h2><div class="muted" id="jmCompany"></div></div><button class="iconbtn" data-close="jobModal">✕</button></div>
+<div id="jmBody" class="mt"></div></div></div>
+
+<!-- Application modal -->
+<div class="modal" id="appModal"><div class="modalbox"><div class="row-between"><div><h2 id="amTitle"></h2><div class="muted" id="amSub"></div></div><button class="iconbtn" data-close="appModal">✕</button></div>
+<div id="amBody" class="mt"></div></div></div>
+
+<!-- Manual job modal -->
+<div class="modal" id="manualJobModal"><div class="modalbox"><div class="row-between"><h2>Add a job manually</h2><button class="iconbtn" data-close="manualJobModal">✕</button></div>
+<form id="manualJobForm" class="stack mt" style="gap:11px">
+  <div class="grid2"><div class="field"><label>Job title *</label><input class="inp" name="title" required></div><div class="field"><label>Company</label><input class="inp" name="company"></div></div>
+  <div class="grid2"><div class="field"><label>Application URL</label><input class="inp" name="url" placeholder="https://…"></div><div class="field"><label>Application email (only if the employer published one)</label><input class="inp" name="apply_email" placeholder="careers@company.com"></div></div>
+  <div class="grid3"><div class="field"><label>Location</label><input class="inp" name="location"></div><div class="field"><label>Arrangement</label><select class="inp" name="arrangement"><option>Remote</option><option>Hybrid</option><option>On-site</option></select></div><div class="field"><label>Closing date</label><input class="inp" name="closing_at" type="date"></div></div>
+  <div class="field"><label>Description / requirements</label><textarea class="inp" name="description" style="min-height:120px" placeholder="Paste the posting…"></textarea></div>
+  <button class="btn" type="submit">Save &amp; score this job</button>
+</form></div></div>
+
+<!-- Lock screen (shown when a password lock is enabled) -->
+<div id="lockScreen" class="wizard" style="display:none">
+  <div class="wizardbox" style="max-width:400px;text-align:center">
+    <div class="logo" style="margin:0 auto 12px">J</div>
+    <h2>Welcome back to JobPilot</h2>
+    <p class="hint mt mb" id="lockSub">Enter your account password to sign in.</p>
+    <form id="lockForm" class="stack" style="gap:11px;text-align:left">
+      <div class="field"><label>Password</label><input class="inp" id="lockPass" type="password" autocomplete="current-password" required></div>
+      <label style="display:flex;gap:8px;align-items:center;font-size:13px;color:var(--muted)"><input type="checkbox" onchange="document.getElementById('lockPass').type=this.checked?'text':'password'" style="width:15px;height:15px"> Show password</label>
+      <button class="btn" type="submit" style="justify-content:center">Sign in</button>
+      <p class="hint" id="lockErr" style="color:var(--red)"></p>
+      <p class="hint">Locked out? Stop JobPilot and delete <span class="kbd">data\account.json</span> — your profile data is kept and setup runs again.</p>
+    </form>
+  </div>
+</div>
+
+<!-- First-run setup wizard -->
+<div id="wizardOverlay" class="wizard" style="display:none">
+  <div class="wizardbox">
+    <div class="row-between"><div><h2>Set up JobPilot AI</h2><p class="hint mt" id="wizStepLabel">Step 1 of 5</p></div><span class="pill violet">First-run setup</span></div>
+    <div class="progress mt mb"><i id="wizBar" style="width:20%"></i></div>
+    <div class="wiz-step" data-step="1">
+      <h3 class="mb">1 · Account &amp; security <span class="pill red">Mandatory</span></h3>
+      <div style="display:flex;gap:14px;align-items:center" class="mb">
+        <img id="wizAvatarPrev" style="display:none;width:64px;height:64px;border-radius:50%;object-fit:cover;border:1px solid var(--line)" alt="Preview">
+        <div><input type="file" id="wizAvatarInput" accept="image/*" hidden><button class="btn ghost sm" type="button" id="wizAvatarBtn">Upload profile picture</button><div class="hint mt">Optional — PNG/JPG, shown in the top bar.</div></div>
+      </div>
+      <div class="grid2">
+        <div class="field"><label>Full name *</label><input class="inp" id="wName" placeholder="Your full name"></div>
+        <div class="field"><label>Email *</label><input class="inp" id="wEmail" type="email" placeholder="you@example.com"></div>
+        <div class="field"><label>Country</label><div class="countrywrap"><input class="inp" id="wCountry" placeholder="Start typing — e.g. Kenya" autocomplete="off"><div class="countrydrop" id="wCountryDrop" style="display:none"></div></div></div>
+        <div class="field"><label>Password *</label><input class="inp" id="wPass" type="password" autocomplete="new-password" placeholder="At least 8 characters"></div>
+        <div class="field"><label>Confirm password *</label><input class="inp" id="wPass2" type="password" autocomplete="new-password"></div>
+        <div class="field"><label>App lock</label><label style="display:flex;gap:8px;align-items:center;font-size:13.5px;padding:9px 0"><input type="checkbox" id="wLock" checked style="width:16px;height:16px"> Require password when opening JobPilot</label></div>
+      </div>
+      <p class="hint mt">The password is stored hashed on this device only. It protects a cloud deployment too — set a strong one if you'll deploy.</p>
+    </div>
+    <div class="wiz-step" data-step="4" style="display:none">
+      <h3 class="mb">4 · Career profile essentials <span class="pill red">Mandatory</span></h3>
+      <div class="grid2">
+        <div class="field"><label>Location (city, country) *</label><input class="inp" id="wLocation" placeholder="Nairobi, Kenya"></div>
+        <div class="field"><label>Skills (comma separated) *</label><input class="inp" id="wSkills" placeholder="Excel, Python, Customer support"></div>
+        <div class="field"><label>Target job titles *</label><input class="inp" id="wTargets" placeholder="Accountant, Finance Officer"></div>
+        <div class="field"><label>Apply to</label><select class="inp" id="wScope"><option value="all">All countries</option><option value="local">Local only — my country</option><option value="international">International only</option></select></div>
+      </div>
+      <div class="field mt"><label>Professional summary</label><textarea class="inp" id="wSummary" placeholder="2–4 sentences: what you do, strongest areas, years of experience"></textarea></div>
+      <div class="grid2 mt">
+        <div class="field"><label>Experience</label><textarea class="inp" id="wExperience" placeholder="e.g. 3 years as Accountant at …"></textarea></div>
+        <div class="field"><label>Education</label><textarea class="inp" id="wEducation" placeholder="e.g. BCom, University of Nairobi, 2021"></textarea></div>
+      </div>
+      <p class="hint mt">These facts are the only ones used in applications — nothing is invented. You can refine everything later in My Profile.</p>
+    </div>
+    <div class="wiz-step" data-step="2" style="display:none">
+      <h3 class="mb">2 · Connect an AI model <span class="pill violet">Recommended</span></h3>
+      <p class="hint mb">JobPilot works **online** — live jobs and AI need an internet connection. Connect a model **before** CV parsing so your uploaded documents are read and enhanced by AI when filling your profile. Pick a preconfigured provider, paste your key, test — or skip and use the built-in parser (you can connect later in Settings and re-parse any document from the Vault).</p>
+      <div id="wOnlineStatus" class="hint mb" style="background:#0a1120;border:1px solid var(--line);border-radius:11px;padding:10px 12px">Checking internet connection…</div>
+      <div class="field"><label>Provider (preconfigured)</label><select class="inp" id="wAiPreset"></select></div>
+      <div class="grid2 mt">
+        <div class="field"><label>Base URL</label><input class="inp" id="wAiBase2" placeholder="https://api.openai.com/v1"></div>
+        <div class="field"><label>Model</label><input class="inp" id="wAiModel2" placeholder="gpt-4o-mini"></div>
+      </div>
+      <div class="field mt"><label>API key</label><input class="inp" id="wAiKey2" type="password" autocomplete="new-password" placeholder="Paste your key (blank OK for local Ollama)"><span class="hint">Free options: OpenRouter free models, Groq free tier, Gemini AI Studio. Local Ollama (ollama.com) needs no key.</span></div>
+      <div class="mt" style="display:flex;gap:9px;align-items:center;flex-wrap:wrap"><button class="btn" type="button" id="wAiTestBtn">Connect &amp; test</button><span class="hint" id="wAiTestOut"></span></div>
+    </div>
+    <div class="wiz-step" data-step="3" style="display:none">
+      <h3 class="mb">3 · CV auto-complete <span class="pill green">Optional</span></h3>
+      <p class="hint mb">Upload your CV — it is saved straight into your **Career Vault** and parsed immediately (with the AI model from step 2 when connected, otherwise the built-in parser) to fill the profile fields on the next step. Review and fix anything misparsed there. Later, after connecting an AI model, you can **re-parse** this same document from the Vault to enhance the information.</p>
+      <input type="file" id="wCvInput" accept=".pdf,.docx,.txt,.md" hidden>
+      <button class="btn" type="button" id="wCvBtn">Upload CV &amp; auto-fill</button>
+      <button class="btn ghost" type="button" id="wCvReviewBtn" style="display:none">Review filled profile →</button>
+      <p class="hint mt" id="wCvNote"></p>
+    </div>
+    <div class="wiz-step" data-step="5" style="display:none">
+      <h3 class="mb">5 · Email sending (SMTP) <span class="pill amber">Mandatory to send</span></h3>
+      <p class="hint mb">Applications can only be <b>sent</b> once email is set up. You can skip now and finish it in Settings later — sending stays locked until then. Use an <b>app password</b> (Gmail/Outlook), never your main password if your provider offers app passwords.</p>
+      <div class="grid3">
+        <div class="field"><label>SMTP host</label><input class="inp" id="wSmtpHost" placeholder="smtp.gmail.com"></div>
+        <div class="field"><label>Port</label><input class="inp" id="wSmtpPort" type="number" placeholder="587" value="587"></div>
+        <div class="field"><label>From address</label><input class="inp" id="wSmtpFrom" placeholder="you@gmail.com"></div>
+        <div class="field"><label>Username</label><input class="inp" id="wSmtpUser"></div>
+        <div class="field"><label>Password / app password</label><input class="inp" id="wSmtpPass" type="password" autocomplete="new-password"></div>
+        <div class="field"><label>TLS</label><select class="inp" id="wSmtpTls"><option value="true">Yes</option><option value="false">No</option></select></div>
+      </div>
+    </div>
+    <div class="wiz-step" data-step="6" style="display:none">
+      <h3 class="mb">6 · Optional extras <span class="pill green">Optional</span></h3>
+      <p class="hint mb">Inbox monitoring (IMAP) lets the agents detect replies automatically; an AI provider powers smarter drafting/classification. Both can be set later in Settings.</p>
+      <div class="grid3">
+        <div class="field"><label>IMAP host</label><input class="inp" id="wImapHost" placeholder="imap.gmail.com"></div>
+        <div class="field"><label>IMAP username</label><input class="inp" id="wImapUser"></div>
+        <div class="field"><label>IMAP password / app password</label><input class="inp" id="wImapPass" type="password" autocomplete="new-password"></div>
+        <div class="field"><label>AI base URL</label><input class="inp" id="wAiBase" placeholder="https://api.openai.com/v1"></div>
+        <div class="field"><label>AI model</label><input class="inp" id="wAiModel" placeholder="gpt-4o-mini"></div>
+        <div class="field"><label>AI API key</label><input class="inp" id="wAiKey" type="password" autocomplete="new-password"></div>
+      </div>
+      <div id="wReview" class="mt"></div>
+    </div>
+    <div class="wiz-step" data-step="7" style="display:none">
+      <h3 class="mb">7 · Connect &amp; start using your account <span class="pill violet">Optional</span></h3>
+      <p class="hint mb">Your account is saved. Now connect it so you can reach JobPilot from anywhere — or just use it on this computer. This device and the app must stay on for remote access (for 24/7 use, deploy on a VPS/Render — see Settings → Cloud run).</p>
+      <div data-cf-root>
+        <div class="cf-status hint mb" style="background:#0a1120;border:1px solid var(--line);border-radius:11px;padding:10px 12px">Checking Cloudflare connection…</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center" class="mb">
+          <button class="btn sm cf-login-btn" type="button">1 · Sign in to Cloudflare (free account)</button>
+          <span class="hint">Opens cloudflared login in your browser — choose the account you want to connect. No account? Skip to the Quick Tunnel below.</span>
+        </div>
+        <div class="grid2 mb">
+          <div class="field"><label>Subdomain hostname</label><input class="inp cf-domain" placeholder="jobpilot.yourdomain.com"></div>
+          <div class="field"><label>Tunnel name</label><input class="inp cf-name" value="jobpilot"></div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap" class="mb">
+          <button class="btn sm cf-setup-btn" type="button">2 · Create tunnel &amp; route domain</button>
+          <button class="btn sm cf-run-btn" type="button">3 · Start named tunnel</button>
+          <button class="btn ghost sm cf-quick-btn" type="button">No account — start Quick Tunnel (temporary URL)</button>
+          <button class="btn danger sm cf-stop-btn" type="button">Stop tunnel</button>
+        </div>
+        <div class="cf-url hint"></div>
+      </div>
+    </div>
+    <div class="row-between mt">
+      <button class="btn ghost" type="button" id="wizBack">Back</button>
+      <span class="hint" id="wizNote"></span>
+      <div style="display:flex;gap:8px">
+        <button class="btn ghost" type="button" id="wizSkip" style="display:none">Skip this step</button>
+        <button class="btn" type="button" id="wizNext">Continue</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="toasts"></div>
+<script src="/app.js"></script>
+</body>
+</html>

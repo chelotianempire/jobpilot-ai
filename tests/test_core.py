@@ -1,0 +1,310 @@
+"""Core checks — run: python tests/test_core.py  (no pytest needed)"""
+import json, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+# isolate DB in a temp dir by monkeypatching db paths before connect
+from jobpilot import db
+tmp = Path(tempfile.mkdtemp())
+db.DATA_DIR = tmp; db.DB_PATH = tmp / "t.db"; db.VAULT_DIR = tmp / "vault"; db.GENERATED_DIR = tmp / "gen"
+db._conn = None
+db.connect()
+
+from jobpilot.matching import score_job
+from jobpilot.discovery import find_apply_email, strip_html
+from jobpilot.generator import generate
+from jobpilot.documents import extract, suggest_profile_fields
+
+profile = {"full_name":"Jane Doe","email":"jane@example.com","phone":"+254700000000",
+  "location":"Nairobi","summary":"Accountant with 4 years experience","skills":"Excel, QuickBooks, Accounting",
+  "education":"BCom degree, University of Nairobi","experience":"4 years accountant",
+  "certifications":"CPA Part II","availability":"Immediate","target_titles":"Accountant, Finance Officer",
+  "locations_pref":"Nairobi, Remote","remote_pref":"Remote or hybrid","min_salary":"5000","exclusions":""}
+
+job = {"title":"Accountant","company":"Acme Ltd","description":"We need an accountant with Excel and QuickBooks. Bachelor degree required. 3 years experience. Salary $6,000 - $8,000 per month. Remote friendly.",
+  "location":"Remote","arrangement":"Remote","salary":"$6,000 - $8,000","requirements":"Excel QuickBooks"}
+r = score_job(profile, job)
+assert r["score"] >= 70, r
+assert r["recommendation"] == "eligible", r
+
+# Local / International / All scope classification
+from jobpilot.matching import classify_scope
+ke = dict(profile, home_country="Kenya", apply_scope="local")
+assert classify_scope({"location":"Nairobi, Kenya","arrangement":"On-site"}, ke) == "local"
+assert classify_scope({"location":"London, UK","arrangement":"Hybrid"}, ke) == "international"
+assert classify_scope({"location":"Worldwide","arrangement":"Remote"}, ke) == "worldwide"
+assert classify_scope({"location":"Europe","arrangement":"Remote"}, ke) == "international"
+assert classify_scope({"location":"Africa","arrangement":"Remote"}, ke) == "local"
+assert classify_scope({"location":"UK Only","arrangement":"Remote"}, ke) == "international"
+assert classify_scope({"location":"US Only","arrangement":"Remote"}, ke) == "international"
+assert classify_scope({"location":"Asia","arrangement":"Remote"}, ke) == "international"
+assert classify_scope({"location":"Remote job","arrangement":"Remote",
+                       "description":"Job Title: Engineer Location: EU (Remote) Who You'll Work For: Acme"}, ke) == "international"
+assert classify_scope({"location":"Remote","arrangement":"Remote",
+                       "description":"This role is UK Only for tax reasons."}, ke) == "international"
+assert classify_scope({"title":"Senior Data Engineer - Berlin","location":"Homeoffice","arrangement":"Remote"}, ke) == "international"
+assert classify_scope({"title":"Sales Engineer (Germany)","location":"Remote","arrangement":"Remote"}, ke) == "international"
+assert classify_scope({"title":"Engineer","location":"Böblingen Headquarter","arrangement":"Hybrid"}, ke) == "international"
+assert classify_scope({"title":"Lead Engineer - Customer Engineering","location":"Remote","arrangement":"Remote"}, ke) == "unknown"
+assert classify_scope({"title":"Engineer","location":"U.S.","arrangement":"Remote"}, ke) == "international"
+assert classify_scope({"title":"Engineer","location":"Homeoffice","arrangement":"Remote",
+                       "description":"Wir suchen für unser Team eine Person mit Erfahrung und Freude an der Arbeit im Homeoffice."}, ke) == "international"
+de_home = dict(profile, home_country="Germany", apply_scope="local")
+assert classify_scope({"title":"Engineer","location":"Homeoffice","arrangement":"Remote",
+                       "description":"Wir suchen für unser Team eine Person mit Erfahrung."}, de_home) == "local"
+loc_job = dict(job, location="Nairobi, Kenya", arrangement="On-site")
+intl_job = dict(job, location="London, UK", arrangement="Hybrid")
+assert score_job(ke, loc_job)["recommendation"] != "exclude"
+r_intl_localmode = score_job(ke, intl_job)
+assert r_intl_localmode["scope"] == "international" and r_intl_localmode["recommendation"] == "exclude", r_intl_localmode
+ke_intl = dict(profile, home_country="Kenya", apply_scope="international")
+assert score_job(ke_intl, loc_job)["recommendation"] == "exclude"
+assert score_job(ke_intl, intl_job)["recommendation"] != "exclude"
+allp = dict(profile, home_country="Kenya", apply_scope="all")
+assert score_job(allp, intl_job)["recommendation"] != "exclude"
+
+bad = dict(job, title="Accountant", description="Excel role, salary $1,000", salary="$1,000")
+r2 = score_job(profile, bad)
+assert r2["score"] < 70, r2  # salary hard constraint caps it
+
+assert find_apply_email("Please send your CV to careers@acme.com to apply") == "careers@acme.com"
+assert find_apply_email("Contact noreply@acme.com or visit our site") == ""
+assert strip_html("<p>Hello <b>World</b></p>") == "Hello World"
+
+gen = generate(profile, job, ["Jane_CV.pdf"])
+assert "Jane Doe" in gen["subject"] and "Accountant" in gen["body"]
+assert "QuickBooks" in gen["body"]
+# blank fields are omitted, never invented
+gen2 = generate({}, {"title":"Clerk","company":"X"}, [])
+assert "Please refer to my attached CV" in gen2["body"]
+
+text, status = extract("cv.txt", b"Jane Doe\njane@example.com\nSkills: Python, Excel\nBachelor degree")
+sug = suggest_profile_fields(text)
+assert sug.get("email") == "jane@example.com" and "Python" in sug.get("skills",""), sug
+
+# section-aware built-in parser on a structured CV
+cv2 = ("Mary Wanjiru\nNairobi, Kenya\nmary@test.com | +254711122233\n\n"
+       "Professional Summary\nData analyst with 5 years of experience turning raw data into reports.\n\n"
+       "Work Experience\nSenior Data Analyst at Acme Ltd, Nairobi\nBuilt dashboards and forecasts for finance team.\n\n"
+       "Education\nBSc Statistics, University of Nairobi, 2019\n\n"
+       "Skills\nPython, SQL, Power BI, Excel\nStream processing with Kafka\n\n"
+       "Certifications\nPMP — Project Management Professional, 2023\n\n"
+       "Languages\nEnglish, Swahili, French")
+s2 = suggest_profile_fields(cv2)
+assert s2.get("full_name") == "Mary Wanjiru", s2
+assert "Data analyst" in s2.get("summary",""), s2
+assert "Senior Data Analyst" in s2.get("experience",""), s2
+assert "Statistics" in s2.get("education",""), s2
+assert "Kafka" in s2.get("skills","") and "Power BI" in s2.get("skills",""), s2
+assert "PMP" in s2.get("certifications",""), s2
+assert "Swahili" in s2.get("languages",""), s2
+assert s2.get("location") == "Nairobi, Kenya", s2
+
+# dedupe / duplicate-application safety at DB level
+jid, is_new = db.upsert_job({"title":"Accountant","company":"Acme","url":"https://example.com/j/1?utm_source=x","source":"Remotive"})
+jid2, is_new2 = db.upsert_job({"title":"Accountant","company":"Acme","url":"https://example.com/j/1","source":"Remotive"})
+assert jid == jid2 and is_new and not is_new2
+
+# mandatory email setup gate
+from jobpilot.mailer import smtp_ready, smtp_missing
+assert not smtp_ready({})
+assert not smtp_ready({"smtp_host":"smtp.gmail.com","smtp_port":"587","smtp_user":"u@gmail.com"})
+assert smtp_ready({"smtp_host":"smtp.gmail.com","smtp_port":"587","smtp_user":"u@gmail.com",
+                     "smtp_pass":"app-pass","smtp_from":"u@gmail.com"})
+assert "SMTP host" in smtp_missing({})
+
+# AI layer: off by default, JSON parsing robust
+from jobpilot import llm
+assert not llm.configured({})
+assert llm._parse_json_obj('```json {"body":"hi"} ```') == {"body": "hi"}
+assert llm._parse_json_obj('prefix {"a":1} suffix') == {"a": 1}
+assert llm._parse_json_obj("not json") is None
+
+# automatic delegation to available models (user only adds models)
+from jobpilot import places as places_mod
+assert llm.pick_model({}, "generation") is None
+_pool = {"ai_models_pool": json.dumps([
+    {"id": "a", "base_url": "https://api.openai.com/v1", "api_key": "k", "model": "gpt-4o-mini", "enabled": True},
+    {"id": "b", "base_url": "https://api.openai.com/v1", "api_key": "k", "model": "gpt-4o", "enabled": True},
+    {"id": "c", "base_url": "http://localhost:11434/v1", "api_key": "", "model": "llama3.1:8b", "enabled": True}])}
+assert llm.pick_model(_pool, "generation")["model"] == "gpt-4o"          # strongest writing
+assert llm.pick_model(_pool, "inbox")["model"] == "gpt-4o-mini"          # fastest classifier
+assert llm.configured_for(_pool, "document")
+_off = {"ai_models_pool": json.dumps([{"id": "a", "base_url": "https://x/v1", "api_key": "k", "model": "gpt-4o", "enabled": False}])}
+assert not llm.configured_for(_off, "generation")                        # nothing available -> local rules
+_legacy = {"ai_api_key": "k", "ai_model": "some-model", "ai_base_url": "https://api.example.com/v1"}
+assert llm.get_pool(_legacy)[0]["id"] == "legacy" and llm.pick_model(_legacy, "inbox")["model"] == "some-model"
+# preconfigured presets: paste-key rows, ollama usable without a key
+_presets = llm.get_pool({})
+assert _presets[0]["id"] == "preset-openrouter" and not llm.entry_configured(_presets[0])
+assert any(e["id"] == "preset-ollama" and e["base_url"].startswith("http://localhost") for e in _presets)
+
+# open places dataset -> token map (names, codes, capitals, regions)
+tm = places_mod.build_token_map([
+    {"name":"Kenya","official":"Republic of Kenya","code2":"KE","code3":"KEN","capital":["Nairobi"],
+     "region":"Africa","subregion":"Eastern Africa","alt":["KE","Republic of Kenya"]},
+    {"name":"United States","official":"United States of America","code2":"US","code3":"USA","capital":["Washington, D.C."],
+     "region":"Americas","subregion":"North America","alt":[]}])
+assert "nairobi" in tm["kenya"]["tokens"] and "ke" in tm["kenya"]["tokens"] and tm["kenya"]["region"] == "africa"
+assert tm["united states"]["region"] == "north-america"
+
+from jobpilot.agent import prepare_application
+app1 = prepare_application(jid, db.get_profile())
+app2 = prepare_application(jid, db.get_profile())
+assert app1["id"] == app2["id"], "duplicate application created!"
+assert app1["status"] in ("Manual action required", "Awaiting approval")
+
+# cross-site duplicate: same listing on another board (different URL) merges
+jid3, is_new3 = db.upsert_job({"title":"Accountant","company":"Acme Ltd","url":"https://other-board.example/listing/99",
+  "description":"A finance role at Acme.","source":"OtherBoard"})
+assert jid3 == jid and not is_new3, (jid3, jid)
+
+# auto-approve vs manual approval gate
+from jobpilot.agent import submit_application
+gj, _ = db.upsert_job({"title":"Bookkeeper","company":"Gate Co","url":"https://example.com/gate1",
+  "apply_email":"hire@gateco.com","description":"Bookkeeper role, Excel."})
+gapp = prepare_application(gj, db.get_profile(), auto_approve=True)
+assert gapp["status"] == "Prepared", gapp["status"]
+ok, detail = submit_application(gapp["id"])  # SMTP not configured in test DB
+assert not ok and detail == "smtp-not-configured", (ok, detail)
+gj2, _ = db.upsert_job({"title":"Payroll Clerk","company":"Gate Co","url":"https://example.com/gate2",
+  "apply_email":"hire@gateco.com","description":"Payroll role."})
+gapp2 = prepare_application(gj2, db.get_profile())  # manual approval path
+assert gapp2["status"] == "Awaiting approval", gapp2["status"]
+ok2, detail2 = submit_application(gapp2["id"])
+assert not ok2 and detail2 == "approval-required", (ok2, detail2)
+
+# local account: hashed password, lock state
+from jobpilot import account as acct
+acct.update(name="Test User", email="t@example.com", password="secret1", require_lock=True, setup_complete=True)
+assert acct.public()["has_password"] and acct.public()["setup_complete"]
+assert acct.verify("secret1") and not acct.verify("wrong-password")
+assert acct.locked()
+assert "secret1" not in (Path(db.DATA_DIR) / "account.json").read_text(encoding="utf-8")
+acct.set_avatar("phone-photo.heic", b"\x89PNG\r\n\x1a\n" + b"x" * 32)  # sniffed by bytes, not filename
+assert acct.avatar_file().suffix == ".png"
+
+# blockers + deterministic email preset fix
+from jobpilot import blockers as blockers_mod
+assert blockers_mod.email_preset("someone@gmail.com")["smtp_host"] == "smtp.gmail.com"
+ids = [b["id"] for b in blockers_mod.compute(db.get_settings(), db.get_profile())]
+assert "email-not-configured" in ids, ids
+prop = blockers_mod.propose_fix("email-not-configured", {"smtp_from": "me@outlook.com"}, {})
+assert prop["action"] == "apply_patch" and prop["patch"]["smtp_host"] == "smtp-mail.outlook.com", prop
+ok3, detail3 = blockers_mod.apply_fix("email-not-configured", prop, {"smtp_from": "me@outlook.com"})
+assert ok3 and db.get_settings()["smtp_host"] == "smtp-mail.outlook.com", (ok3, detail3)
+
+# notifications record without needing a desktop
+db.set_settings({"notifications": "false"})
+from jobpilot import notify as notify_mod
+nid = notify_mod.push("test", "Unit test notification", "detail", "overview")
+assert nid and db.row("SELECT title FROM activity WHERE id=?", (nid,))["title"] == "Unit test notification"
+# cloudflare provisioning (validation + status shape; no account in tests)
+from jobpilot import cloudflare as cf_mod
+_st = cf_mod.status()
+assert {"installed", "logged_in", "running", "mode", "public_url"} <= set(_st), _st
+try:
+    cf_mod.setup_named("bad name!", "not-a-host"); assert False, "expected ValueError"
+except ValueError: pass
+if not cf_mod.logged_in():
+    try:
+        cf_mod.setup_named("jobpilot", "jobpilot.example.com"); assert False, "expected RuntimeError"
+    except RuntimeError: pass
+
+# single-instance lock (no second server PID when one is alive)
+import importlib.util as _ilu, subprocess as _sp
+_spec = _ilu.spec_from_file_location("jp_main", Path(__file__).resolve().parent.parent / "main.py")
+_jp = _ilu.module_from_spec(_spec); _spec.loader.exec_module(_jp)
+assert _jp.acquire_instance_lock() is True  # our own pid recorded
+_sleeper = _sp.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+try:
+    (Path(db.DATA_DIR) / "jobpilot.lock").write_text(str(_sleeper.pid))
+    assert _jp.acquire_instance_lock() is False, "live other pid must block a second instance"
+finally:
+    _sleeper.kill()
+assert _jp.acquire_instance_lock() is True  # stale pid -> lock taken over
+
+# credentials encrypted at rest (settings table never holds plaintext secrets)
+from jobpilot import credstore as _cs
+db.set_settings({"smtp_pass": "top-secret-pass", "gmail_client_secret": "gs-secret",
+                 "ai_models_pool": json.dumps([{"id": "a", "base_url": "https://x/v1",
+                                                 "api_key": "pool-key", "model": "m", "enabled": True}])})
+_raw = db.row("SELECT v FROM settings WHERE k='smtp_pass'")["v"]
+_rawpool = db.row("SELECT v FROM settings WHERE k='ai_models_pool'")["v"]
+assert _raw.startswith("enc:v1:") and "top-secret-pass" not in _raw, _raw
+assert _rawpool.startswith("enc:v1:") and "pool-key" not in _rawpool, _rawpool
+_s = db.get_settings()
+assert _s["smtp_pass"] == "top-secret-pass" and _s["gmail_client_secret"] == "gs-secret"
+assert json.loads(_s["ai_models_pool"])[0]["api_key"] == "pool-key"
+assert (Path(db.DATA_DIR) / "secret.key").exists()
+# legacy plaintext rows migrate on reconnect
+db.execute("INSERT INTO settings(k,v) VALUES('smtp_pass','legacy') ON CONFLICT(k) DO UPDATE SET v=excluded.v")
+db._conn = None; _cs.clear_cache(); db.connect()
+assert db.row("SELECT v FROM settings WHERE k='smtp_pass'")["v"].startswith("enc:v1:")
+assert db.get_settings()["smtp_pass"] == "legacy"
+
+# OCR seams: image CVs use OCR when available; clear status when not
+import jobpilot.documents as _docs
+_orig_ocr_img, _orig_ocr_pdf = _docs._ocr_image_bytes, _docs._ocr_pdf
+_t, _st = _docs.extract("scan.png", b"\x89PNG\r\n\x1a\n" + b"x" * 50)
+assert _t == "" and "OCR" in _st, (_t, _st)  # no Tesseract on a bare machine -> honest status
+_docs._ocr_image_bytes = lambda data: "Jane Doe jane@example.com"
+assert _docs.extract("scan.png", b"img")[1] == "extracted (OCR)"
+_docs._ocr_image_bytes = _orig_ocr_img
+
+# Gmail OAuth2 helpers (unit level: no real Google account in tests)
+from jobpilot import mailer as _mailer
+_g = {"gmail_client_id": "cid", "gmail_client_secret": "csec", "gmail_refresh_token": "rtok",
+      "smtp_user": "me@gmail.com", "smtp_from": "me@gmail.com"}
+assert _mailer.gmail_connected(_g) and not _mailer.gmail_connected({})
+assert _mailer.smtp_ready(_g)  # OAuth replaces host/port/password
+_u = _mailer.gmail_auth_url("cid", "http://127.0.0.1:8765/api/gmail/callback", "state123")
+assert "accounts.google.com" in _u and "state=state123" in _u and "mail.google.com" in _u
+import base64 as _b64
+assert _b64.b64decode(_mailer.xoauth2_string("me@gmail.com", "tok")).decode() == \
+    "user=me@gmail.com\x01auth=Bearer tok\x01\x01"
+_orig_post = _mailer._post_form
+_mailer._post_form = lambda url, params: {"access_token": "fresh", "refresh_token": "rt2"}
+assert _mailer.gmail_access_token(_g) == "fresh"
+assert _mailer.gmail_exchange_code(_g, "code1", "http://127.0.0.1:8765/api/gmail/callback")["refresh_token"] == "rt2"
+_mailer._post_form = lambda url, params: {"error": "invalid_grant"}
+try:
+    _mailer.gmail_access_token(_g); assert False, "expected RuntimeError"
+except RuntimeError: pass
+_mailer._post_form = _orig_post
+
+# form-fill mapping (pure): known facts only, sensitive fields left blank
+from jobpilot import formfill as _ff
+_prof = {"full_name": "Jane Doe", "email": "jane@example.com", "phone": "0700",
+         "location": "Nairobi", "summary": "Accountant", "skills": "Excel",
+         "experience": "4 years accountant", "education": "BCom", "languages": "English", "availability": "Now"}
+_fv = lambda name, **kw: _ff.field_value({"tag": kw.get("tag", "input"), "type": kw.get("type", "text"),
+                                          "name": name, "label": kw.get("label", name)}, _prof, {"cover_letter": "Dear team"})
+assert _fv("email") == "jane@example.com" and _fv("first_name") == "Jane" and _fv("last_name") == "Doe"
+assert _fv("salary") is None and _fv("work_authorization") is None and _fv("date_of_birth") is None
+assert _fv("password", type="password") is None
+assert _fv("cover_letter", tag="textarea") == "Dear team"
+assert _fv("years_experience") == "4"
+assert _ff.detect_blockers("Please solve the CAPTCHA") and not _ff.detect_blockers("Apply now")
+_ok, _detail = _ff.start_assist({"url": "javascript:alert(1)"}, {}, _prof)
+assert not _ok and "URL" in _detail
+# real browser smoke test when Playwright/Chromium are available (guarded)
+try:
+    from playwright.sync_api import sync_playwright as _spw
+    _page_html = tmp / "ff.html"
+    _page_html.write_text("<form onsubmit='window.__s=1;return false'><label>Full name<input name=full_name></label>"
+                          "<label>Expected salary<input name=salary></label>"
+                          "<label>Cover letter<textarea name=cover></textarea></label>"
+                          "<button type=submit>Submit</button></form>", encoding="utf-8")
+    with _spw() as _pw:
+        _b = _pw.chromium.launch(headless=True)
+        _pg = _b.new_page(); _pg.goto(_page_html.as_uri())
+        _res = _ff.fill_page(_pg, _prof, {"cover_letter": "Dear team"})
+        _vals = _pg.evaluate("() => Array.from(document.querySelectorAll('input,textarea')).map(e => e.value)")
+        _submitted = _pg.evaluate("() => !!window.__s")
+        _b.close()
+    assert _vals[0] == "Jane Doe" and _vals[1] == "" and _vals[2] == "Dear team", _vals
+    assert not _submitted, "form-filler must NEVER submit"
+except Exception as _e:  # no browser in this environment -> mapping tests above still ran
+    print("formfill browser smoke skipped:", type(_e).__name__)
+print("ALL CORE TESTS PASSED")

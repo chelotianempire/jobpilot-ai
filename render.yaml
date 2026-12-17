@@ -1,0 +1,20 @@
+# Render Blueprint — deploy JobPilot AI from your GitHub repo.
+# Docs: https://render.com/docs/blueprint-spec
+# NOTE: persistent disk requires a paid instance plan; the free web-service
+# tier has an ephemeral filesystem (SQLite in data/ would reset on redeploy).
+services:
+  - type: web
+    name: jobpilot-ai
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerCommand: python main.py
+    healthCheckPath: /api/health
+    envVars:
+      - key: JOBPILOT_HOST
+        value: "0.0.0.0"
+      # PORT is injected by Render automatically (10000 by default);
+      # main.py reads JOBPILOT_PORT or PORT, so nothing to set here.
+    diskMounts:
+      - name: data
+        mountPath: /app/data
+        sizeGB: 1

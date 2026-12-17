@@ -1,0 +1,17 @@
+services:
+  jobpilot:
+    build: .
+    image: jobpilot-ai
+    container_name: jobpilot-ai
+    restart: unless-stopped
+    environment:
+      # Bind inside the container; publish only via the port mapping below.
+      JOBPILOT_HOST: "0.0.0.0"
+      JOBPILOT_PORT: "8765"
+    ports:
+      # Localhost-only by default. For remote access put it behind your own
+      # HTTPS reverse proxy / VPN — never expose plain HTTP publicly with
+      # mail credentials stored. Set a password in the setup wizard first.
+      - "127.0.0.1:${JOBPILOT_PORT:-8765}:8765"
+    volumes:
+      - ./data:/app/data

@@ -1,0 +1,273 @@
+"""Cloudflare Tunnel provisioning, driven from inside JobPilot.
+
+Modes:
+ - Quick Tunnel (no Cloudflare account): temporary trycloudflare.com URL.
+ - Named Tunnel (free Cloudflare account): stable custom-domain URL.
+   The user signs in once via `cloudflared tunnel login` (browser opens,
+   they pick/confirm their own Cloudflare account); the resulting
+   origin certificate in ~/.cloudflared/cert.pem binds this machine to
+   that account. JobPilot then creates the tunnel + DNS route and runs it.
+The tunnel process is managed here (spawned/monitored/stopped) and its
+log is kept in data/cloudflared*.log for diagnostics.
+"""
+import re, shutil, subprocess, sys, threading, time
+from pathlib import Path
+
+from . import db
+
+_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW: never flash a console
+
+_proc = None
+_login_proc = None
+_mode = None          # "quick" | "named" | None
+_quick_url = ""
+_lock = threading.Lock()
+
+def cloudflared_path():
+    local = Path(__file__).resolve().parent.parent / "tools" / "cloudflared.exe"
+    if local.exists(): return str(local)
+    return shutil.which("cloudflared") or ""
+
+def _cert_path():
+    return Path.home() / ".cloudflared" / "cert.pem"
+
+def logged_in():
+    return _cert_path().exists()
+
+def _log_file(name):
+    p = Path(db.DATA_DIR) / name
+    p.parent.mkdir(parents=True, exist_ok=True)
+    return p.open("ab")
+
+def _spawn(args, log_name):
+    cf = cloudflared_path()
+    if not cf: raise RuntimeError("cloudflared is not installed")
+    log = _log_file(log_name)
+    kwargs = {}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+    else:
+        kwargs["start_new_session"] = True
+    return subprocess.Popen([cf] + args, stdout=log, stderr=subprocess.STDOUT, **kwargs)
+
+def _run_cli(args, timeout=90):
+    cf = cloudflared_path()
+    if not cf: raise RuntimeError("cloudflared is not installed (tools/cloudflared.exe missing)")
+    r = subprocess.run([cf] + args, capture_output=True, text=True, timeout=timeout, creationflags=_NO_WINDOW)
+    return r.returncode, (r.stdout or "") + (r.stderr or "")
+
+def _saved_pid():
+    try: return int(db.get_settings().get("cloud_tunnel_pid") or 0)
+    except Exception: return 0
+
+def _pid_alive_cloudflared(pid):
+    if not pid: return False
+    try:
+        if sys.platform == "win32":
+            r = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+                               capture_output=True, text=True, timeout=10, creationflags=_NO_WINDOW)
+            return "cloudflared" in (r.stdout or "").lower()
+        import os, signal
+        os.kill(pid, 0); return True
+    except Exception:
+        return False
+
+def _all_cloudflared_pids():
+    """All cloudflared processes on this machine (managed or started by hand
+    via start-cloudflare-tunnel.bat) — JobPilot allows exactly ONE tunnel."""
+    pids = []
+    try:
+        if sys.platform == "win32":
+            r = subprocess.run(["tasklist", "/FI", "IMAGENAME eq cloudflared.exe", "/FO", "CSV", "/NH"],
+                               capture_output=True, text=True, timeout=15, creationflags=_NO_WINDOW)
+            for line in (r.stdout or "").splitlines():
+                parts = [p.strip().strip('"') for p in line.split(",")]
+                if len(parts) >= 2 and parts[0].lower() == "cloudflared.exe":
+                    try: pids.append(int(parts[1]))
+                    except Exception: pass
+        else:
+            r = subprocess.run(["pgrep", "-x", "cloudflared"], capture_output=True, text=True, timeout=10, creationflags=_NO_WINDOW)
+            pids = [int(x) for x in (r.stdout or "").split() if x.strip().isdigit()]
+    except Exception:
+        pass
+    return pids
+
+def _any_running():
+    if _proc and _proc.poll() is None: return True
+    if _pid_alive_cloudflared(_saved_pid()): return True
+    return bool(_all_cloudflared_pids())
+
+def _kill_pid(pid):
+    try:
+        if sys.platform == "win32":
+            subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=15, creationflags=_NO_WINDOW)
+        else:
+            import os, signal
+            os.kill(pid, signal.SIGTERM)
+    except Exception:
+        pass
+
+def _spawn_remember(args, log_name, mode):
+    proc = _spawn(args, log_name)
+    try: db.set_settings({"cloud_tunnel_mode": mode, "cloud_tunnel_pid": str(proc.pid)})
+    except Exception: pass
+    return proc
+
+def status():
+    global _quick_url
+    settings = db.get_settings()
+    proc_alive = bool(_proc and _proc.poll() is None)
+    # Adopt an orphaned tunnel process from a previous server run (pid persisted)
+    pid_alive = False if proc_alive else _pid_alive_cloudflared(_saved_pid())
+    any_alive = pid_alive or bool(_all_cloudflared_pids())
+    running = proc_alive or any_alive
+    mode = (_mode if proc_alive else (settings.get("cloud_tunnel_mode") or None)) if running else None
+    if running and not mode: mode = "quick"  # externally started tunnel (bat script) is a quick tunnel
+    public_url = ""
+    if mode == "named":
+        public_url = settings.get("cloud_url") or ""
+    elif mode == "quick":
+        public_url = _quick_url or _parse_quick_url()
+    return {"installed": bool(cloudflared_path()), "cloudflared_path": cloudflared_path(),
+            "logged_in": logged_in(), "login_running": bool(_login_proc and _login_proc.poll() is None),
+            "running": running, "mode": mode or "none", "public_url": public_url,
+            "tunnel_name": settings.get("cloud_tunnel_name") or "",
+            "tunnel_id": settings.get("cloud_tunnel_id") or "",
+            "cloud_url": settings.get("cloud_url") or ""}
+
+def _parse_quick_url():
+    try:
+        text = (Path(db.DATA_DIR) / "cloudflared-quick.log").read_text(encoding="utf-8", errors="ignore")
+        m = re.findall(r"https://[a-z0-9-]+\.trycloudflare\.com", text)
+        return m[-1] if m else ""
+    except Exception:
+        return ""
+
+# -- login -------------------------------------------------------------------
+def start_login():
+    global _login_proc
+    if logged_in(): return status()
+    if _login_proc and _login_proc.poll() is None: return status()
+    _login_proc = _spawn(["tunnel", "login"], "cloudflared-login.log")
+    return status()
+
+# -- named tunnel ---------------------------------------------------------
+_HOST_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$")
+_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+
+def setup_named(name, hostname):
+    name = (name or "jobpilot").strip(); hostname = (hostname or "").strip().lower()
+    if not _NAME_RE.match(name): raise ValueError("tunnel name may only contain letters, numbers, - and _")
+    if not _HOST_RE.match(hostname): raise ValueError("enter a valid hostname like jobpilot.example.com")
+    if not logged_in():
+        raise RuntimeError("not signed in to Cloudflare yet — use “Sign in to Cloudflare” first (your browser account is the one that gets connected)")
+    # create (or look up existing tunnel of this name)
+    code, out = _run_cli(["tunnel", "create", name])
+    tid = ""
+    m = re.search(r"\b[0-9a-f]{8}-[0-9a-f-]{27,}\b", out)
+    if m: tid = m.group(0)
+    if not tid:
+        _c2, out2 = _run_cli(["tunnel", "list"])
+        for line in out2.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] == name:
+                tid = parts[0]; break
+    if not tid:
+        raise RuntimeError(f"could not create/find tunnel '{name}': {out.strip()[-300:]}")
+    db.set_settings({"cloud_tunnel_name": name, "cloud_tunnel_id": tid, "cloud_url": f"https://{hostname}"})
+    code2, out2 = _run_cli(["tunnel", "route", "dns", name, hostname])
+    st = status()
+    if code2 != 0:
+        # External DNS (e.g. a free DuckDNS/dpDNS subdomain, no paid domain):
+        # Cloudflare can't create the record, but the user can add a CNAME
+        # at their provider pointing at <tunnel-id>.cfargotunnel.com.
+        st["manual_cname"] = f"{tid}.cfargotunnel.com"
+        st["warning"] = (f"Tunnel created, but {hostname} is not a zone in this Cloudflare account, so DNS couldn't be routed automatically. "
+                         f"Add a CNAME record at your DNS provider (DuckDNS etc.) for {hostname} pointing to {tid}.cfargotunnel.com, then Start tunnel.")
+    return st
+
+def run_named():
+    global _proc, _mode
+    s = db.get_settings()
+    name = s.get("cloud_tunnel_name") or "jobpilot"
+    with _lock:
+        if _any_running():
+            return {**status(), "already_running": True}
+        stop_locked()
+        _proc = _spawn_remember(["tunnel", "run", name], "cloudflared-named.log", "named")
+        _mode = "named"
+    time.sleep(2)
+    return status()
+
+# -- quick tunnel -----------------------------------------------------------
+def start_quick(port):
+    global _proc, _mode, _quick_url
+    with _lock:
+        if _any_running():
+            return {**status(), "already_running": True}
+        stop_locked()
+        _quick_url = ""
+        try: (Path(db.DATA_DIR) / "cloudflared-quick.log").write_bytes(b"")  # no stale URLs
+        except Exception: pass
+        _proc = _spawn_remember(["tunnel", "--url", f"http://127.0.0.1:{port}", "--no-autoupdate"],
+                                "cloudflared-quick.log", "quick")
+        _mode = "quick"
+    for _ in range(25):
+        if _proc.poll() is not None: break
+        _quick_url = _parse_quick_url()
+        if _quick_url: break
+        time.sleep(1)
+    if _quick_url: time.sleep(20)  # let public DNS propagate BEFORE first query (avoids negative-cache poisoning)
+    return status()
+
+def stop_locked():
+    global _proc, _mode, _quick_url
+    if _proc and _proc.poll() is None:
+        try: _proc.terminate()
+        except Exception: pass
+        try: _proc.wait(timeout=6)
+        except Exception:
+            try: _proc.kill()
+            except Exception: pass
+    else:
+        pid = _saved_pid()
+        if pid and _pid_alive_cloudflared(pid): _kill_pid(pid)
+    # Exactly one tunnel may run: Stop also ends tunnels started by hand
+    # (start-cloudflare-tunnel.bat) so Stop really stops everything.
+    for pid in _all_cloudflared_pids():
+        _kill_pid(pid)
+    _proc = None; _mode = None; _quick_url = ""
+    try: db.set_settings({"cloud_tunnel_mode": "", "cloud_tunnel_pid": ""})
+    except Exception: pass
+
+def ensure_persisted(port):
+    """A tunnel the user started keeps running until they press Stop:
+    signing out or closing the browser never stops it, and after an app
+    restart it is adopted (same process/URL) or restarted automatically."""
+    try:
+        s = db.get_settings()
+        mode = s.get("cloud_tunnel_mode") or ""
+        if mode not in ("quick", "named"): return
+        if _any_running():
+            return  # a tunnel is already serving (adopted) — never start a second one
+        db.set_settings({"cloud_tunnel_pid": ""})
+        def _restart():
+            try:
+                if mode == "quick": start_quick(port)
+                else: run_named()
+            except Exception:
+                pass
+        threading.Thread(target=_restart, daemon=True, name="tunnel-resume").start()
+    except Exception:
+        pass
+
+def stop():
+    with _lock:
+        stop_locked()
+        # verify every cloudflared process is really gone (retry once)
+        for _ in range(10):
+            remain = _all_cloudflared_pids()
+            if not remain: break
+            for pid in remain: _kill_pid(pid)
+            time.sleep(0.5)
+    return status()

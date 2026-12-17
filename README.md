@@ -1,0 +1,230 @@
+# JobPilot AI — standalone local app
+
+Automated job search that runs **on your PC**, works **online**, and keeps
+running **in the background** while you do other things.
+
+> Built from `JOBPILOT_AI_DESIGN.md`. The design proposed a cloud stack
+> (Next.js + FastAPI + PostgreSQL + Redis + Celery). For a standalone local
+> app with instant startup, that was adapted to the same module blueprint
+> (Vault → Profile → Discovery → Matching → Generator → Router → Tracker →
+> Inbox) implemented as a zero-install Python + SQLite app. No Docker,
+> no database server, no `npm install` — it starts in about a second.
+
+## Start / stop
+
+- **Start:** double-click **`Start JobPilot.bat`** (or the desktop shortcut
+  “JobPilot AI”), or run `python main.py`. Your browser opens at
+  `http://127.0.0.1:8765/`.
+- **Background:** the agent runs inside the app process, not the browser tab.
+  Close or minimize the browser and it keeps scanning, matching and preparing
+  applications. Re-open the URL (or double-click Start again) any time to see
+  new results. A second launch just re-opens the UI — single instance.
+- **Stop:** double-click **`Stop JobPilot.bat`**.
+
+Requires Python 3.10+ on PATH. PDF/DOCX text extraction uses PyMuPDF /
+python-docx if installed and degrades gracefully if not.
+
+## First run (2 minutes)
+
+1. **Career Vault** — drop in your CV (PDF/DOCX/TXT). Text is extracted
+   locally and *suggested* into your profile; nothing is auto-saved.
+2. **My Profile → ✦ Auto-complete from CV** — upload your CV there and every
+   extracted field is shown for review: your current value, the suggested
+   value (editable if misparsed), and a tick-box per field. Apply only the
+   fields you keep; anything omitted stays blank to fill in the form. Then
+   add skills/target titles and Save (jobs rescore automatically). The
+   agent button sits in the **top bar** — it starts automatically on
+   first run. In Job preferences set **Your country** and **Apply to**:
+   *Local only* (your country), *International only* (outside it), or
+   *All countries*. Worldwide-remote jobs pass both pure scopes; jobs
+   with no stated place are never excluded on scope alone.
+3. **Find jobs** — the agent fetches live openings from Remotive, RemoteOK
+   and Arbeitnow (no API key), de-duplicates them and scores each one
+   (skills 25 · experience 20 · education 15 · role 15 · location 10 ·
+   salary 10 · other 5) with written reasons and hard-constraint checks.
+   The first scan runs automatically on first launch.
+4. **Start agent** (top bar) — from then on it scans in the background
+   (default every 5 minutes). Strong eligible matches are auto-prepared in
+   Hybrid mode; lower scores wait for your approval.
+
+## Applications: email, form, handoff
+
+- **Email jobs** (employer published an address in the listing — JobPilot
+  never guesses one): a tailored email + cover letter is generated **only
+  from facts in your profile** (blanks are omitted, never invented).
+  Approve it, then send. **Email setup is mandatory for sending:** until
+  SMTP host/port/From/password are saved in Settings, the Send button is
+  locked, the backend refuses the send (and logs “Send blocked”), and the
+  draft simply stays unsent. Once configured, sending records the
+  submission evidence.
+- **Online-form jobs:** a **Manual Handoff** is created with the exact
+  continuation link, why automation stopped and what to do. You submit,
+  then click “I submitted it”. CAPTCHA/MFA/tests are always handed to you.
+  **✦ Assist form** (on the handoff) additionally opens the form
+  in a headed Playwright/Chromium browser and fills the fields it can map
+  to your confirmed profile facts (name/email/phone/location/summary/
+  skills/education/experience/languages/availability, cover letter, CV
+  upload) — it leaves passwords, salary, work-authorisation and free-text
+  assessment questions blank, detects CAPTCHA/MFA and **never submits**:
+  the browser stays open for you to finish. One-time setup (source runs):
+  `pip install playwright` then `playwright install chromium`.
+- Duplicates are blocked everywhere: one application per job, ever — and
+  the *same listing on different boards* (e.g. MyJobMag vs another site,
+  different URLs) is merged by normalized title/employer/description
+  fingerprint before applying, so it can never double-send.
+- **Pipelined scanning:** sources stream into a bucket while Matching +
+  Generation workers convert jobs to applications and the Email Agent
+  sends approved ones concurrently. The status-icon panel shows live
+  bucket counters (fetched · converted · auto-approved · sent ·
+  duplicates skipped).
+- **Approval modes** (Settings): *Manual* — drafts wait for your
+  **Approve** button (per-row in Applications, or Approve & send in the
+  detail view; the backend refuses to send unapproved drafts). *Hybrid* —
+  the agent auto-approves eligible 85+ matches and queues the send.
+  *Auto* — same at your match threshold. Email setup is still mandatory
+  before anything actually sends.
+- Every status change is written to the application timeline.
+
+## Optional: AI agents
+
+Settings → **AI agents**: add any OpenAI-compatible provider (OpenAI,
+OpenRouter, Groq, or local Ollama at `http://localhost:11434/v1`) — base
+URL, model and API key, stored only in the local SQLite database.
+The **Generation Agent** then drafts applications with the model (only
+from your confirmed facts, falling back to the local template on any
+error), the **Document Agent** extracts CV fields smarter, the
+**Matching Agent** can explain a score in a job's detail view, and the
+**Inbox Agent** classifies ambiguous replies. With no key, the built-in
+local agents do all of this by rules — the app never depends on AI being
+up. Use **Test AI connection** after saving. Each specialist can be
+delegated independently (Settings → Specialist agents: AI on/off per
+agent, optional per-agent model override); unticked agents stay local.
+The pulse-icon in the top bar opens the live **agent status panel**
+(what's running now + every specialist's engine). Countries/places for
+Local/International scope come from the open **mledoze/countries**
+dataset (245 countries, cached in `data\countries.json`, built-in
+fallback offline) and power the Profile country search.
+
+## Optional: real sending & inbox intelligence
+
+In **Settings** you can store (locally, only on this PC):
+
+- **SMTP** (e.g. Gmail/Outlook app password) → send approved applications
+  from the app.
+- **Gmail OAuth2** (alternative to a Gmail app password): create your own
+  Google OAuth client (Google Cloud Console → APIs & Services →
+  Credentials → type **Desktop app**), paste Client ID + secret in
+  *Settings → Email sending* and click **Connect Gmail**. JobPilot runs
+  the installed-app consent flow, stores the refresh token encrypted and
+  then sends/polls via XOAUTH2. Google does not allow apps to ship a
+  shared OAuth client secret, which is why the client is yours; the
+  app-password path keeps working without it.
+- **IMAP** → the background agent polls your inbox, classifies replies
+  (acknowledgement / interview / assessment / offer / rejection / document
+  request), links them to applications and updates statuses. You can also
+  log responses manually in **Inbox & Responses**.
+- Automation mode: Approval-first / Hybrid (default) / Auto-within-rules,
+  scan interval, match threshold, sources.
+
+It is a single-user app: the setup wizard creates a local account
+(name, email, profile picture, PBKDF2-hashed password in
+`data\account.json`) and can require that password on sign-in. Locally
+it binds only to `127.0.0.1`. All data lives in `data\`
+(`jobpilot.db`, `vault\` originals, `generated\` drafts).
+**Settings → Export** downloads everything as JSON; **Reset** wipes the
+database. Stop the app before copying/deleting `data\`.
+
+## Honest limitations
+
+- Online forms are **assisted, never auto-submitted**: Playwright fills
+  known fields from your profile, but CAPTCHA/MFA/login/tests and the
+  final submit always stay with you (blind automation of CAPTCHA-heavy
+  portals is unreliable — and unsafe to fake).
+- Scanned/image CVs are OCR'd **when Tesseract is installed**
+  (`pip install pytesseract` + the Tesseract binary, or set
+  `TESSERACT_CMD`); without it they are stored with an “OCR unavailable”
+  status instead of failing silently.
+- Stored credentials (SMTP/IMAP passwords, AI keys, Gmail OAuth tokens)
+  are encrypted at rest with a key in `data\secret.key` — backs up/moves
+  with the folder, so treat the whole `data\` folder as private.
+- Live sources are remote-friendly public feeds; add specific jobs
+  manually anytime (Jobs → “Add a job manually”) and they get scored and
+  prepared the same way.
+- Matching is transparent keyword/evidence scoring, not an LLM — scores
+  always come with reasons you can inspect.
+- Single-user by design (the local adaptation of the original cloud
+  design): no multi-tenancy/billing. Cloud runs (Docker/Render/Actions/
+  Tunnel) host the same single-user app behind your account lock.
+
+## Cloud run (Docker)
+
+The project ships a `Dockerfile` + `docker-compose.yml` so JobPilot can
+run 24/7 on a small cloud server while you're away from this machine —
+agents keep scanning, applying and monitoring, and you sign in to the
+deployed URL from anywhere. Deploying needs your own cloud/VPS account
+(JobPilot can't host itself from here):
+
+```bash
+# on the server, after copying this project (set a password in the wizard first!)
+docker compose up -d --build
+# data persists in ./data (SQLite + vault + account) on the volume
+```
+
+The container binds `0.0.0.0:8765` internally; compose publishes it on
+`127.0.0.1` only — put it behind your own HTTPS reverse proxy or VPN
+before exposing it, and save the public URL under Settings → Cloud run.
+Locally, the app still binds `127.0.0.1` only (override with
+`JOBPILOT_HOST` / `JOBPILOT_PORT`; `PORT` is also honoured for
+Render/Railway/Fly).
+
+Ways to run it away from this machine:
+
+| Option | What you get | Notes |
+|---|---|---|
+| **VPS + Docker** (Hetzner, Oracle Free ARM, …) | Live app 24/7 at your URL | Cheapest real option; `docker compose up -d` |
+| **Render** (`render.yaml` blueprint) from GitHub | Live app, managed | Connect repo in Render; persistent disk needs a paid instance |
+| **Railway / Fly.io** from GitHub | Live app, managed | Attach the `data/` volume; set a password first |
+| **GitHub Actions** (`.github/workflows/jobpilot-agent.yml`) | Headless agent every 30 min, no live UI | Private repo only — `data/` is cache-persisted between runs; run `python main.py --headless-scan` |
+| **Cloudflare Tunnel** (`start-cloudflare-tunnel.bat`) | Secure public URL to this machine/VPS, no open ports | Free; needs `cloudflared`. Quick tunnels give a temporary `*.trycloudflare.com` URL; Named Tunnels give a stable one. Set a password first! |
+| GitHub Pages / Cloudflare Pages | — | Static hosting only: cannot run this Python + SQLite server |
+| Cloudflare Workers / D1 | — | Would need a JS rewrite (Workers has no filesystem/Python server); possible future port, not included |
+| Cloudflare Containers | Live container on Cloudflare's network | Beta + Workers Paid; Docker image may work, persistence differs — VPS/Render are simpler today |
+
+**No domain?** Two free routes: (1) the Quick Tunnel above — no account/domain, temporary URL; or
+(2) a free subdomain (e.g. DuckDNS `you.duckdns.org`) + a Named Tunnel: sign in via
+Settings → Cloud run, then add a **CNAME** record at DuckDNS pointing your hostname to
+`<tunnel-id>.cfargotunnel.com` (the app shows this target when automatic DNS routing
+isn't available for external zones), then Start tunnel.
+
+Started tunnels **persist until you press Stop** — signing out or closing
+the browser never stops them, and after an app restart a previously
+started tunnel resumes automatically (same process adopted when still
+alive, otherwise restarted).
+
+## Optional: single-file executable
+
+```powershell
+pyinstaller --onefile --windowed --name JobPilotAI --add-data "static;static" main.py
+```
+(PyInstaller is already installed on this machine. The `.bat` launcher above
+is the recommended path — same app, faster startup, no unpacking delay.)
+
+**Windows installer (Inno Setup):** `installer\JobPilotAI.iss` builds
+`release\JobPilotAI-v1.1.0-Setup.exe` (per-user install, Start Menu +
+optional desktop shortcuts, brand icon from `installer\jobpilot.ico`):
+```powershell
+& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\JobPilotAI.iss
+```
+The build is **unsigned** until you sign it with your own code-signing
+certificate (signing cannot be done without one): `installer\sign-exe.ps1`
+signs `dist\JobPilotAI.exe` + the Setup .exe when a thumbprint/PFX is
+configured — run it and sign *before* building the installer if you want
+the installer itself signed too.
+
+## Tests
+
+```powershell
+python tests\test_core.py
+```
+Covers matching/hard constraints, email extraction safety, generation
+(no invented facts), CV extraction and duplicate-application prevention.

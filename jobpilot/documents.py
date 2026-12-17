@@ -1,0 +1,231 @@
+"""Document text extraction: PDF (PyMuPDF if present), DOCX (python-docx if
+present), plain text, and OCR for scanned PDFs / image files when Tesseract
+(+ pytesseract) is installed. Everything degrades gracefully — originals
+always kept. Profile-field suggestions come from the built-in section-aware
+parser below, enhanced by an AI model when one is configured
+(Settings → AI agents)."""
+import io, os, re, shutil
+
+CATEGORIES = ["CV / Resume","Certificate","Transcript","Professional licence","Testimonial",
+              "Recommendation letter","Employment letter","Portfolio","Cover letter","Other"]
+
+def classify(filename, text=""):
+    n = (filename + " " + (text or "")[:600]).lower()
+    if any(k in n for k in ["cv.", "cv_", "resume", "curriculum vitae"]): return "CV / Resume"
+    if "transcript" in n: return "Transcript"
+    if any(k in n for k in ["recommendation", "reference letter"]): return "Recommendation letter"
+    if any(k in n for k in ["testimonial"]): return "Testimonial"
+    if any(k in n for k in ["employment letter", "appointment letter", "offer letter"]): return "Employment letter"
+    if any(k in n for k in ["certificate", "certification"]): return "Certificate"
+    if any(k in n for k in ["licen"]): return "Professional licence"
+    if any(k in n for k in ["portfolio"]): return "Portfolio"
+    if "cover letter" in n: return "Cover letter"
+    return "Other"
+
+OCR_INSTALL_HINT = ("install Tesseract OCR and run: pip install pytesseract "
+                    "(or set TESSERACT_CMD to the tesseract executable)")
+
+def ocr_available():
+    """True when pytesseract + a tesseract binary are usable."""
+    try:
+        import pytesseract  # noqa: F401
+    except Exception:
+        return False
+    return bool(os.environ.get("TESSERACT_CMD") or shutil.which("tesseract"))
+
+def _ocr_image_bytes(data):
+    """OCR one image (PNG/JPG bytes) -> text ('' when OCR unavailable/fails)."""
+    if not ocr_available():
+        return ""
+    try:
+        import pytesseract
+        from PIL import Image
+        if os.environ.get("TESSERACT_CMD"):
+            pytesseract.pytesseract.tesseract_cmd = os.environ["TESSERACT_CMD"]
+        return pytesseract.image_to_string(Image.open(io.BytesIO(data))).strip()
+    except Exception:
+        return ""
+
+def _ocr_pdf(doc, max_pages=12):
+    """Render PDF pages to images and OCR them (scanned PDFs)."""
+    if not ocr_available():
+        return ""
+    try:
+        import pymupdf
+        zoom = pymupdf.Matrix(2, 2)
+    except Exception:
+        return ""
+    parts = []
+    for page in list(doc)[:max_pages]:
+        try:
+            png = page.get_pixmap(matrix=zoom).tobytes("png")
+            parts.append(_ocr_image_bytes(png))
+        except Exception:
+            continue
+    return "\n".join(p for p in parts if p).strip()
+
+def extract(filename, data):
+    """Returns (text, status)."""
+    low = filename.lower()
+    try:
+        if low.endswith(".pdf"):
+            try:
+                import pymupdf
+                doc = pymupdf.open(stream=data, filetype="pdf")
+                text = "\n".join(p.get_text() for p in doc)
+            except ImportError:
+                import fitz
+                doc = fitz.open(stream=data, filetype="pdf")
+                text = "\n".join(p.get_text() for p in doc)
+            if len(text.strip()) >= 40:
+                return text.strip()[:60000], "extracted"
+            # Scanned / image-only PDF: fall through to OCR when available.
+            ocr = _ocr_pdf(doc)
+            if ocr:
+                return ocr[:60000], "extracted (OCR)"
+            if text.strip():
+                return text.strip()[:60000], "extracted (partial text layer)"
+            if ocr_available():
+                return "", "no-text-found (OCR read no text from this scanned PDF)"
+            return "", f"no-text-found (scanned PDF needs OCR — {OCR_INSTALL_HINT})"
+        if low.endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff")):
+            ocr = _ocr_image_bytes(data)
+            if ocr:
+                return ocr[:60000], "extracted (OCR)"
+            if ocr_available():
+                return "", "no-text-found (OCR read no text from this image)"
+            return "", f"stored (image file — OCR unavailable: {OCR_INSTALL_HINT})"
+        if low.endswith(".docx"):
+            import docx
+            d = docx.Document(io.BytesIO(data))
+            parts = [p.text for p in d.paragraphs if p.text.strip()]
+            for t in d.tables:
+                for r in t.rows:
+                    parts.append(" | ".join(c.text for c in r.cells))
+            text = "\n".join(parts)
+            return text.strip()[:60000], ("extracted" if text.strip() else "no-text-found")
+        if low.endswith((".txt", ".md", ".csv")):
+            return data.decode("utf-8", "ignore").strip()[:60000], "extracted"
+    except Exception as e:
+        return "", f"extraction-failed: {type(e).__name__}"
+    return "", "stored (no text extraction for this file type in local MVP)"
+
+EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+PHONE_RE = re.compile(r"(\+?\d[\d\s\-()]{7,}\d)")
+
+_HEADERS = {
+    "summary": r"professional summary|summary|profile|about me|objective|career objective",
+    "experience": r"work experience|professional experience|employment history|work history|experience",
+    "education": r"education|academic background|educational background|qualifications",
+    "skills": r"skills|technical skills|core competencies|competencies|expertise|key skills",
+    "certifications": r"certifications?|certificates|professional certifications|licenses?|licences?",
+    "languages": r"languages?|spoken languages?",
+}
+_HEADER_RE = re.compile(r"^(" + "|".join(_HEADERS.values()) + r")\s*:?$", re.I)
+_INLINE_RE = re.compile(r"^(skills?|languages?|location|certifications?)\s*:\s*(.+)$", re.I)
+
+def _clean_line(s):
+    return re.sub(r"^[\s\-•·*#>]+", "", (s or "").strip()).strip()
+
+def suggest_profile_fields(text):
+    """Built-in offline Document Engine (open-source heuristics, no AI needed):
+    section-aware CV parsing. Suggestions ONLY — the user reviews/edits them
+    before anything is saved. When an AI model is configured, its extraction
+    is merged over these; when not, this engine still does the job locally."""
+    out = {}
+    if not text: return out
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    low = text.lower()
+
+    # --- contact facts -------------------------------------------------------
+    m = EMAIL_RE.search(text)
+    if m: out["email"] = m.group(0)
+    for m in PHONE_RE.finditer(text):
+        cand = m.group(1).strip()
+        if len(re.sub(r"\D", "", cand)) >= 9 and not re.match(r"(?:19|20)\d\d[-/]\d\d[-/]\d\d", cand):
+            out["phone"] = cand; break
+
+    # --- section-aware parse ---------------------------------------------------
+    sections = {k: [] for k in _HEADERS}
+    current = None
+    for raw in lines:
+        hm = _HEADER_RE.match(raw)
+        if hm:
+            head = hm.group(1).lower()
+            for key, pat in _HEADERS.items():
+                if re.fullmatch(pat, head): current = key; break
+            continue
+        im = _INLINE_RE.match(raw)
+        if im and im.group(1).lower() in ("skill", "skills", "language", "languages", "certification", "certifications"):
+            key = "skills" if "skill" in im.group(1).lower() else ("languages" if "language" in im.group(1).lower() else "certifications")
+            sections[key].append(_clean_line(im.group(2)))
+            continue
+        if current:
+            sections[current].append(_clean_line(raw))
+    def sec_text(key, limit=500, max_lines=8):
+        parts = [p for p in sections.get(key, []) if p][:max_lines]
+        return " ".join(parts)[:limit].strip()
+    if sec_text("summary"): out["summary"] = sec_text("summary", 500, 5)
+    if sec_text("experience", 600, 8): out["experience"] = sec_text("experience", 600, 8)
+    if sec_text("education", 400, 5): out["education"] = sec_text("education", 400, 5)
+    if sec_text("certifications", 400, 6): out["certifications"] = sec_text("certifications", 400, 6)
+    if sec_text("languages", 150, 3): out["languages"] = sec_text("languages", 150, 3).strip(",")[:150]
+
+    # --- skills: section tokens first, then known-skill scan -------------------
+    from .matching import KNOWN_SKILLS
+    pretty = {"Javascript":"JavaScript","Typescript":"TypeScript","Postgresql":"PostgreSQL",
+              "Power Bi":"Power BI","C#":"C#","Aws":"AWS"}
+    skill_tokens = []
+    for line in sections.get("skills", []):
+        for tok in re.split(r"[,;|•·]", line):
+            tok = tok.strip().strip("•·- ")
+            if 2 <= len(tok) <= 40 and tok.lower() not in _HEADERS: skill_tokens.append(tok)
+    for s in KNOWN_SKILLS:
+        if s in low:
+            label = pretty.get(s.title() if s.islower() else s, s.title() if s.islower() else s)
+            if label.lower() not in [t.lower() for t in skill_tokens]: skill_tokens.append(label)
+    # dedupe preserving order
+    seen, uniq = set(), []
+    for t in skill_tokens:
+        if t.lower() not in seen: seen.add(t.lower()); uniq.append(t)
+    if uniq: out["skills"] = ", ".join(uniq[:25])
+
+    # --- fallbacks when sections are absent --------------------------------------
+    if "education" not in out:
+        for i, l in enumerate(lines):
+            if any(k in l.lower() for k in ["bachelor", "master", "phd", "diploma", "degree"]):
+                cand = l + ((" " + lines[i+1]) if i + 1 < len(lines) and len(lines[i+1]) < 90 else "")
+                out["education"] = cand.strip()[:300]; break
+    if "experience" not in out:
+        m = re.search(r"(\d+)\+?\s*(?:years|yrs)[^\n]{0,60}", low)
+        if m: out["experience"] = text[max(0, m.start()-40): m.end()+120].replace("\n", " ").strip()[:300]
+    if "languages" not in out:
+        m = re.search(r"(?:languages?|spoken)\s*[:\-]\s*([A-Za-z ,/&+]+)", text, re.I)
+        if m: out["languages"] = m.group(1).strip().strip(",")[:120]
+
+    # --- name (first plausible person-name line in the header block) -------------
+    _title_words = {"curriculum","vitae","resume","cv","summary","experience","education","skills",
+                    "phone","email","address","location","linkedin","portfolio","profile"}
+    for l in lines[:6]:
+        words = l.split()
+        if EMAIL_RE.search(l) or any(w.lower().strip(":") in _title_words for w in words): continue
+        if 2 <= len(words) <= 5 and all(re.fullmatch(r"[A-Za-zÀ-ÿ.'-]+", w) for w in words):
+            out["full_name"] = l[:80]; break
+    if "full_name" not in out and lines and 2 <= len(lines[0].split()) <= 5 and not EMAIL_RE.search(lines[0]):
+        out["full_name"] = lines[0][:80]
+
+    # --- location: explicit label, else a known country in the header block ------
+    m = re.search(r"(?:location|based in|address)\s*[:\-]\s*([A-Za-z][A-Za-z ,]{2,40})", text, re.I)
+    if m: out["location"] = m.group(1).strip()[:80]
+    else:
+        try:
+            from .matching import COUNTRIES
+            for l in lines[:12]:
+                ll = l.lower()
+                for country in COUNTRIES:
+                    if re.search(r"(?<![a-z])" + re.escape(country) + r"(?![a-z])", ll):
+                        out["location"] = l.strip(" |·-")[:80]; break
+                if "location" in out: break
+        except Exception:
+            pass
+    return {k: v for k, v in out.items() if v and str(v).strip()}

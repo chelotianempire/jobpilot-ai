@@ -1,0 +1,37 @@
+JobPilot AI v1.1.0 — quick start
+================================
+
+1. Double-click JobPilotAI.exe
+   - Windows may show a SmartScreen warning (this build is unsigned):
+     click "More info" -> "Run anyway".
+   - Your browser opens http://127.0.0.1:8765/ automatically.
+
+2. Follow the setup wizard (about 2 minutes):
+   - Account: name, email, profile picture, password (stored hashed on
+     this computer only). Tick "Require password" to lock the app.
+   - Profile: location, skills, target titles are mandatory.
+   - Optional: upload your CV to auto-fill the profile (review it!).
+   - Email (SMTP): required before the app can SEND applications.
+     Skipping is fine — sending stays locked until you add it in Settings.
+   - Connect (optional): start a no-account Quick Tunnel for a public
+     URL, or sign in to a free Cloudflare account for a permanent one.
+
+3. Press "Start using JobPilot" — the background agent starts finding
+   and scoring real jobs immediately, and keeps working when you close
+   the browser. Use the Start/Pause button (top bar) and the pulse icon
+   (status + what's running now) anytime.
+
+Your data (SQLite database, CVs, account) lives in the data\ folder
+NEXT TO the exe — keep the exe in a folder you own (Desktop/Documents),
+not Program Files. Moving the exe moves the app; backup = copy data\.
+
+Stop the app: close JobPilotAI.exe in Task Manager, or use the
+Stop JobPilot.bat if you also use the source version.
+
+Cloud / 24-7: see README.md in this package (Docker, Render blueprint,
+GitHub Actions workflow, Cloudflare Tunnel script for the source build).
+
+v1.1.0 adds: "Assist form" on manual handoffs (Playwright fills known
+fields in a browser it leaves open for you — it never submits), OCR for
+scanned CVs when Tesseract is installed, encrypted credential storage,
+and optional Gmail OAuth2 in Settings -> Email sending.

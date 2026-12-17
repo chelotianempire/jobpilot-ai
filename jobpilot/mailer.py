@@ -1,0 +1,193 @@
+"""SMTP sending (only when SMTP is configured locally) + IMAP inbox polling.
+With no SMTP configured, applications are saved as ready-to-send drafts /
+.eml files — never falsely marked sent.
+
+Gmail OAuth2 (optional alternative to an SMTP/IMAP app password): when the
+user connects Gmail with their OWN Google OAuth client (Settings → Email),
+a refresh token is stored (encrypted, see credstore) and sending/polling
+use XOAUTH2. App-password SMTP/IMAP continues to work unchanged.
+"""
+import base64, email, email.policy, hashlib, imaplib, json, mimetypes, smtplib
+import urllib.parse, urllib.request
+from email.message import EmailMessage
+from pathlib import Path
+
+GMAIL_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+GMAIL_TOKEN_URL = "https://oauth2.googleapis.com/token"
+# IMAP XOAUTH2 requires the full-mail scope; it also covers gmail.send.
+GMAIL_SCOPES = ["https://mail.google.com/"]
+
+
+def gmail_connected(s):
+    return bool((s.get("gmail_refresh_token") or "").strip()
+                and (s.get("gmail_client_id") or "").strip()
+                and (s.get("gmail_client_secret") or "").strip())
+
+
+def gmail_auth_url(client_id, redirect_uri, state):
+    q = urllib.parse.urlencode({
+        "client_id": client_id, "redirect_uri": redirect_uri,
+        "response_type": "code", "scope": " ".join(GMAIL_SCOPES),
+        "access_type": "offline", "prompt": "consent", "state": state,
+    })
+    return GMAIL_AUTH_URL + "?" + q
+
+
+def _post_form(url, params):
+    data = urllib.parse.urlencode(params).encode()
+    req = urllib.request.Request(url, data=data, headers={
+        "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode("utf-8", "ignore"))
+
+
+def gmail_exchange_code(s, code, redirect_uri):
+    """Authorization code -> token dict (contains refresh_token on consent)."""
+    return _post_form(GMAIL_TOKEN_URL, {
+        "code": code, "client_id": s.get("gmail_client_id", ""),
+        "client_secret": s.get("gmail_client_secret", ""),
+        "redirect_uri": redirect_uri, "grant_type": "authorization_code"})
+
+
+def gmail_access_token(s):
+    """Fresh access token from the stored refresh token. Raises on failure."""
+    tok = _post_form(GMAIL_TOKEN_URL, {
+        "client_id": s.get("gmail_client_id", ""),
+        "client_secret": s.get("gmail_client_secret", ""),
+        "refresh_token": s.get("gmail_refresh_token", ""),
+        "grant_type": "refresh_token"})
+    if not tok.get("access_token"):
+        raise RuntimeError(f"Gmail token refresh failed: {tok.get('error_description') or tok.get('error') or 'no access_token'}")
+    return tok["access_token"]
+
+
+def xoauth2_string(user, access_token):
+    raw = f"user={user}\x01auth=Bearer {access_token}\x01\x01"
+    return base64.b64encode(raw.encode()).decode()
+
+def smtp_missing(s):
+    """List of missing pieces — email sending is MANDATORY-configured:
+    host, valid port, a From address, and a password when a username is set.
+    A connected Gmail OAuth (refresh token) replaces host/port/password:
+    Gmail defaults apply and the account email is in smtp_user/from."""
+    if gmail_connected(s):
+        miss = []
+        frm = (s.get("smtp_from") or s.get("smtp_user") or "").strip()
+        if "@" not in frm: miss.append("From address (your Gmail address)")
+        return miss
+    miss = []
+    if not (s.get("smtp_host") or "").strip(): miss.append("SMTP host")
+    try:
+        port = int(s.get("smtp_port") or 0)
+        if not (1 <= port <= 65535): miss.append("SMTP port")
+    except Exception: miss.append("SMTP port")
+    frm = (s.get("smtp_from") or s.get("smtp_user") or "").strip()
+    if "@" not in frm: miss.append("From address (your sending email)")
+    if (s.get("smtp_user") or "").strip() and not (s.get("smtp_pass") or "").strip():
+        miss.append("SMTP password / app password")
+    return miss
+
+def smtp_ready(s):
+    return not smtp_missing(s)
+
+def build_message(settings, profile, application, attachments):
+    """attachments: list of (filename, bytes)."""
+    msg = EmailMessage()
+    frm = settings.get("smtp_from") or settings.get("smtp_user") or profile.get("email","")
+    msg["From"] = frm
+    msg["To"] = application.get("recipient","")
+    msg["Subject"] = application.get("subject","")
+    msg.set_content(application.get("body",""))
+    for fname, data in attachments:
+        ctype, _ = mimetypes.guess_type(fname)
+        maintype, subtype = (ctype or "application/octet-stream").split("/", 1)
+        msg.add_attachment(data, maintype=maintype, subtype=subtype, filename=fname)
+    return msg
+
+def eml_bytes(settings, profile, application, attachments):
+    return build_message(settings, profile, application, attachments).as_bytes()
+
+def send_email(settings, profile, application, attachments):
+    """Returns provider ref. Raises on failure (caller records it).
+    Gmail OAuth (when connected) authenticates with XOAUTH2 instead of a
+    password, against Gmail's SMTP defaults unless overridden."""
+    msg = build_message(settings, profile, application, attachments)
+    oauth = gmail_connected(settings)
+    host = (settings.get("smtp_host") or "").strip() or ("smtp.gmail.com" if oauth else "")
+    port = int(settings.get("smtp_port") or (587 if oauth else 587))
+    user = settings.get("smtp_user","") or (settings.get("smtp_from","") if oauth else "")
+    pw = settings.get("smtp_pass","")
+    tls = (settings.get("smtp_tls") or "true").lower() == "true"
+    if tls and port == 465:
+        srv = smtplib.SMTP_SSL(host, port, timeout=25)
+    else:
+        srv = smtplib.SMTP(host, port, timeout=25)
+        if tls: srv.starttls()
+    try:
+        if oauth:
+            token = xoauth2_string(user, gmail_access_token(settings))
+            code, resp = srv.docmd("AUTH XOAUTH2 " + token)
+            if code != 235:
+                raise smtplib.SMTPAuthenticationError(code, resp)
+        elif user:
+            srv.login(user, pw)
+        srv.send_message(msg)
+    finally:
+        try: srv.quit()
+        except Exception: pass
+    return f"{'gmail-oauth' if oauth else 'smtp'}:{host}:{application.get('recipient','')}"
+
+# --- Inbox -----------------------------------------------------------------
+KEYWORDS = [
+    ("Interview", ["interview", "schedule a call", "meet with", "video call"]),
+    ("Assessment", ["assessment", "test task", "coding test", "take-home", "online test"]),
+    ("Offer", ["offer letter", "pleased to offer", "job offer", "congratulations, we would like to offer"]),
+    ("Rejected", ["unfortunately", "regret to inform", "not selected", "decided to move forward with another"]),
+    ("Document request", ["please send", "kindly share", "attach your", "provide your certificate", "academic documents"]),
+    ("Acknowledgement", ["thank you for applying", "application received", "received your application", "we have received"]),
+]
+def classify(subject, excerpt):
+    t = ((subject or "") + " " + (excerpt or "")).lower()
+    for label, words in KEYWORDS:
+        if any(w in t for w in words): return label
+    return "Other"
+
+def poll_imap(settings, limit=20):
+    """Returns list of dicts {external_id,sender,subject,excerpt,category,received_at}.
+    Uses IMAP XOAUTH2 when Gmail is connected (imap_host defaults to
+    imap.gmail.com), otherwise username + (app) password."""
+    oauth = gmail_connected(settings)
+    host = (settings.get("imap_host","") or "").strip() or ("imap.gmail.com" if oauth else "")
+    user = settings.get("imap_user","") or (settings.get("smtp_user","") if oauth else "")
+    pw = settings.get("imap_pass","")
+    if not oauth and not (host and user and pw): return []
+    if oauth and not user: return []
+    port = int(settings.get("imap_port") or 993)
+    out = []
+    box = imaplib.IMAP4_SSL(host, port)
+    try:
+        if oauth:
+            sasl = xoauth2_string(user, gmail_access_token(settings))
+            box.authenticate("XOAUTH2", lambda _resp, _s=sasl: _s.encode())
+        else:
+            box.login(user, pw)
+        box.select("INBOX", readonly=True)
+        _, data = box.search(None, "(SINCE 14d)")
+        ids = (data[0].split() if data and data[0] else [])[-60:]
+        for mid in ids[:limit * 3]:
+            _, msgdata = box.fetch(mid, "(RFC822.HEADER BODY.PEEK[HEADER])")
+            if not msgdata or not msgdata[0]: continue
+            raw = msgdata[0][1]
+            m = email.message_from_bytes(raw, policy=email.policy.default)
+            frm = str(m.get("From","")); subj = str(m.get("Subject","")); date = str(m.get("Date",""))
+            mid_hdr = str(m.get("Message-ID","")) or f"{frm}|{subj}|{date}|{mid.decode()}"
+            ext = hashlib.sha256(mid_hdr.encode()).hexdigest()
+            excerpt = subj
+            out.append({"external_id": ext, "sender": frm[:300], "subject": subj[:400],
+                        "excerpt": excerpt, "category": classify(subj, ""),
+                        "received_at": date})
+            if len(out) >= limit: break
+    finally:
+        try: box.logout()
+        except Exception: pass
+    return out

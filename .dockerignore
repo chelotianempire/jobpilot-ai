@@ -1,0 +1,8 @@
+data/
+build/
+dist/
+__pycache__/
+*.pyc
+.idea/
+.git/
+*.spec

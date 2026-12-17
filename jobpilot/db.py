@@ -125,7 +125,8 @@ def execute(sql, args=()):
 DEFAULT_SETTINGS = {
     "agent_enabled": "false", "agent_interval": "300", "automation_mode": "hybrid",
     "match_threshold": "70", "sources": "remotive,remoteok,arbeitnow,myjobmag,brightermonday,jobwebkenya,careers",
-    "career_pages": "",
+    "career_pages": "", "report_email": "", "daily_report_time": "18:00",
+    "last_report_date": "", "cloud_report_enabled": "true",
     "smtp_host": "", "smtp_port": "587", "smtp_user": "", "smtp_pass": "", "smtp_from": "",
     "smtp_tls": "true", "imap_host": "", "imap_port": "993", "imap_user": "", "imap_pass": "",
     "email_signature": "",

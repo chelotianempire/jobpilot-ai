@@ -8,6 +8,10 @@ services:
       # Bind inside the container; publish only via the port mapping below.
       JOBPILOT_HOST: "0.0.0.0"
       JOBPILOT_PORT: "8765"
+      # Cloud mode: unattended email-only pipeline (eligible matches
+      # auto-approved + sent; daily report emailed/saved). Remove to run
+      # in normal interactive mode inside the container.
+      JOBPILOT_CLOUD: "1"
     ports:
       # Localhost-only by default. For remote access put it behind your own
       # HTTPS reverse proxy / VPN — never expose plain HTTP publicly with

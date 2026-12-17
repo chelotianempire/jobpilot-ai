@@ -183,6 +183,23 @@ Locally, the app still binds `127.0.0.1` only (override with
 `JOBPILOT_HOST` / `JOBPILOT_PORT`; `PORT` is also honoured for
 Render/Railway/Fly).
 
+**Cloud mode (`JOBPILOT_CLOUD=1` — set by the Dockerfile/compose/Render
+blueprint and `--headless-scan`):** the unattended pipeline for running
+while your own machine is off. It is **email-only** — listings without an
+employer-published application email (found on the listing or its detail
+page; board service addresses don't count) are skipped entirely, never
+queued as manual handoffs. Eligible matches at/above your match threshold
+are thoroughly scored (scope, experience limit, deadline checks) and must
+also pass a strict requirements gate — no senior-titled roles, asked-for
+years within your experience (+1 stretch), at least 60% of listed skills
+covered, and a target-role title match — then they are **auto-approved and
+sent with no human queue**; everything else is counted as skipped
+(no-email / below-threshold / expired / unmet-requirements) in the scan detail. Once a day at *Daily report time*
+(Settings → Automation; server-local time, UTC on GitHub runners) it
+emails a report (scans, sent/failed applications, employer replies) to
+*Cloud report email* (default: your sending address) and saves it under
+`data\reports\`. Local interactive runs are unaffected.
+
 Ways to run it away from this machine:
 
 | Option | What you get | Notes |
@@ -216,7 +233,7 @@ pyinstaller --onefile --windowed --name JobPilotAI --add-data "static;static" ma
 is the recommended path — same app, faster startup, no unpacking delay.)
 
 **Windows installer (Inno Setup):** `installer\JobPilotAI.iss` builds
-`release\JobPilotAI-v1.1.13-Setup.exe` (per-user install, Start Menu +
+`release\JobPilotAI-v1.1.14-Setup.exe` (per-user install, Start Menu +
 optional desktop shortcuts, brand icon from `installer\jobpilot.ico`):
 ```powershell
 & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\JobPilotAI.iss

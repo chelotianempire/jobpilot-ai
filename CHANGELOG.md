@@ -1,5 +1,28 @@
 # Changelog
 
+## v1.1.14 — Cloud run mode: email-only, auto-send, daily report
+
+### Highlights
+- **Cloud mode (`JOBPILOT_CLOUD=1`; Dockerfile/compose/Render blueprint and
+  `--headless-scan` set it):** the unattended pipeline for when your own
+  machine is off. **Email-only** — listings without an employer-published
+  application email (listing or detail page; board service addresses don't
+  count) are skipped entirely, never queued as manual handoffs.
+  Thoroughly scored eligible matches at/above threshold must also pass a
+  strict requirements gate — no senior-titled roles, asked-for years within
+  your experience (+1 stretch), at least 60% of listed skills covered,
+  target-role title match, education met — then they are **auto-approved
+  and sent with no human queue**; everything else is counted as skipped
+  (no-email / below-threshold / expired / unmet-requirements) in the scan detail.
+- **Scheduled daily report:** once a day at *Daily report time*
+  (Settings → Automation, server-local; UTC on GitHub runners) the cloud
+  run emails an activity report (scans, sent/failed applications with
+  recipients and references, employer replies) to *Cloud report email*
+  (default your sending address) and saves it under `data\reports\`.
+  Headless Actions runs (every 30 min) only report when due.
+- Live-feed stats, upsert preservation, skills-coverage scoring and
+  structured templates carry over from the v1.1.13 development line.
+
 ## v1.1.13 — Tabs reload into the new build after sign-in
 
 ### Highlights

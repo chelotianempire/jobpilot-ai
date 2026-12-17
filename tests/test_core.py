@@ -1054,4 +1054,68 @@ assert score_job(_broad, job)["components"]["skills"] >= 12
 _dash = _api_mod.dashboard()
 assert "jobs_live" in _dash and "matches_live" in _dash and _dash["jobs_live"] <= _dash["jobs_total"], _dash.get("jobs_live")
 
+# Cloud mode: email-only pipeline — eligible email jobs auto-approve+send,
+# no-email listings are skipped entirely (never queued as handoffs)
+import os as _osmod
+_cloud_prev = _osmod.environ.get("JOBPILOT_CLOUD")
+_osmod.environ["JOBPILOT_CLOUD"] = "1"
+_orig_mj_fetcher = _agent_mod.discovery.FETCHERS["myjobmag"]
+_cloud_desc = "Accountant required. Excel, QuickBooks, accounting, bachelor degree, 3 years experience, salary $6,000. Nairobi."
+_cloud_jobs = [
+    {"title": "Accountant", "company": "CloudNoEmailCo", "url": "https://probe.example/cloud-noemail",
+     "description": _cloud_desc, "requirements": "", "location": "Nairobi, Kenya", "arrangement": "On-site",
+     "salary": "$6,000", "apply_email": "", "source": "ProbeCloud", "published_at": ""},
+    {"title": "Accountant", "company": "CloudEmailCo", "url": "https://probe.example/cloud-email",
+     "description": _cloud_desc, "requirements": "", "location": "Nairobi, Kenya", "arrangement": "On-site",
+     "salary": "$6,000", "apply_email": "hr@cloudemail.co.ke", "source": "ProbeCloud", "published_at": ""}]
+_agent_mod.discovery.FETCHERS["myjobmag"] = lambda: list(_cloud_jobs)
+_orig_detail2 = _agent_mod.discovery._fetch_html_browser
+_agent_mod.discovery._fetch_html_browser = lambda url, timeout=15: "<html><body><p>Apply on our careers page online.</p></body></html>"
+db.set_settings({"sources": "myjobmag", "automation_mode": "approval"})  # cloud overrides approval-first to auto
+db.update_profile({"apply_scope": "all", "locations_pref": "Nairobi, Remote", "target_titles": "Accountant, Finance Officer",
+                   "skills": "Excel, QuickBooks, Accounting", "experience": "4 years accountant",
+                   "summary": "Accountant with 4 years experience", "education": "BCom degree, University of Nairobi, 2022",
+                   "min_salary": "5000"})
+try:
+    _cres = _agent_mod.AGENT.scan_once("test-cloud")
+finally:
+    _agent_mod.discovery.FETCHERS["myjobmag"] = _orig_mj_fetcher
+    _agent_mod.discovery._fetch_html_browser = _orig_detail2
+    if _cloud_prev is None: _osmod.environ.pop("JOBPILOT_CLOUD", None)
+    else: _osmod.environ["JOBPILOT_CLOUD"] = _cloud_prev
+_pipe = _cres.get("pipeline") or {}
+assert _pipe.get("cloud_skipped_no_email", 0) >= 1, _cres
+_capp_row = db.row("SELECT a.* FROM applications a JOIN jobs j ON j.id=a.job_id WHERE j.company='CloudEmailCo'")
+assert _capp_row and _capp_row["method"] == "email" and _capp_row["status"] == "Prepared", _capp_row  # auto-approved, send attempted (blocked without creds)
+assert db.row("SELECT a.id FROM applications a JOIN jobs j ON j.id=a.job_id WHERE j.company='CloudNoEmailCo'") is None
+
+# Cloud daily report: builds, saves, and emails via the configured sender
+_sent_cap = {}
+_orig_send, _orig_ready = _agent_mod.mailer.send_email, _agent_mod.mailer.smtp_ready
+_agent_mod.mailer.smtp_ready = lambda s: True
+_agent_mod.mailer.send_email = lambda settings, profile, application, attachments: (_sent_cap.update(application), "smtp:test")[1]
+try:
+    _rep = _agent_mod.send_report({**db.get_settings(), "report_email": "me@probe.co.ke"}, since_iso="2000-01-01T00:00:00+00:00")
+finally:
+    _agent_mod.mailer.send_email = _orig_send; _agent_mod.mailer.smtp_ready = _orig_ready
+assert _rep["sent"] is True and _sent_cap.get("recipient") == "me@probe.co.ke" and "JobPilot AI cloud report" in _rep["report"], _rep.get("detail")
+assert Path(_rep["path"]).exists()
+
+# Cloud requirements gate: senior titles and under-covered skill sets never auto-send
+_senior_job = {"title": "Senior Accountant", "company": "CloudSeniorCo", "description": _cloud_desc,
+               "requirements": "", "location": "Nairobi, Kenya", "arrangement": "On-site", "salary": "$6,000",
+               "apply_email": "hr@cloudsenior.co.ke", "source": "ProbeCloud", "published_at": ""}
+_met_s, _reasons_s = _agent_mod._cloud_requirements_met(_senior_job, score_job(db.get_profile(), _senior_job), db.get_profile())
+assert not _met_s and any("senior" in r for r in _reasons_s), _reasons_s
+_lowcov_job = {"title": "Accountant", "company": "CloudGapCo",
+               "description": "Accountant required. Python, JavaScript, SQL, AWS, Docker, Kubernetes, bachelor degree, 3 years experience, salary $6,000.",
+               "requirements": "", "location": "Nairobi, Kenya", "arrangement": "On-site", "salary": "$6,000",
+               "apply_email": "hr@cloudgap.co.ke", "source": "ProbeCloud", "published_at": ""}
+_met_l, _reasons_l = _agent_mod._cloud_requirements_met(_lowcov_job, score_job(db.get_profile(), _lowcov_job), db.get_profile())
+assert not _met_l and any("skills coverage" in r for r in _reasons_l), _reasons_l
+_okjob_row = db.row("SELECT * FROM jobs WHERE company='CloudEmailCo'")
+assert _okjob_row
+_met_ok, _reasons_ok = _agent_mod._cloud_requirements_met(_okjob_row, score_job(db.get_profile(), _okjob_row), db.get_profile())
+assert _met_ok, _reasons_ok
+
 print("ALL CORE TESTS PASSED")

@@ -88,12 +88,21 @@ def main():
     if "--headless-scan" in sys.argv:
         """Cloud/cron mode (GitHub Actions, serverless cron): run one full
         pipeline scan (fetch -> score -> convert -> auto-approve -> send),
-        print a JSON summary and exit. No web server, no browser."""
+        print a JSON summary and exit. No web server, no browser.
+        JOBPILOT_CLOUD=1 semantics: email-only listings, eligible matches
+        auto-approved + sent unattended, daily report when due."""
+        os.environ.setdefault("JOBPILOT_CLOUD", "1")
         from jobpilot import db as _db
         _db.connect()
-        from jobpilot.agent import AGENT
+        from jobpilot.agent import AGENT, maybe_cloud_report
         res = AGENT.scan_once("headless cloud run")
-        print(json.dumps(res, default=str))
+        _report = None
+        try:
+            _rep = maybe_cloud_report()
+            if _rep: _report = {k: _rep.get(k) for k in ("sent", "detail", "path")}
+        except Exception:
+            pass
+        print(json.dumps({**res, "report": _report}, default=str))
         sys.exit(0 if res.get("ok") else 1)
     if "--stop" in sys.argv:
         print("Stop: close the JobPilot window / use Stop JobPilot.bat, or end pythonw running main.py")

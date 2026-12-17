@@ -1,14 +1,50 @@
 """Background agent: discovery -> matching -> (policy-aware) preparation/sending
 -> handoffs -> inbox. Runs in a daemon thread inside the local app process, so
 it keeps working after the browser/UI is closed or minimized."""
-import json, queue, threading, time
+import json, os, queue, threading, time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 _PREPARE_LOCK = threading.RLock()  # serialize draft creation (idempotency under concurrency)
 
+def _cloud_mode():
+    """Unattended cloud run (VPS/Docker/Render/GitHub Actions/headless):
+    JOBPILOT_CLOUD=1. In cloud mode scans are EMAIL-ONLY (listings without a
+    found application email are skipped, never handoffs), eligible matches
+    auto-approve + send with no human queue, and a daily report is due."""
+    return os.environ.get("JOBPILOT_CLOUD", "").strip().lower() in ("1", "true", "yes")
+
 from . import cleanup, db, discovery, generator, llm, mailer, notify, places
-from .matching import score_job
+from .matching import KNOWN_SKILLS, _required_years, _years, score_job
+
+def _cloud_requirements_met(job, res, profile):
+    """Strict unattended-send gate for cloud mode: most stated requirements
+    must demonstrably be met — no senior-titled roles, asked-for years within
+    the candidate's experience (+1 stretch), at least 60% of listed skills
+    covered, a target-role title match, and education met when demanded.
+    Returns (met, reasons[]) — reasons feed the skipped counter/report."""
+    import re as _re
+    reasons = []
+    title_l = (job.get("title") or "").lower()
+    if _re.search(r"\b(senior|sr\.?|lead|principal|chief|director|executive|head of|vp|vice president)\b", title_l):
+        reasons.append("senior-level title")
+    text = ((job.get("title") or "") + " " + (job.get("description") or "") + " " + (job.get("requirements") or "")).lower()
+    need = _required_years(text)
+    have = _years((profile.get("experience", "") or "") + " " + (profile.get("summary", "") or "")) or 0
+    if need is not None and need > have + 1:
+        reasons.append(f"asks ~{need}+ years (you have ~{have})")
+    prof_skills = {s.strip().lower() for s in _re.split(r"[,;]", profile.get("skills", "") or "") if s.strip()}
+    job_skills = [s for s in KNOWN_SKILLS if s in text]
+    if len(job_skills) >= 3:
+        cov = len([s for s in job_skills if s in prof_skills]) / len(job_skills)
+        if cov < 0.6:
+            reasons.append(f"skills coverage {cov:.0%} < 60%")
+    comps = res.get("components") or {}
+    if comps.get("role", 0) < 9:
+        reasons.append("title does not match your target roles")
+    if comps.get("education", 0) < 10 and any(w in text for w in ("bachelor", "master", "phd", "degree required", "qualification required")):
+        reasons.append("education requirement unmet")
+    return (not reasons), reasons
 
 def _generate_smart(settings, profile, job, attachments, style="standard"):
     """Generation Agent: AI model when delegated+configured, local template otherwise."""
@@ -69,6 +105,8 @@ class Agent:
         return {"active": False, "fetched": 0, "new_jobs": 0, "scored": 0,
                 "applications_created": 0, "auto_approved": 0, "sent": 0, "send_failed": 0,
                 "handoffs": 0, "duplicates_skipped": 0, "in_bucket": 0, "sending_now": 0,
+                "cloud_skipped_no_email": 0, "cloud_skipped_below": 0, "cloud_skipped_expired": 0,
+                "cloud_skipped_requirements": 0,
                 "errors": []}
 
     def _pipe_inc(self, key, by=1):
@@ -170,6 +208,8 @@ class Agent:
                         continue
                     interval = max(60, int(settings.get("agent_interval") or 300))
                     self.next_scan_at = (datetime.now(timezone.utc) + timedelta(seconds=max(0, interval - waited))).isoformat()
+                    try: maybe_cloud_report(settings)
+                    except Exception: pass
                     self._stop.wait(10); waited += 10
                     if waited >= interval:
                         waited = 0
@@ -358,7 +398,9 @@ class Agent:
                       f"{snap['applications_created']} converted to applications "
                       f"({snap['auto_approved']} auto-approved, {snap['sent']} sent, {snap['send_failed']} send-failed), "
                       f"{snap['handoffs']} handoffs, {snap['duplicates_skipped']} duplicates skipped"
-                      + (f"; errors: {'; '.join(snap['errors'][:3])}" if snap["errors"] else "") + _skip_note + inbox_note)
+                      + (f"; errors: {'; '.join(snap['errors'][:3])}" if snap["errors"] else "") + _skip_note
+                      + (f"; cloud email-only: skipped {snap.get('cloud_skipped_no_email', 0)} no-email, {snap.get('cloud_skipped_below', 0)} below-threshold, {snap.get('cloud_skipped_expired', 0)} expired, {snap.get('cloud_skipped_requirements', 0)} unmet-requirements" if _cloud_mode() else "")
+                      + inbox_note)
             self.last_result = detail; self.last_scan_at = db.now_iso()
             db.execute("UPDATE agent_runs SET finished_at=?,status=?,detail=?,jobs_found=?,jobs_new=? WHERE id=?",
                        (db.now_iso(), "done", detail, snap["fetched"], snap["new_jobs"], run_id))
@@ -397,6 +439,8 @@ class Agent:
            json.dumps(res["missing"]), res["recommendation"], db.now_iso(), res.get("scope", "unknown")))
         mode = settings.get("automation_mode") or profile.get("automation_mode") or "hybrid"
         threshold = int(settings.get("match_threshold") or profile.get("match_threshold") or 70)
+        cloud = _cloud_mode()
+        if cloud: mode = "auto"  # unattended: eligible at threshold auto-approves + sends; no human queue
         existing = db.row("SELECT id FROM applications WHERE job_id=?", (job_id,))
         if existing: return res
         if (job.get("status") or "") == "discarded": return res  # tombstoned by the user — never re-prepare
@@ -409,6 +453,26 @@ class Agent:
             (mode == "hybrid" and res["score"] >= max(threshold, 85)) or
             (mode == "auto" and res["score"] >= threshold)))
         if mode in ("hybrid", "auto") and eligible and res["score"] >= threshold:
+            if cloud:
+                # Strict unattended gate first: senior/unmatched/underqualified
+                # roles are skipped before any email enrichment or sending.
+                _met, _reasons = _cloud_requirements_met(job, res, profile)
+                if not _met:
+                    self._pipe_inc("cloud_skipped_requirements")
+                    return res
+                # Email-only cloud pipeline: enrich the posting for an
+                # employer email first; no email -> skip entirely (no handoff).
+                if not (job.get("apply_email") or "").strip():
+                    _em, _closing, _quote = _enrich_job_listing(job)
+                    if not _em:
+                        self._pipe_inc("cloud_skipped_no_email")
+                        return res
+                    job = {**job, "apply_email": _em}
+                _jr = db.row("SELECT closing_at FROM jobs WHERE id=?", (job_id,)) or {}
+                _cl = (_jr.get("closing_at") or "")[:10]
+                if _cl and _cl < datetime.now(timezone.utc).date().isoformat():
+                    self._pipe_inc("cloud_skipped_expired")
+                    return res
             app = prepare_application(job_id, db.get_profile(), auto_approve=auto_approve)
             if app:
                 res["_app"] = app
@@ -419,6 +483,8 @@ class Agent:
                 db.log_activity("apply",
                                 f"{'Auto-approved + queued to send' if auto_approve else 'Auto-prepared'}: {job.get('title','')} at {job.get('company','')}",
                                 f"Score {res['score']} ({res['band']}) · mode {mode} · {app.get('status')}")
+        elif cloud:
+            self._pipe_inc("cloud_skipped_below")  # below eligible/threshold: skipped unattended, never queued for a human
         elif mode in ("hybrid", "auto") and res["score"] >= 55 and res["recommendation"] != "exclude":
             # Review band (55-69, or below a raised threshold): prepare a draft
             # for the user's approval so live scans always surface CV-relevant
@@ -680,5 +746,94 @@ def submit_application(app_id, settings=None, profile=None):
     db.log_activity("email", "Application sent", f"{app.get('subject','')} → {app['recipient']}")
     notify.push("email", "Application sent ✓", f"{app.get('subject','')} → {app['recipient']}", "applications")
     return True, "sent"
+
+# -- cloud scheduled report ---------------------------------------------------
+def build_report(since_iso=""):
+    """Plain-text activity report for the window since `since_iso` (default 24h):
+    scans, sent/prepared/failed applications, employer replies."""
+    since = since_iso or (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+    runs = db.rows("SELECT started_at, detail FROM agent_runs WHERE started_at>=? ORDER BY started_at", (since,))
+    fetched = sum(r.get("jobs_found") or 0 for r in runs)
+    sent_rows = db.rows("""SELECT a.recipient, a.provider_ref, a.submitted_at, j.title, j.company
+                           FROM applications a JOIN jobs j ON j.id=a.job_id
+                           WHERE a.submitted_at>=? ORDER BY a.submitted_at""", (since,))
+    prepared = db.row("SELECT COUNT(*) c FROM applications WHERE prepared_at>=?", (since,))["c"]
+    failed = db.rows("""SELECT e.detail, j.title, j.company FROM app_events e
+                         JOIN applications a ON a.id=e.application_id JOIN jobs j ON j.id=a.job_id
+                         WHERE e.event='Send failed' AND e.created_at>=? ORDER BY e.created_at""", (since,))
+    replies = db.rows("SELECT category, COUNT(*) c FROM messages WHERE created_at>=? GROUP BY category ORDER BY c DESC", (since,))
+    lines = [f"JobPilot AI cloud report",
+             f"Window: since {since}",
+             f"Scans run: {len(runs)} · jobs fetched: {fetched}",
+             f"Applications prepared: {prepared} · sent: {len(sent_rows)} · failed sends: {len(failed)}", ""]
+    if sent_rows:
+        lines.append("Sent:")
+        for r in sent_rows:
+            lines.append(f"  - {r.get('title','')} at {r.get('company','')} -> {r.get('recipient','')} ({r.get('submitted_at','')}) ref {r.get('provider_ref','')}")
+        lines.append("")
+    if failed:
+        lines.append("Failed sends:")
+        for r in failed:
+            lines.append(f"  - {r.get('title','')} at {r.get('company','')}: {r.get('detail','')}")
+        lines.append("")
+    lines.append("Employer replies by category: " + (", ".join(f"{r['category']}={r['c']}" for r in replies) or "none"))
+    lines.append("")
+    lines.append("Recent scan details:")
+    for r in runs[-5:]:
+        lines.append(f"  - {r.get('started_at','')}: {r.get('detail','')}")
+    return "\n".join(lines) + "\n"
+
+def send_report(settings=None, since_iso=""):
+    """Build the report, save it under data/reports/, and email it to the
+    configured report address when SMTP is ready. Returns a summary dict."""
+    settings = settings if settings is not None else db.get_settings()
+    text = build_report(since_iso)
+    rdir = Path(db.DATA_DIR) / "reports"
+    try:
+        rdir.mkdir(parents=True, exist_ok=True)
+        rpath = rdir / f"report-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}.txt"
+        rpath.write_text(text, encoding="utf-8")
+    except Exception:
+        rpath = None
+    recipient = (settings.get("report_email") or "").strip() or (settings.get("smtp_from") or "").strip() \
+        or (settings.get("smtp_user") or "").strip()
+    sent, detail = False, ""
+    if recipient and mailer.smtp_ready(settings):
+        try:
+            mailer.send_email(settings, db.get_profile(),
+                              {"recipient": recipient,
+                               "subject": f"JobPilot cloud report — {datetime.now(timezone.utc).date().isoformat()}",
+                               "body": text}, [])
+            sent = True
+        except Exception as e:
+            detail = f"email failed: {type(e).__name__}: {e}"
+    elif recipient:
+        detail = "not emailed (SMTP incomplete) — report saved to file only"
+    else:
+        detail = "no report recipient configured — report saved to file only"
+    db.log_activity("cloud", "Cloud report generated",
+                    f"Saved {rpath.name if rpath else '(unsaved)'}; emailed={sent} {detail}".strip())
+    return {"ok": True, "sent": sent, "detail": detail, "path": str(rpath) if rpath else "", "report": text}
+
+def maybe_cloud_report(settings=None):
+    """Once a day at `daily_report_time` (server-local), generate + email the
+    report. No-op when not in cloud mode. Returns the send summary or None."""
+    if not _cloud_mode(): return None
+    settings = settings if settings is not None else db.get_settings()
+    if (settings.get("cloud_report_enabled") or "true").strip().lower() == "false": return None
+    tstr = (settings.get("daily_report_time") or "18:00").strip()
+    try:
+        hh, mm = (int(x) for x in tstr.split(":")[:2])
+    except Exception:
+        return None
+    now = datetime.now()
+    if (now.hour, now.minute) < (hh, mm): return None
+    today = now.date().isoformat()
+    last = (settings.get("last_report_date") or "").strip()
+    if last == today: return None
+    since_iso = f"{last}T00:00:00+00:00" if last else ""
+    out = send_report(settings, since_iso=since_iso)
+    db.set_settings({"last_report_date": today})
+    return out
 
 AGENT = Agent()

@@ -8,6 +8,7 @@ COPY . .
 RUN pip install --no-cache-dir pymupdf python-docx
 
 ENV PYTHONUNBUFFERED=1 \
+    JOBPILOT_CLOUD=1 \
     JOBPILOT_HOST=0.0.0.0 \
     JOBPILOT_PORT=8765
 

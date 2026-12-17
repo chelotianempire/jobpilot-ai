@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.1.15 — Cloud Hub GitHub-Actions controls + remote-migration completion
+
+### Highlights
+- **Cloud Hub manages the cloud runs in-app:** ⇩ Sync PC ← cloud,
+  ⇪ Sync cloud ← PC (seed), ▶ Run cloud scan now, pause/resume the GitHub
+  schedule, and publish the scan interval — via an optional encrypted
+  repo-scoped GitHub token setting or the signed-in `gh` CLI. Bundle logic
+  moved to `jobpilot/clouddata.py` (shared with the CLI/Actions runner) with
+  a clone-mode pull so the installed exe can sync without a repo checkout.
+- Server-mode hardening, non-root Docker image, tunnel-owned
+  deployment gating, remote Gmail OAuth redirect, and the
+  `JOBPILOT_ACTIONS_SCHEDULE=false` cutover switch (see Unreleased entries
+  below from the v1.1.15 development line).
+- New `tests/test_remote.py` + `tests/test_core.py` both pass.
+
 ## Unreleased — Cloud Hub controls for the GitHub-Actions executor
 - The app's **Cloud Hub** page now manages the scheduled cloud runs directly:
   **⇩ Sync PC ← cloud** (pull latest bundle state; backup-first, agent/tunnel

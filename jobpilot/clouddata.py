@@ -1,0 +1,214 @@
+"""Encrypted cloud-data bundle logic — shared by the app (Cloud Hub sync),
+the `tools/cloud_data.py` CLI (GitHub Actions runner + Seed/Sync .bats).
+
+The whole `data/` folder travels as ONE Fernet-encrypted zip (`data.enc`)
+on the dedicated `cloud-data` branch: ciphertext only, plus a tiny
+plaintext `meta.json`. The key lives in the `JOBPILOT_DATA_KEY` secret /
+local `data/cloud-data.key` — never in the repo.
+"""
+import hashlib, io, json, os, shutil, sqlite3, subprocess, tempfile, zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+BRANCH = "cloud-data"
+KEY_ENV = "JOBPILOT_DATA_KEY"
+EXCLUDE_NAMES = {"jobpilot.lock", "cloud-data.key", "data.enc", ".cloud-sync-ok"}
+EXCLUDE_SUFFIXES = (".log", "-wal", "-shm")
+
+
+def _fernet(key_b):
+    from cryptography.fernet import Fernet
+    return Fernet(key_b)
+
+
+def resolve_key_bytes(data_dir, key_file=None, key_env=KEY_ENV):
+    """Key bytes from env, else key file, else None."""
+    if os.environ.get(key_env):
+        return os.environ[key_env].encode()
+    p = Path(key_file) if key_file else Path(data_dir) / "cloud-data.key"
+    return p.read_bytes().strip() if p.exists() else None
+
+
+def ensure_local_key(data_dir):
+    """Return (key_bytes, created). Generates data/cloud-data.key if missing."""
+    p = Path(data_dir) / "cloud-data.key"
+    if p.exists():
+        return p.read_bytes().strip(), False
+    from cryptography.fernet import Fernet
+    key = Fernet.generate_key()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(key)
+    try: os.chmod(p, 0o600)
+    except Exception: pass
+    return key, True
+
+
+def _db_snapshot_bytes(db_path):
+    """Consistent SQLite snapshot via the backup API (safe while app runs)."""
+    src = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        buf = io.BytesIO()
+        dst = sqlite3.connect(":memory:")
+        try:
+            src.backup(dst)
+            snap = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+            snap.close()
+            dst2 = sqlite3.connect(snap.name)
+            try:
+                dst.backup(dst2); dst2.commit()
+            finally:
+                dst2.close()
+            data = Path(snap.name).read_bytes()
+            os.unlink(snap.name)
+            return data
+        finally:
+            dst.close()
+    finally:
+        src.close()
+
+
+def pack(data_dir, out_path, key):
+    data_dir = Path(data_dir)
+    if not data_dir.is_dir():
+        raise SystemExit(f"data dir not found: {data_dir}")
+    buf = io.BytesIO()
+    files = 0
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for p in sorted(data_dir.rglob("*")):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(data_dir)
+            if rel.parts[0] in EXCLUDE_NAMES or p.name in EXCLUDE_NAMES:
+                continue
+            if p.name.endswith(EXCLUDE_SUFFIXES):
+                continue
+            arc = rel.as_posix()
+            if arc == "jobpilot.db":
+                z.writestr(arc, _db_snapshot_bytes(p))  # consistent, WAL-safe
+            else:
+                z.write(p, arc)
+            files += 1
+    plain = buf.getvalue()
+    enc = _fernet(key).encrypt(plain)
+    Path(out_path).write_bytes(enc)
+    meta = {"updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "files": files, "zip_bytes": len(plain), "enc_bytes": len(enc),
+            "zip_sha256": hashlib.sha256(plain).hexdigest()}
+    return meta
+
+
+def unpack(enc_path, data_dir, key):
+    data_dir = Path(data_dir)
+    plain = _fernet(key).decrypt(Path(enc_path).read_bytes())
+    if data_dir.exists():
+        for child in data_dir.iterdir():  # dispose of restored/fresh state first
+            shutil.rmtree(child) if child.is_dir() else child.unlink()
+    data_dir.mkdir(parents=True, exist_ok=True)
+    files = 0
+    with zipfile.ZipFile(io.BytesIO(plain)) as z:
+        for name in z.namelist():
+            target = (data_dir / name).resolve()
+            base = data_dir.resolve()
+            if not str(target).startswith(str(base) + os.sep) and target != base:
+                raise SystemExit(f"unsafe path in bundle: {name}")
+            if name.endswith("/"):
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(z.read(name))
+            files += 1
+    return {"files": files, "zip_bytes": len(plain)}
+
+
+def _run(cmd, binary=False, cwd=None, **kw):
+    if binary:
+        return subprocess.run(cmd, capture_output=True, cwd=cwd, **kw)
+    return subprocess.run(cmd, capture_output=True, text=True, cwd=cwd, **kw)
+
+
+def _sanitize(text, token=""):
+    return text.replace(token, "***") if token else text
+
+
+def push_bundle(enc_path, meta, remote=None, branch=BRANCH, token=None):
+    """Force-push data.enc+meta.json as the single commit of `branch`."""
+    work = Path(tempfile.mkdtemp(prefix="cloud-data-push-"))
+    try:
+        shutil.copy(enc_path, work / "data.enc")
+        (work / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        for cmd in (["git", "init", "-q"], ["git", "config", "user.email", "cloud-run@jobpilot.local"],
+                    ["git", "config", "user.name", "JobPilot cloud data"],
+                    ["git", "add", "data.enc", "meta.json"],
+                    ["git", "commit", "-qm", f"cloud data {meta.get('updated_at','')}"]):
+            r = _run(cmd, cwd=work)
+            if r.returncode != 0:
+                raise SystemExit(f"git {' '.join(cmd[1:3])} failed: {_sanitize(r.stderr.strip(), token)}")
+        url = remote
+        if not url:
+            r = _run(["git", "remote", "get-url", "origin"], cwd=Path.cwd())
+            if r.returncode != 0:
+                raise SystemExit("no --remote given and no origin remote found")
+            url = r.stdout.strip()
+        push_url = url
+        tok = token or os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+        if tok and url.startswith("https://") and "@github.com" not in url:
+            push_url = url.replace("https://", f"https://x-access-token:{tok}@", 1)
+        r = _run(["git", "push", "-q", "--force", push_url, f"HEAD:{branch}"], cwd=work)
+        if r.returncode != 0 and not tok and "github.com" in url:
+            # Local fallback: one-time token from the gh CLI (never printed).
+            t = _run(["gh", "auth", "token"])
+            if t.returncode == 0 and t.stdout.strip():
+                tok = t.stdout.strip()
+                push_url = url.replace("https://", f"https://x-access-token:{tok}@", 1) \
+                    if url.startswith("https://") else url
+                r = _run(["git", "push", "-q", "--force", push_url, f"HEAD:{branch}"], cwd=work)
+        if r.returncode != 0:
+            raise SystemExit(f"git push to {branch} failed: {_sanitize((r.stderr or r.stdout).strip(), tok)}")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def pull_bundle(data_dir, key, repo_cwd=None, remote_url=None):
+    """Restore the bundle into `data_dir`.
+
+    Returns ("restored", info) or ("fresh", {}) when no bundle exists yet.
+    Raises RuntimeError on a decrypt failure (wrong key) — callers must not
+    treat that as fresh, or an empty DB could overwrite the good bundle.
+
+    Modes: `repo_cwd` = fetch from an existing git checkout (Actions runner,
+    source runs); `remote_url` = shallow-clone the branch into a temp dir
+    (installed-exe runs without a checkout).
+    """
+    if repo_cwd:
+        r = _run(["git", "fetch", "-q", "--no-tags", "--depth=1", "origin", BRANCH], cwd=str(repo_cwd))
+        if r.returncode != 0:
+            return "fresh", {}
+        show = _run(["git", "show", "FETCH_HEAD:data.enc"], binary=True, cwd=str(repo_cwd))
+        if show.returncode != 0 or not show.stdout:
+            return "fresh", {}
+        tmp = Path(tempfile.mktemp(suffix=".enc"))
+        tmp.write_bytes(show.stdout)
+        try:
+            info = unpack(tmp, data_dir, key)
+        except Exception as e:
+            raise RuntimeError(f"decrypting cloud data failed ({type(e).__name__}) — refusing to sync") from e
+        finally:
+            try: tmp.unlink(missing_ok=True)
+            except Exception: pass
+        return "restored", info
+    if remote_url:
+        work = Path(tempfile.mkdtemp(prefix="cloud-data-clone-"))
+        try:
+            r = _run(["git", "clone", "-q", "--depth", "1", "--branch", BRANCH, remote_url, str(work / "repo")])
+            if r.returncode != 0:
+                return "fresh", {}
+            enc = work / "repo" / "data.enc"
+            if not enc.is_file():
+                return "fresh", {}
+            try:
+                info = unpack(enc, data_dir, key)
+            except Exception as e:
+                raise RuntimeError(f"decrypting cloud data failed ({type(e).__name__}) — refusing to sync") from e
+            return "restored", info
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+    raise RuntimeError("pull_bundle needs repo_cwd or remote_url")

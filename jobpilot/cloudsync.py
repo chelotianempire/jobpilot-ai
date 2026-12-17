@@ -3,7 +3,7 @@
 Two families, both used by the Cloud Hub page:
 
 1. **Bundle sync** (same encrypted `cloud-data` branch the scheduled runs
-   use, via `tools/cloud_data.py`):
+   use, via `jobpilot/clouddata.py`):
    - `sync_up()`   — pack this PC's data (consistent SQLite snapshot) and
      force-push the encrypted bundle. Safe while the app runs.
    - `sync_down()` — pull the latest bundle back. This replaces data files,
@@ -18,11 +18,11 @@ Two families, both used by the Cloud Hub page:
    runs, read the bundle timestamp. Auth: the encrypted `github_token`
    setting when set, otherwise the signed-in `gh` CLI on this PC.
 """
-import argparse, base64, importlib.util, json, os, re, shutil, subprocess, tempfile, threading, urllib.request
+import base64, json, os, re, shutil, subprocess, tempfile, threading, urllib.request
 from datetime import datetime
 from pathlib import Path
 
-from . import db
+from . import clouddata, db
 
 WORKFLOW = "jobpilot-agent.yml"
 _SYNC_LOCK = threading.Lock()
@@ -169,19 +169,22 @@ def cloud_run_status():
 # Bundle sync
 # --------------------------------------------------------------------------
 
-def _load_cloud_data():
-    p = Path(db.ROOT) / "tools" / "cloud_data.py"
-    if not p.is_file():
-        raise RuntimeError("cloud sync tools not found next to the app — use Seed Cloud Data.bat / "
-                           "Sync PC from Cloud.bat instead")
-    spec = importlib.util.spec_from_file_location("jobpilot_cloud_data", str(p))
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
 def _in_repo():
     return (Path.cwd() / ".github" / "workflows" / WORKFLOW).is_file()
+
+
+def _remote_url():
+    """Ready-to-use clone/push URL for the cloud-data branch remote."""
+    slug = repo_slug()
+    base = f"https://github.com/{slug}.git"
+    tok = (db.get_settings().get("github_token") or "").strip()
+    if not tok and gh_cli_available():
+        try:
+            r = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, timeout=30)
+            tok = (r.stdout or "").strip()
+        except Exception:
+            tok = ""
+    return base.replace("https://", f"https://x-access-token:{tok}@", 1) if tok else base
 
 
 def sync_up():
@@ -189,12 +192,10 @@ def sync_up():
         raise RuntimeError("a sync is already in progress")
     tmp = Path(tempfile.mktemp(suffix=".enc"))
     try:
-        cd = _load_cloud_data()
-        key_file = Path(db.DATA_DIR) / "cloud-data.key"
-        key, created = cd.ensure_local_key(str(db.DATA_DIR))
-        meta = cd.pack(str(db.DATA_DIR), str(tmp), key)
+        key, created = clouddata.ensure_local_key(str(db.DATA_DIR))
+        meta = clouddata.pack(str(db.DATA_DIR), str(tmp), key)
         meta["source"] = "app-sync-up"
-        cd.push_bundle(str(tmp), meta, remote=f"https://github.com/{repo_slug()}.git")
+        clouddata.push_bundle(str(tmp), meta, remote=f"https://github.com/{repo_slug()}.git")
         out = {"pushed": True, "files": meta.get("files"), "enc_bytes": meta.get("enc_bytes"),
                "updated_at": meta.get("updated_at"), "new_key_created": created}
         if created:
@@ -220,9 +221,6 @@ def sync_down():
     backup = data_dir.parent / f"{data_dir.name}-backup-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
     restarted = False
     try:
-        if not _in_repo():
-            raise RuntimeError("sync-down needs the app running from the project folder (git checkout) — "
-                               "for the installed app use Sync PC from Cloud.bat")
         if not key_file.exists() and not os.environ.get("JOBPILOT_DATA_KEY"):
             raise RuntimeError("no cloud-data.key in the data folder — run Seed Cloud Data.bat once first")
         key_bytes = key_file.read_bytes().strip() if key_file.exists() else os.environ.get("JOBPILOT_DATA_KEY", "").encode()
@@ -243,19 +241,13 @@ def sync_down():
         from . import credstore
         credstore.clear_cache()
         shutil.copytree(data_dir, backup, ignore=shutil.ignore_patterns("*.db-wal", "*.db-shm", "jobpilot.lock"))
-        cd = _load_cloud_data()
-        marker = Path(tempfile.mktemp(suffix=".sync-ok"))
-        os.environ["JOBPILOT_DATA_KEY"] = key_bytes.decode()
-        try:
-            rc = cd.cmd_pull(argparse.Namespace(data=str(data_dir), key_env="JOBPILOT_DATA_KEY",
-                                                key_file=None, marker=str(marker)))
-        finally:
-            os.environ.pop("JOBPILOT_DATA_KEY", None)
-        ok = (rc == 0 and marker.is_file() and marker.read_text(encoding="utf-8", errors="ignore").startswith("restored"))
-        try: marker.unlink(missing_ok=True)
-        except Exception: pass
-        if not ok:
-            raise RuntimeError("bundle pull did not restore data (see backup)")
+        if _in_repo():
+            status, _info = clouddata.pull_bundle(str(data_dir), key_bytes, repo_cwd=Path.cwd())
+        else:
+            # Installed-exe runs have no git checkout: clone the branch instead.
+            status, _info = clouddata.pull_bundle(str(data_dir), key_bytes, remote_url=_remote_url())
+        if status != "restored":
+            raise RuntimeError("bundle pull did not restore data (no cloud-data branch found?)")
         data_dir.mkdir(parents=True, exist_ok=True)
         key_file.write_bytes(key_bytes)  # bundle excludes the key by design; put it back
         try: os.chmod(key_file, 0o600)

@@ -136,6 +136,21 @@ try:
     finally:
         cloudsync._gh_request = _orig_gh
 
+    # --- clouddata pack/unpack round-trip (shared bundle logic) -----------------
+    from jobpilot import clouddata
+    import sqlite3 as _sq
+    _src = Path(tempfile.mkdtemp()) / "data"; _src.mkdir(parents=True)
+    (_src / "note.txt").write_text("hello cloud", encoding="utf-8")
+    _c = _sq.connect(str(_src / "jobpilot.db")); _c.execute("CREATE TABLE t(x)"); _c.commit(); _c.close()
+    _key = clouddata.ensure_local_key(str(_src))[0]
+    _enc = Path(tempfile.mktemp(suffix=".enc"))
+    _meta = clouddata.pack(str(_src), str(_enc), _key)
+    assert _meta["files"] >= 2 and _enc.is_file(), _meta
+    _dst = Path(tempfile.mkdtemp()) / "data"
+    _info = clouddata.unpack(str(_enc), str(_dst), _key)
+    assert (_dst / "note.txt").read_text(encoding="utf-8") == "hello cloud" and (_dst / "jobpilot.db").is_file(), _info
+    assert not (_dst / "cloud-data.key").exists(), "key must never travel inside the bundle"
+
     print("ALL REMOTE TESTS PASSED")
 finally:
     _set_host(_orig_host)

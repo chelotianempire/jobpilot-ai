@@ -140,7 +140,7 @@ DEFAULT_SETTINGS = {
     "gmail_oauth_state": "", "gmail_oauth_redirect": "",
     # Optional external tools (Settings -> Optional tools): explicit paths so
     # OCR / the form-filling browser work without environment variables.
-    "tesseract_cmd": "", "form_browser_path": "",
+    "tesseract_cmd": "", "form_browser_path": "", "ocr_space_key": "",
 }
 def get_settings():
     s = dict(DEFAULT_SETTINGS)

@@ -12,10 +12,12 @@ Safety contract — this module NEVER submits an application:
   * CAPTCHA / MFA / login walls are detected and reported, never bypassed —
     the headed browser stays open so the user can complete those steps and
     press submit themselves, then mark the handoff complete as before.
-Requires Playwright + Chromium (`pip install playwright && playwright
-install chromium`); degrades to a clear instruction when unavailable.
+The browser is AUTO-CONFIGURED with NO large downloads, in this order:
+explicit Settings path → Playwright's Chromium (when already installed) →
+auto-detected system Chrome/Edge/Chromium (Edge ships with Windows, Chrome
+is on most desktops). Nothing is downloaded or bundled for this.
 """
-import re, threading
+import os, re, shutil, threading
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -44,14 +46,98 @@ def available():
         return False
 
 
-def _launch_kwargs(settings):
-    """Chromium launch kwargs: always headed (the user must be able to act);
-    a custom browser path from Settings → Optional tools wins when set."""
+def _playwright_browser_present():
+    """True when Playwright's own Chromium build is already downloaded."""
+    roots = []
+    lad = os.environ.get("LOCALAPPDATA")
+    if lad: roots.append(Path(lad) / "ms-playwright")
+    roots.append(Path.home() / ".cache" / "ms-playwright")
+    roots.append(Path.home() / "AppData" / "Local" / "ms-playwright")
+    for root in roots:
+        try:
+            if root.is_dir() and (list(root.glob("chromium-*/chrome-win/chrome.exe"))
+                                  or list(root.glob("chromium-*/chrome-linux/chrome"))
+                                  or list(root.glob("chromium-*/chrome-mac/Chromium.app"))):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _system_browser_candidates():
+    """Well-known install locations for Chrome / Edge / Chromium."""
+    out = []
+    def add(p):
+        if p and p not in out: out.append(p)
+    lad = os.environ.get("LOCALAPPDATA") or ""
+    for base in (lad, os.environ.get("ProgramFiles", ""), os.environ.get("ProgramFiles(x86)", "")):
+        if not base: continue
+        add(str(Path(base) / "Google" / "Chrome" / "Application" / "chrome.exe"))
+        add(str(Path(base) / "Microsoft" / "Edge" / "Application" / "msedge.exe"))
+        add(str(Path(base) / "Chromium" / "Application" / "chrome.exe"))
+    # Registry App Paths (Windows): resolves non-default install dirs.
+    try:
+        import winreg
+        for exe in ("chrome.exe", "msedge.exe", "chromium.exe"):
+            for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+                try:
+                    with winreg.OpenKey(hive, rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe}") as k:
+                        add(winreg.QueryValue(k, None))
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    for name in ("chrome", "google-chrome", "msedge", "microsoft-edge", "chromium"):
+        add(shutil.which(name))
+    return [p for p in out if p]
+
+
+def detect_system_browser():
+    """First existing system Chrome/Edge/Chromium executable, or None."""
+    for p in _system_browser_candidates():
+        try:
+            if Path(p).is_file():
+                return p
+        except Exception:
+            continue
+    return None
+
+
+def _launch_kwargs(settings, bundled=None):
+    """Chromium launch kwargs (always headed — the user must be able to act).
+    Precedence: explicit Settings path → Playwright Chromium (if present) →
+    auto-detected system browser."""
     kw = {"headless": False}
     path = ((settings or {}).get("form_browser_path") or "").strip()
     if path:
         kw["executable_path"] = path
+        return kw
+    if bundled is None:
+        bundled = _playwright_browser_present()
+    if not bundled:
+        sys_path = detect_system_browser()
+        if sys_path:
+            kw["executable_path"] = sys_path
     return kw
+
+
+def browser_status(settings=None):
+    """Auto-configuration state for Settings display + readiness checks."""
+    bundled = _playwright_browser_present()
+    system = detect_system_browser() or ""
+    override = ((settings or {}).get("form_browser_path") or "").strip()
+    pw = available()
+    if override:
+        effective = f"custom path ({Path(override).name})"
+    elif bundled:
+        effective = "Playwright Chromium (auto)"
+    elif system:
+        effective = f"{Path(system).name} (auto-detected)"
+    else:
+        effective = "no browser detected — install Chrome/Edge"
+    return {"playwright": pw, "bundled": bundled, "system_browser": system,
+            "override": override, "effective": effective,
+            "ready": pw and (bool(override) or bundled or bool(system))}
 
 
 def detect_blockers(text):
@@ -166,6 +252,29 @@ def fill_page(page, profile, application, cv_path=None):
     return {"filled": filled, "blockers": blockers, "url": page.url}
 
 
+def _launch_browser(pw, settings, job_title=""):
+    """Auto-configuring launch cascade with no downloads: configured path →
+    Playwright Chromium (when present) → auto-detected system Chrome/Edge.
+    Raises the last launch error when every option fails."""
+    from . import db
+    attempts = [_launch_kwargs(settings)]
+    if "executable_path" not in attempts[0]:
+        sys_path = detect_system_browser()
+        if sys_path:
+            attempts.append({"headless": False, "executable_path": sys_path})
+    last = None
+    for kw in attempts:
+        try:
+            browser = pw.chromium.launch(**kw)
+            used = kw.get("executable_path") or "Playwright Chromium"
+            db.log_activity("handoff", f"Assisted form browser ready: {job_title}",
+                            f"Using {Path(used).name} (auto-configured)")
+            return browser
+        except Exception as e:
+            last = e
+    raise last if last else RuntimeError("no browser available")
+
+
 def _assist_thread(url, profile, application, cv_path, handoff_id, job_title):
     from . import db
     app_id = (application or {}).get("id", "")
@@ -173,15 +282,15 @@ def _assist_thread(url, profile, application, cv_path, handoff_id, job_title):
         from playwright.sync_api import sync_playwright
         with sync_playwright() as pw:
             try:
-                launch_kw = _launch_kwargs(db.get_settings())
+                settings = db.get_settings()
             except Exception:
-                launch_kw = {"headless": False}
+                settings = {}
             try:
-                browser = pw.chromium.launch(**launch_kw)
+                browser = _launch_browser(pw, settings, job_title)
             except Exception as e:
                 db.log_activity("handoff", "Assisted form could not open a browser",
-                                f"{job_title}: {type(e).__name__} — install the browser once with: playwright install chromium "
-                                "(or set an existing Chrome/Chromium path under Settings → Optional tools)")
+                                f"{job_title}: {type(e).__name__}: {e} — no browser could be auto-configured; "
+                                "set a Chrome/Chromium path under Settings → Optional tools")
                 return
             page = browser.new_page()
             page.goto(url, wait_until="domcontentloaded", timeout=45000)
@@ -224,7 +333,8 @@ def start_assist(job, application, profile, cv_path=None, handoff_id=None):
     if u.scheme not in ("http", "https") or not u.netloc:
         return False, "this job has no valid application URL to open"
     if not available():
-        return False, ("Playwright is not installed — run: pip install playwright && playwright install chromium")
+        return False, ("The form-assist browser engine is unavailable in this build — "
+                       "for source runs: pip install playwright (the browser itself auto-configures)")
     t = threading.Thread(
         target=_assist_thread,
         args=(url, dict(profile or {}), dict(application or {}), cv_path, handoff_id,

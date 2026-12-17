@@ -230,8 +230,9 @@
         <form class="settings-group card" data-group="Optional tools"><div class="row-between"><h3>Optional tools — OCR &amp; form browser</h3></div><p class="hint mb mt">Everything here is optional and only wires up external programs you install yourself. Leave blank to auto-detect.</p>
           <div class="grid2">
             <div class="field"><label>Tesseract OCR path (scanned CVs)</label><input class="inp" name="tesseract_cmd" placeholder="Leave blank = auto-detect"><span class="hint" id="ocrState">Install: Tesseract OCR + <span class="kbd">pip install pytesseract</span>, then set the tesseract.exe path here if it isn't found automatically.</span></div>
-            <div class="field"><label>Chromium / Chrome path (form assist)</label><input class="inp" name="form_browser_path" placeholder="Leave blank = Playwright browser"><span class="hint" id="formBrowserState">Install once with <span class="kbd">playwright install chromium</span>, or point this at an existing chrome.exe.</span></div>
+            <div class="field"><label>Chromium / Chrome path (form assist)</label><input class="inp" name="form_browser_path" placeholder="Leave blank = auto-configure"><span class="hint" id="formBrowserState">Auto-configures from Playwright's Chromium or your system Chrome/Edge — no manual setup needed.</span></div>
           </div>
+          <div class="field mt"><label>OCR.space API key (online OCR — alternative to installing Tesseract)</label><input class="inp" name="ocr_space_key" type="password" autocomplete="new-password" placeholder="Leave blank to keep saved / not use online OCR"><span class="hint" id="ocrSpaceState">Free key: ocr.space. Only used when local Tesseract isn't installed — page images are then sent to OCR.space for reading (your originals stay local; nothing is sent without a key here).</span></div>
           <div class="mt"><button class="btn sm" type="submit">Save optional tools</button></div>
         </form>
         <form class="settings-group card" data-group="AI agents"><div class="row-between"><h3>AI agents (optional)</h3><span class="pill grey" id="aiStatus">Local agents only</span></div>

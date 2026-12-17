@@ -309,10 +309,59 @@ except Exception as _e:  # no browser in this environment -> mapping tests above
     print("formfill browser smoke skipped:", type(_e).__name__)
 
 # optional-tools settings: tesseract path + browser path come from Settings
-assert _ff._launch_kwargs({}) == {"headless": False}
+assert _ff._launch_kwargs({}, bundled=True) == {"headless": False}
 assert _ff._launch_kwargs({"form_browser_path": "C:/Chrome/chrome.exe"}) == \
-    {"headless": False, "executable_path": "C:/Chrome/chrome.exe"}
+    {"headless": False, "executable_path": "C:/Chrome/chrome.exe"}  # explicit override wins
+_sys_browser = _ff.detect_system_browser()
+assert _sys_browser is None or Path(_sys_browser).is_file(), _sys_browser
+_kw_sys = _ff._launch_kwargs({}, bundled=False)
+if _sys_browser:
+    assert _kw_sys == {"headless": False, "executable_path": _sys_browser}, _kw_sys  # auto-detected fallback
+_st = _ff.browser_status({})
+assert {"playwright", "bundled", "system_browser", "effective", "ready"} <= set(_st), _st
+assert _ff.browser_status({"form_browser_path": "C:/x/chrome.exe"})["effective"].startswith("custom path")
 db.set_settings({"tesseract_cmd": "C:/Tools/tesseract.exe"})
 assert _docs._tesseract_cmd() == "C:/Tools/tesseract.exe"
 db.set_settings({"tesseract_cmd": ""})
+# launch cascade: bundled missing -> auto-detected system browser is used
+class _FakeChromium:
+    def __init__(self): self.calls = []
+    def launch(self, **kw):
+        self.calls.append(kw)
+        if kw.get("executable_path") == "C:/Fake/browser.exe": return "BROWSER"
+        raise RuntimeError("bundled chromium missing")
+class _FakePW:
+    def __init__(self): self.chromium = _FakeChromium()
+_orig_bundled, _orig_detect = _ff._playwright_browser_present, _ff.detect_system_browser
+_ff._playwright_browser_present = lambda: False
+_ff.detect_system_browser = lambda: "C:/Fake/browser.exe"
+try:
+    _fpw = _FakePW()
+    assert _ff._launch_browser(_fpw, {}, "Cascade Job") == "BROWSER"
+    assert _fpw.chromium.calls[-1].get("executable_path") == "C:/Fake/browser.exe", _fpw.chromium.calls
+finally:
+    _ff._playwright_browser_present, _ff.detect_system_browser = _orig_bundled, _orig_detect
+
+# online OCR (OCR.space): key from Settings, response parsed, key encrypted
+db.set_settings({"ocr_space_key": "ocr-secret-key"})
+_raw_ocr = db.row("SELECT v FROM settings WHERE k='ocr_space_key'")["v"]
+assert _raw_ocr.startswith("enc:v1:") and "ocr-secret-key" not in _raw_ocr, _raw_ocr
+assert _docs.ocr_online_available() and _docs.ocr_available()
+class _FakeResp:
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def read(self): return json.dumps({"IsErroredOnProcessing": False,
+        "ParsedResults": [{"ParsedText": "Jane Doe\njane@example.com"}]}).encode()
+_orig_urlopen = _docs.urllib.request.urlopen
+_docs.urllib.request.urlopen = lambda req, timeout=0: _FakeResp()
+try:
+    assert _docs._ocr_online_bytes(b"\x89PNG\r\n\x1a\nrest") == "Jane Doe\njane@example.com"
+finally:
+    _docs.urllib.request.urlopen = _orig_urlopen
+db.set_settings({"ocr_space_key": ""})
+assert not _docs.ocr_online_available()
+
+# cloudflared: existing binary is reused as-is (no download triggered)
+if cf_mod.cloudflared_path():
+    assert cf_mod.ensure_cloudflared() == cf_mod.cloudflared_path()
 print("ALL CORE TESTS PASSED")

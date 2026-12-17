@@ -10,13 +10,18 @@
   availability, languages, cover letter) plus your CV upload. It **never clicks
   submit**, leaves passwords/salary/work-authorisation/assessment questions
   blank, detects CAPTCHA/MFA/login walls and leaves the browser open for you.
-  Requires `pip install playwright && playwright install chromium` (source runs;
-  the .exe build reports this if the browser is missing).
-- **OCR for scanned documents:** image CVs (PNG/JPG/…) and scanned/image-only
-  PDFs are OCR'd when Tesseract + pytesseract are installed
-  (`pip install pytesseract` + Tesseract binary, or set `TESSERACT_CMD`);
-  status messages say exactly what is missing otherwise. Vault “re-parse”
-  re-runs extraction (incl. OCR) on the stored original.
+  The browser auto-configures with **no downloads**: Playwright's Chromium
+  when present, otherwise auto-detected system Chrome/Edge/Chromium
+  (Settings → Optional tools shows the detected browser; a path override
+  is optional).
+- **OCR for scanned documents (no large downloads):** image CVs (PNG/JPG/…)
+  and scanned/image-only PDFs are OCR'd locally when Tesseract +
+  pytesseract are installed (path configurable in Settings), or online via
+  OCR.space when the user adds a free API key in Settings (only then are
+  page images sent to OCR.space). Status messages say exactly what is
+  missing otherwise. Vault “re-parse” re-runs extraction (incl. OCR) on
+  the stored original. `cloudflared` likewise downloads itself one-time
+  (~50 MB) on first tunnel use instead of being bundled.
 - **Credentials encrypted at rest:** SMTP/IMAP passwords, AI API keys (incl. the
   model pool) and Gmail OAuth secrets are stored Fernet-encrypted
   (`enc:v1:…`) with the key in `data\secret.key`; existing databases migrate

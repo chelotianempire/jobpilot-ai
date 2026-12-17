@@ -35,7 +35,10 @@ def _pub_settings(s):
     out["gmail_client_secret_set"] = bool(s.get("gmail_client_secret"))
     out["gmail_connected"] = bool(s.get("gmail_refresh_token") and s.get("gmail_client_id"))
     out["ocr_available"] = docs_mod.ocr_available()
-    out["form_browser_available"] = formfill.available()
+    out["ocr_online_available"] = docs_mod.ocr_online_available()
+    out["ocr_space_key_set"] = bool(s.get("ocr_space_key"))
+    out["form_browser_status"] = formfill.browser_status(s)
+    out["form_browser_available"] = out["form_browser_status"]["ready"]
     out["email_configured"] = mailer.smtp_ready(s)
     out["email_missing"] = mailer.smtp_missing(s)
     out["ai_configured"] = llm.configured(s)
@@ -49,6 +52,7 @@ def _pub_settings(s):
                              for e in llm.get_pool(s)]
     out.pop("smtp_pass", None); out.pop("imap_pass", None); out.pop("ai_api_key", None)
     out.pop("gmail_client_secret", None); out.pop("gmail_refresh_token", None)
+    out.pop("ocr_space_key", None)
     return out
 
 def agent_status():
@@ -70,7 +74,7 @@ def agent_status():
         {"name": "Email Agent", "task": "Send approved applications via SMTP", "engine": "SMTP" if mailer.smtp_ready(s) else "Locked — email setup required", "status": "ready" if mailer.smtp_ready(s) else "blocked"},
         {"name": "Inbox Agent", "task": "Classify employer replies (IMAP)", "engine": (ex("inbox") if imap_on else ex("inbox") + " · IMAP not configured"),
          "status": "running" if AGENT.scanning and imap_on else "ready"},
-        {"name": "Form Agent", "task": "Playwright-assisted form filling (user-triggered, never submits)", "engine": "Playwright/Chromium" if formfill.available() else "Not installed — see README", "status": "ready" if formfill.available() else "blocked"},
+        {"name": "Form Agent", "task": "Playwright-assisted form filling (user-triggered, never submits)", "engine": formfill.browser_status(s)["effective"], "status": "ready" if formfill.browser_status(s)["ready"] else "blocked — install Chrome/Edge"},
         {"name": "Tracking Agent", "task": "Statuses, events, handoffs, follow-ups (SQLite)", "engine": "Local SQLite", "status": "ready"},
     ]
     try:
@@ -666,7 +670,8 @@ class Handler(BaseHTTPRequestHandler):
             account_mod.set_avatar((body or {}).get("filename","avatar.png"), data)
             return self._ok(account_mod.public())
         if path == "/api/cloud/login/start":
-            if not cf_mod.cloudflared_path(): return self._err("cloudflared not installed (tools/cloudflared.exe missing)")
+            try: cf_mod.ensure_cloudflared()  # one-time download on first tunnel use
+            except Exception as e: return self._err(str(e)[:500])
             return self._ok(cf_mod.start_login())
         if path == "/api/cloud/named/setup":
             try: return self._ok(cf_mod.setup_named((body or {}).get("name"), (body or {}).get("hostname")))

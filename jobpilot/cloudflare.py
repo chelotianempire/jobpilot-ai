@@ -10,10 +10,16 @@ Modes:
 The tunnel process is managed here (spawned/monitored/stopped) and its
 log is kept in data/cloudflared*.log for diagnostics.
 """
-import re, shutil, subprocess, sys, threading, time
+import re, shutil, subprocess, sys, threading, time, urllib.request
 from pathlib import Path
 
 from . import db
+
+CLOUDFLARED_URLS = {
+    "win32": "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe",
+    "linux": "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
+    "darwin": "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-amd64",
+}
 
 _NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW: never flash a console
 
@@ -23,10 +29,43 @@ _mode = None          # "quick" | "named" | None
 _quick_url = ""
 _lock = threading.Lock()
 
+def _tools_dir():
+    """Where the bundled/downloaded cloudflared lives: next to the .exe when
+    frozen (per-user install dir is writable), else the project tools/."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent / "tools"
+    return Path(__file__).resolve().parent.parent / "tools"
+
 def cloudflared_path():
-    local = Path(__file__).resolve().parent.parent / "tools" / "cloudflared.exe"
+    local = _tools_dir() / "cloudflared.exe"
     if local.exists(): return str(local)
     return shutil.which("cloudflared") or ""
+
+def ensure_cloudflared():
+    """cloudflared path, downloading it on first use when missing (one-time
+    ~50 MB from GitHub releases — not bundled into the installer). Raises
+    RuntimeError with a manual-download URL when the fetch fails."""
+    existing = cloudflared_path()
+    if existing: return existing
+    url = CLOUDFLARED_URLS.get(sys.platform) or CLOUDFLARED_URLS["linux"]
+    dest_dir = _tools_dir(); dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / ("cloudflared.exe" if sys.platform == "win32" else "cloudflared")
+    tmp = dest.with_suffix(dest.suffix + ".download")
+    db.log_activity("cloud", "Cloudflare: downloading cloudflared (one-time)",
+                    f"Fetching {url} — only needed for tunnels, skipped until first use.")
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "JobPilotAI"})
+        with urllib.request.urlopen(req, timeout=300) as r, open(tmp, "wb") as f:
+            shutil.copyfileobj(r, f, length=1024 * 256)
+        tmp.replace(dest)
+        if sys.platform != "win32":
+            dest.chmod(0o755)
+    except Exception as e:
+        try: tmp.unlink(missing_ok=True)
+        except Exception: pass
+        raise RuntimeError(f"could not download cloudflared ({type(e).__name__}: {e}) — download manually from {url} into {dest_dir}")
+    db.log_activity("cloud", "Cloudflare: cloudflared ready", f"Saved to {dest}")
+    return str(dest)
 
 def _cert_path():
     return Path.home() / ".cloudflared" / "cert.pem"
@@ -40,8 +79,7 @@ def _log_file(name):
     return p.open("ab")
 
 def _spawn(args, log_name):
-    cf = cloudflared_path()
-    if not cf: raise RuntimeError("cloudflared is not installed")
+    cf = ensure_cloudflared()
     log = _log_file(log_name)
     kwargs = {}
     if sys.platform == "win32":
@@ -51,8 +89,7 @@ def _spawn(args, log_name):
     return subprocess.Popen([cf] + args, stdout=log, stderr=subprocess.STDOUT, **kwargs)
 
 def _run_cli(args, timeout=90):
-    cf = cloudflared_path()
-    if not cf: raise RuntimeError("cloudflared is not installed (tools/cloudflared.exe missing)")
+    cf = ensure_cloudflared()
     r = subprocess.run([cf] + args, capture_output=True, text=True, timeout=timeout, creationflags=_NO_WINDOW)
     return r.returncode, (r.stdout or "") + (r.stderr or "")
 

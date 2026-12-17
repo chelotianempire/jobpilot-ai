@@ -636,9 +636,17 @@ async function loadSettings(){
   const gsec = $("#gmailSecretState");
   if(gsec) gsec.textContent = s.gmail_client_secret_set ? "A client secret is saved — leave blank to keep it." : "";
   const os_ = $("#ocrState");
-  if(os_) os_.innerHTML = (s.ocr_available ? "✓ <b>OCR ready</b> — scanned CVs will be read. " : "OCR not detected yet. ") + 'Install: Tesseract OCR + <span class="kbd">pip install pytesseract</span>, then set the tesseract.exe path above if needed.';
+  if(os_) os_.innerHTML = (s.ocr_available ? "✓ <b>OCR ready</b> — scanned CVs will be read. " : "OCR not ready yet. ") + 'Fastest setup: add a free OCR.space key below (online, nothing to install). Local alternative: Tesseract OCR + <span class="kbd">pip install pytesseract</span>.';
+  const oss = $("#ocrSpaceState");
+  if(oss) oss.textContent = s.ocr_space_key_set
+    ? "A key is saved — leave blank to keep it. Online OCR is active when local Tesseract is absent (page images go to OCR.space only)."
+    : "Free key: ocr.space. Only used when local Tesseract isn't installed — page images are then sent to OCR.space for reading (your originals stay local; nothing is sent without a key here).";
   const fbs = $("#formBrowserState");
-  if(fbs) fbs.innerHTML = (s.form_browser_available ? "✓ <b>Playwright found</b> — form assist can open a browser (install its Chromium once if the first assist says the browser is missing). " : "Playwright not detected. ") + 'One-time: <span class="kbd">playwright install chromium</span>, or set a chrome.exe path above.';
+  if(fbs){ const st = s.form_browser_status || {};
+    fbs.innerHTML = (st.ready
+      ? `✓ <b>Auto-configured:</b> ${esc(st.effective || "browser ready")} — form assist is ready, nothing to install or download. `
+      : "<b>No browser detected yet</b> — install Google Chrome or Microsoft Edge (preinstalled on Windows), or set a path above. ")
+      + "Set a path above only to override the auto-detected browser."; }
   $("#imapPassState").textContent = s.imap_pass_set ? "A password is saved — leave blank to keep it." : "No password saved yet.";
   const ss = $("#smtpStatus");
   if(ss){ if(s.email_configured){ ss.className="pill green"; ss.textContent="Configured ✓ sending enabled"; }
@@ -844,7 +852,7 @@ function updateCloudUI(st){
   else if(st.logged_in){ txt = "Connected to Cloudflare"; cls = "pill green"; }
   else txt = "Local only — no Cloudflare sign-in";
   if(pill){ pill.className = cls; pill.textContent = txt; }
-  const detail = !st.installed ? "cloudflared is not installed — run: winget install --id Cloudflare.cloudflared (or place cloudflared.exe in tools\\)."
+  const detail = !st.installed ? "cloudflared downloads automatically (one-time ~50 MB) the first time you start a tunnel or sign in — nothing to install manually."
     : st.running ? `Tunnel running (${st.mode}) via ${st.cloudflared_path || "cloudflared"}.`
     : st.login_running ? "Sign-in started — complete it in the browser window cloudflared opened, then this updates automatically…"
     : st.logged_in ? "Signed in to Cloudflare ✓ — create your named tunnel below, or use a Quick Tunnel."

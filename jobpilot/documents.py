@@ -1,10 +1,11 @@
 """Document text extraction: PDF (PyMuPDF if present), DOCX (python-docx if
-present), plain text, and OCR for scanned PDFs / image files when Tesseract
-(+ pytesseract) is installed. Everything degrades gracefully — originals
-always kept. Profile-field suggestions come from the built-in section-aware
-parser below, enhanced by an AI model when one is configured
-(Settings → AI agents)."""
-import io, os, re, shutil
+present), plain text, and OCR for scanned PDFs / image files — locally via
+Tesseract when installed, or via the online OCR.space API when the user
+adds a free API key in Settings (no large downloads either way).
+Everything degrades gracefully — originals always kept. Profile-field
+suggestions come from the built-in section-aware parser below, enhanced by
+an AI model when one is configured (Settings → AI agents)."""
+import base64, io, json, os, re, shutil, urllib.parse, urllib.request
 
 CATEGORIES = ["CV / Resume","Certificate","Transcript","Professional licence","Testimonial",
               "Recommendation letter","Employment letter","Portfolio","Cover letter","Other"]
@@ -22,8 +23,8 @@ def classify(filename, text=""):
     if "cover letter" in n: return "Cover letter"
     return "Other"
 
-OCR_INSTALL_HINT = ("install Tesseract OCR and run: pip install pytesseract "
-                    "(or set its path under Settings → Optional tools)")
+OCR_INSTALL_HINT = ("add a free OCR.space API key under Settings → Optional tools "
+                    "(online OCR — nothing to install), or install Tesseract OCR + pytesseract")
 
 def _tesseract_cmd():
     """Tesseract executable: Settings (Optional tools) → TESSERACT_CMD env →
@@ -38,8 +39,21 @@ def _tesseract_cmd():
         pass
     return os.environ.get("TESSERACT_CMD") or shutil.which("tesseract") or "tesseract"
 
-def ocr_available():
-    """True when pytesseract + a tesseract binary are usable."""
+def _settings():
+    try:
+        from . import db as _db
+        if getattr(_db, "_conn", None) is not None:
+            return _db.get_settings()
+    except Exception:
+        pass
+    return {}
+
+def ocr_online_available():
+    """True when the user configured an OCR.space API key (online OCR)."""
+    return bool((_settings().get("ocr_space_key") or "").strip())
+
+def _local_ocr_available():
+    """True when pytesseract + a tesseract binary are usable locally."""
     try:
         import pytesseract  # noqa: F401
     except Exception:
@@ -47,17 +61,48 @@ def ocr_available():
     cmd = _tesseract_cmd()
     return bool(os.path.isfile(cmd) or shutil.which(cmd))
 
+def ocr_available():
+    """OCR via local Tesseract or the online OCR API (either is enough)."""
+    return _local_ocr_available() or ocr_online_available()
+
+def _ocr_online_bytes(data):
+    """OCR one image via the OCR.space API (user's own free key from
+    Settings). The image leaves this PC only because the user configured
+    the key — with no key this is never called."""
+    key = (_settings().get("ocr_space_key") or "").strip()
+    if not key:
+        return ""
+    mime = "image/png" if data[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
+    body = urllib.parse.urlencode({
+        "apikey": key, "OCREngine": "2", "scale": "true", "language": "eng",
+        "base64Image": f"data:{mime};base64," + base64.b64encode(data).decode(),
+    }).encode()
+    req = urllib.request.Request("https://api.ocr.space/parse/image", data=body, headers={
+        "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        out = json.loads(r.read().decode("utf-8", "ignore"))
+    if out.get("IsErroredOnProcessing"):
+        raise RuntimeError(str(out.get("ErrorMessage") or "OCR API error")[:200])
+    results = out.get("ParsedResults") or []
+    return (results[0].get("ParsedText") or "").strip() if results else ""
+
 def _ocr_image_bytes(data):
-    """OCR one image (PNG/JPG bytes) -> text ('' when OCR unavailable/fails)."""
-    if not ocr_available():
-        return ""
-    try:
-        import pytesseract
-        from PIL import Image
-        pytesseract.pytesseract.tesseract_cmd = _tesseract_cmd()
-        return pytesseract.image_to_string(Image.open(io.BytesIO(data))).strip()
-    except Exception:
-        return ""
+    """OCR one image (PNG/JPG bytes) -> text. Local Tesseract first, then
+    the online API when configured; '' when neither is available."""
+    if _local_ocr_available():
+        try:
+            import pytesseract
+            from PIL import Image
+            pytesseract.pytesseract.tesseract_cmd = _tesseract_cmd()
+            return pytesseract.image_to_string(Image.open(io.BytesIO(data))).strip()
+        except Exception:
+            pass  # fall through to online OCR when configured
+    if ocr_online_available():
+        try:
+            return _ocr_online_bytes(data)
+        except Exception:
+            return ""
+    return ""
 
 def _ocr_pdf(doc, max_pages=12):
     """Render PDF pages to images and OCR them (scanned PDFs)."""

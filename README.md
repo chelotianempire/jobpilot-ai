@@ -66,8 +66,11 @@ python-docx if installed and degrades gracefully if not.
   skills/education/experience/languages/availability, cover letter, CV
   upload) — it leaves passwords, salary, work-authorisation and free-text
   assessment questions blank, detects CAPTCHA/MFA and **never submits**:
-  the browser stays open for you to finish. One-time setup (source runs):
-  `pip install playwright` then `playwright install chromium`.
+  the browser stays open for you to finish. The browser **auto-configures
+  with no downloads**: it uses Playwright's Chromium when already installed,
+  otherwise your system Chrome/Edge/Chromium (auto-detected; Edge ships
+  with Windows). Settings → Optional tools shows what was detected and
+  allows an override path.
 - Duplicates are blocked everywhere: one application per job, ever — and
   the *same listing on different boards* (e.g. MyJobMag vs another site,
   different URLs) is merged by normalized title/employer/description
@@ -140,10 +143,13 @@ database. Stop the app before copying/deleting `data\`.
   known fields from your profile, but CAPTCHA/MFA/login/tests and the
   final submit always stay with you (blind automation of CAPTCHA-heavy
   portals is unreliable — and unsafe to fake).
-- Scanned/image CVs are OCR'd **when Tesseract is installed**
-  (`pip install pytesseract` + the Tesseract binary, or set
-  `TESSERACT_CMD`); without it they are stored with an “OCR unavailable”
-  status instead of failing silently.
+- Scanned/image CVs are OCR'd **locally when Tesseract is installed**
+  (`pip install pytesseract` + the Tesseract binary, or set its path under
+  Settings → Optional tools), or **online via OCR.space** when you add a
+  free OCR.space API key there (page images are sent to OCR.space only in
+  that case — nothing is uploaded without a key). With neither, files are
+  stored with an “OCR unavailable” status instead of failing silently.
+  No large OCR/browser binaries are bundled or downloaded by the app.
 - Stored credentials (SMTP/IMAP passwords, AI keys, Gmail OAuth tokens)
   are encrypted at rest with a key in `data\secret.key` — backs up/moves
   with the folder, so treat the whole `data\` folder as private.

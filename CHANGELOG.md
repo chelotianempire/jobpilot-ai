@@ -22,6 +22,10 @@
   addresses found in listing excerpts are rejected when preparing, in the
   cloud email-only gate, and again at submit time — sending requires the
   employer's own published application address.
+- **Cloud fetch stage is email-only:** scheduled cloud runs no longer pull
+  jobs that have no listed application email — each such listing is skipped
+  (counted `cloud_skipped_no_email`) and the scan continues with the next
+  one, so cloud scans only pull/score/prepare/send jobs they can email.
 
 ## v1.1.14 — Cloud run mode: email-only, auto-send, daily report
 

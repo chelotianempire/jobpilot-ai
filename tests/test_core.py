@@ -1067,7 +1067,10 @@ _cloud_jobs = [
      "salary": "$6,000", "apply_email": "", "source": "ProbeCloud", "published_at": ""},
     {"title": "Accountant", "company": "CloudEmailCo", "url": "https://probe.example/cloud-email",
      "description": _cloud_desc, "requirements": "", "location": "Nairobi, Kenya", "arrangement": "On-site",
-     "salary": "$6,000", "apply_email": "hr@cloudemail.co.ke", "source": "ProbeCloud", "published_at": ""}]
+     "salary": "$6,000", "apply_email": "hr@cloudemail.co.ke", "source": "ProbeCloud", "published_at": ""},
+    {"title": "Accountant", "company": "CloudBoardCo", "url": "https://probe.example/cloud-board",
+     "description": _cloud_desc, "requirements": "", "location": "Nairobi, Kenya", "arrangement": "On-site",
+     "salary": "$6,000", "apply_email": "services@myjobmag.co.ke", "source": "ProbeCloud", "published_at": ""}]
 _agent_mod.discovery.FETCHERS["myjobmag"] = lambda: list(_cloud_jobs)
 _orig_detail2 = _agent_mod.discovery._fetch_html_browser
 _agent_mod.discovery._fetch_html_browser = lambda url, timeout=15: "<html><body><p>Apply on our careers page online.</p></body></html>"
@@ -1088,6 +1091,10 @@ assert _pipe.get("cloud_skipped_no_email", 0) >= 1, _cres
 _capp_row = db.row("SELECT a.* FROM applications a JOIN jobs j ON j.id=a.job_id WHERE j.company='CloudEmailCo'")
 assert _capp_row and _capp_row["method"] == "email" and _capp_row["status"] == "Prepared", _capp_row  # auto-approved, send attempted (blocked without creds)
 assert db.row("SELECT a.id FROM applications a JOIN jobs j ON j.id=a.job_id WHERE j.company='CloudNoEmailCo'") is None
+# Fetch-stage filter: no listed email (or only a board service address) is
+# skipped before scoring — counted as cloud_skipped_no_email, never prepared
+assert _pipe.get("cloud_skipped_no_email", 0) >= 2, _pipe
+assert db.row("SELECT a.id FROM applications a JOIN jobs j ON j.id=a.job_id WHERE j.company='CloudBoardCo'") is None
 
 # Cloud daily report: builds, saves, and emails via the configured sender
 _sent_cap = {}

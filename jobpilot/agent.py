@@ -371,6 +371,21 @@ class Agent:
                     if not fn: return
                     for j in fn()[:120]:
                         if not (j.get("title") or "").strip(): continue
+                        if _cloud_mode():
+                            # Cloud runs exist to SEND applications: pull ONLY
+                            # listings with a usable listed application email.
+                            # No email (or only a board service address) ->
+                            # skip THIS listing and continue with the next
+                            # one; the scan never stops. Skipped listings are
+                            # not pulled, stored, scored or enriched. A
+                            # previously stored employer email also qualifies.
+                            _em = _usable_board_email((j.get("apply_email") or "").strip())
+                            if not _em:
+                                _st = db.row("SELECT apply_email FROM jobs WHERE dedupe_key=?", (db.dedupe_key(j),)) or {}
+                                _em = _usable_board_email((_st.get("apply_email") or "").strip())
+                            if not _em:
+                                self._pipe_inc("cloud_skipped_no_email")
+                                continue
                         jid, is_new = db.upsert_job(j)
                         self._pipe_inc("fetched")
                         if not is_new and db.row("SELECT id FROM applications WHERE job_id=?", (jid,)):

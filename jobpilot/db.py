@@ -158,7 +158,8 @@ DEFAULT_SETTINGS = {
     "tesseract_cmd": "", "form_browser_path": "", "ocr_space_key": "",
     # App updates (Settings -> App updates): online manifest URL (optional),
     # local installer override, and the last version that ran (upgrade proof).
-    "update_manifest_url": "", "update_local_installer": "", "app_version_seen": "",
+    "update_manifest_url": "https://api.github.com/repos/chelotianempire/jobpilot-ai/releases/latest",
+    "update_local_installer": "", "app_version_seen": "",
     "auto_update_mode": "notify",
     # Cloud Hub GitHub controls (dispatch/schedule/cron + bundle push remote).
     # github_token is optional when the gh CLI is already signed in on this PC;

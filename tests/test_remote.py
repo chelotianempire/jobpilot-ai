@@ -169,6 +169,67 @@ try:
         clouddata.os.replace = _orig_replace
     assert (_dst2 / "keep.txt").read_text(encoding="utf-8") == "old-local"
     assert not list(_dst2.parent.glob("data.unpack-*")), "staging folder cleaned up"
+    # Fetching is split from unpacking so network work can happen before the
+    # DB lock; a fetched repo bundle still restores through the same path.
+    import json as _json
+    class _GR:
+        def __init__(self, rc=0, out=""):
+            self.returncode, self.stdout, self.stderr = rc, out, ""
+    _orig_cd_run = clouddata._run
+    def _fake_git(cmd, binary=False, **kw):
+        if cmd[:2] == ["git", "fetch"]: return _GR(0)
+        if cmd[:2] == ["git", "show"]:
+            if cmd[2] == "FETCH_HEAD:data.enc": return _GR(0, _enc.read_bytes())
+            if cmd[2] == "FETCH_HEAD:meta.json": return _GR(0, _json.dumps(_meta))
+        return _GR(1)
+    try:
+        clouddata._run = _fake_git
+        _fs, _fm, _fenc, _fclean = clouddata.fetch_bundle(repo_cwd=".")
+        assert _fs == "restored" and _fm.get("files") == _meta["files"], (_fs, _fm)
+        assert _fenc.read_bytes() == _enc.read_bytes(), _fenc
+        clouddata.discard_fetched(_fclean)
+        assert not Path(_fclean).exists(), "fetch temp cleaned up"
+    finally:
+        clouddata._run = _orig_cd_run
+    # A failed pull restore must not delete state or trip over a locked log.
+    _rbr = Path(tempfile.mkdtemp()); _rbl = _rbr / "data"; _rbb = _rbr / "backup"
+    _rbl.mkdir(); _rbb.mkdir()
+    (_rbb / "jobpilot.db").write_bytes(b"old-db")
+    (_rbb / "keep.txt").write_text("old", encoding="utf-8")
+    (_rbb / "cloudflared-named.log").write_text("old-log", encoding="utf-8")
+    (_rbl / "jobpilot.db").write_bytes(b"new-db")
+    (_rbl / "extra.txt").write_text("new-extra", encoding="utf-8")
+    (_rbl / "cloudflared-named.log").write_text("live-locked", encoding="utf-8")
+    _orig_copy2 = cloudsync.shutil.copy2
+    def _copy_locked(src, dst):
+        if Path(dst).name == "cloudflared-named.log": raise PermissionError("locked log")
+        return _orig_copy2(src, dst)
+    _state_raw = b'{"last_cloud_updated_at":"2026-12-18T11:00:40+00:00","dirty":false}'
+    try:
+        cloudsync.shutil.copy2 = _copy_locked
+        assert cloudsync._restore_backup_resilient(_rbl, _rbb, state_raw=_state_raw) is True
+    finally:
+        cloudsync.shutil.copy2 = _orig_copy2
+    assert (_rbl / "jobpilot.db").read_bytes() == b"old-db"
+    assert (_rbl / "keep.txt").read_text(encoding="utf-8") == "old"
+    assert not (_rbl / "extra.txt").exists(), "extras from failed pull removed"
+    assert (_rbl / "cloudflared-named.log").read_text(encoding="utf-8") == "live-locked"
+    assert (_rbl / "cloud-sync-state.json").read_bytes() == _state_raw, "sync marker survives failed pull"
+    # Runtime tunnel logs live next to data/, never inside it (so a running
+    # cloudflared child cannot lock the folder during cloud-sync swaps).
+    _lp = cloudflare._log_path("cloudflared-named.log")
+    assert _lp.parent == db.DATA_DIR.parent / "logs" and db.DATA_DIR not in _lp.parents, _lp
+    _qp = cloudflare._log_path("cloudflared-quick.log")
+    _qp.parent.mkdir(parents=True, exist_ok=True)
+    _qp.write_text("https://fresh-example.trycloudflare.com", encoding="utf-8")
+    assert cloudflare._parse_quick_url() == "https://fresh-example.trycloudflare.com"
+    _qp.unlink(missing_ok=True)
+    _lqp = cloudflare._legacy_log_path("cloudflared-quick.log")
+    _lqp.write_text("https://legacy-example.trycloudflare.com", encoding="utf-8")
+    try:
+        assert cloudflare._parse_quick_url() == "https://legacy-example.trycloudflare.com"
+    finally:
+        _lqp.unlink(missing_ok=True)
     # Background git helpers always have a finite timeout + no interactive prompt
     _orig_sub_run = clouddata.subprocess.run
     _seen_run = {}

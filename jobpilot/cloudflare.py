@@ -8,7 +8,8 @@ Modes:
    origin certificate in ~/.cloudflared/cert.pem binds this machine to
    that account. JobPilot then creates the tunnel + DNS route and runs it.
 The tunnel process is managed here (spawned/monitored/stopped) and its
-log is kept in data/cloudflared*.log for diagnostics.
+log is kept in ../logs/cloudflared*.log (sibling of data/ so a running
+tunnel never locks the synced data folder) for diagnostics.
 """
 import re, shutil, subprocess, sys, threading, time, urllib.request
 from pathlib import Path
@@ -28,6 +29,8 @@ _login_proc = None
 _mode = None          # "quick" | "named" | None
 _quick_url = ""
 _lock = threading.Lock()
+_last_port = 8765
+_LEGACY_TUNNEL_LOGS = ("cloudflared-named.log", "cloudflared-quick.log", "cloudflared-login.log")
 
 def _tools_dir():
     """Where the bundled/downloaded cloudflared lives: next to the .exe when
@@ -100,8 +103,20 @@ def _cert_path():
 def logged_in():
     return _cert_path().exists()
 
+def _logs_dir():
+    # Runtime logs live NEXT TO data/, never inside it: a cloudflared child
+    # holding its stdout log open would otherwise lock the data folder on
+    # Windows and break atomic cloud-sync swaps.
+    return Path(db.DATA_DIR).parent / "logs"
+
+def _log_path(name):
+    return _logs_dir() / name
+
+def _legacy_log_path(name):
+    return Path(db.DATA_DIR) / name
+
 def _log_file(name):
-    p = Path(db.DATA_DIR) / name
+    p = _log_path(name)
     p.parent.mkdir(parents=True, exist_ok=True)
     return p.open("ab")
 
@@ -210,12 +225,14 @@ def status():
             "cloud_url": settings.get("cloud_url") or ""}
 
 def _parse_quick_url():
-    try:
-        text = (Path(db.DATA_DIR) / "cloudflared-quick.log").read_text(encoding="utf-8", errors="ignore")
-        m = re.findall(r"https://[a-z0-9-]+\.trycloudflare\.com", text)
-        return m[-1] if m else ""
-    except Exception:
-        return ""
+    for p in (_log_path("cloudflared-quick.log"), _legacy_log_path("cloudflared-quick.log")):
+        try:
+            text = p.read_text(encoding="utf-8", errors="ignore")
+            m = re.findall(r"https://[a-z0-9-]+\.trycloudflare\.com", text)
+            if m: return m[-1]
+        except Exception:
+            continue
+    return ""
 
 # -- login -------------------------------------------------------------------
 def start_login():
@@ -287,9 +304,10 @@ def setup_named(name, hostname, port=8765):
 
 def run_named(port=None):
     _guard_not_server_managed()
-    global _proc, _mode
+    global _proc, _mode, _last_port
     s = db.get_settings()
     name = s.get("cloud_tunnel_name") or "jobpilot"
+    _last_port = int(port or 8765)
     # Refresh ingress config so a tunnel created before this fix (or on a new
     # port) still routes hostname -> local app instead of serving 503.
     _host = ""
@@ -299,7 +317,7 @@ def run_named(port=None):
     except Exception:
         pass
     if _host:
-        try: _write_ingress_config(_host, s.get("cloud_tunnel_id") or "", port or 8765)
+        try: _write_ingress_config(_host, s.get("cloud_tunnel_id") or "", _last_port)
         except Exception: pass
     with _lock:
         if _any_running():
@@ -313,15 +331,18 @@ def run_named(port=None):
 # -- quick tunnel -----------------------------------------------------------
 def start_quick(port):
     _guard_not_server_managed()
-    global _proc, _mode, _quick_url
+    global _proc, _mode, _quick_url, _last_port
+    _last_port = int(port or 8765)
     with _lock:
         if _any_running():
             return {**status(), "already_running": True}
         stop_locked()
         _quick_url = ""
-        try: (Path(db.DATA_DIR) / "cloudflared-quick.log").write_bytes(b"")  # no stale URLs
+        try: _log_path("cloudflared-quick.log").parent.mkdir(parents=True, exist_ok=True)
         except Exception: pass
-        _proc = _spawn_remember(["tunnel", "--url", f"http://127.0.0.1:{port}", "--no-autoupdate"],
+        try: _log_path("cloudflared-quick.log").write_bytes(b"")  # no stale URLs
+        except Exception: pass
+        _proc = _spawn_remember(["tunnel", "--url", f"http://127.0.0.1:{_last_port}", "--no-autoupdate"],
                                 "cloudflared-quick.log", "quick")
         _mode = "quick"
     for _ in range(25):
@@ -331,6 +352,45 @@ def start_quick(port):
         time.sleep(1)
     if _quick_url: time.sleep(20)  # let public DNS propagate BEFORE first query (avoids negative-cache poisoning)
     return status()
+
+def _remove_legacy_logs():
+    for name in _LEGACY_TUNNEL_LOGS:
+        try: _legacy_log_path(name).unlink(missing_ok=True)
+        except Exception: pass
+
+def prepare_for_data_replace():
+    """Release a legacy cloudflared stdout log inside data/ before a sync
+    swap. New tunnels log to ../logs and stay connected untouched. Returns
+    restart info when an app-managed tunnel had to be stopped."""
+    global _proc, _mode, _quick_url
+    s = db.get_settings()
+    mode = s.get("cloud_tunnel_mode") or ""
+    if mode not in ("quick", "named"):
+        return {}
+    legacy = any(_legacy_log_path(n).exists() for n in _LEGACY_TUNNEL_LOGS)
+    if not legacy:
+        return {}
+    running = bool(_proc and _proc.poll() is None) or _any_running()
+    if not running:
+        _remove_legacy_logs()
+        return {}
+    with _lock:
+        stop_locked()
+    _remove_legacy_logs()
+    return {"mode": mode, "port": _last_port or 8765}
+
+def finish_data_replace(info):
+    if not info:
+        return
+    mode = info.get("mode")
+    port = int(info.get("port") or 8765)
+    def _restart():
+        try:
+            if mode == "quick": start_quick(port)
+            elif mode == "named": run_named(port)
+        except Exception:
+            pass
+    threading.Thread(target=_restart, daemon=True, name="tunnel-resume").start()
 
 def stop_inapp_only():
     """Terminate only the tunnel process this app instance spawned (used
@@ -369,19 +429,32 @@ def ensure_persisted(port):
     """A tunnel the user started keeps running until they press Stop:
     signing out or closing the browser never stops it, and after an app
     restart it is adopted (same process/URL) or restarted automatically."""
+    global _last_port
+    _last_port = int(port or 8765)
     if server_managed():
-        return  # deployment owns the tunnel on a server — never spawn one in-app
+        return  # deployment owns the tunnel on a server - never spawn one in-app
     try:
         s = db.get_settings()
         mode = s.get("cloud_tunnel_mode") or ""
         if mode not in ("quick", "named"): return
+        legacy = any(_legacy_log_path(n).exists() for n in _LEGACY_TUNNEL_LOGS)
         if _any_running():
-            return  # a tunnel is already serving (adopted) — never start a second one
+            if not legacy:
+                return  # a new-style tunnel is already serving (adopted) - never start a second one
+            # A pre-v1.1.17 tunnel may hold data/cloudflared*.log open. Restart
+            # it once so its stdout moves to ../logs and data sync can swap.
+            with _lock:
+                stop_locked()
+            _remove_legacy_logs()
+            try: db.set_settings({"cloud_tunnel_mode": mode, "cloud_tunnel_pid": ""})
+            except Exception: pass
+        elif legacy:
+            _remove_legacy_logs()
         db.set_settings({"cloud_tunnel_pid": ""})
         def _restart():
             try:
-                if mode == "quick": start_quick(port)
-                else: run_named(port)
+                if mode == "quick": start_quick(_last_port)
+                else: run_named(_last_port)
             except Exception:
                 pass
         threading.Thread(target=_restart, daemon=True, name="tunnel-resume").start()

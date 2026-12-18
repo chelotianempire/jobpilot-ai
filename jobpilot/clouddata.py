@@ -208,6 +208,78 @@ def push_bundle(enc_path, meta, remote=None, branch=BRANCH, token=None):
         shutil.rmtree(work, ignore_errors=True)
 
 
+def fetch_bundle(repo_cwd=None, remote_url=None):
+    """Fetch data.enc from the cloud-data branch into a temp location.
+
+    Returns `(status, meta, enc_path, cleanup_path)` without touching live
+    data, so callers can do slow network work before taking storage locks.
+    Call `discard_fetched(cleanup_path)` when finished.
+    """
+    if repo_cwd:
+        r = _run(["git", "fetch", "-q", "--no-tags", "--depth=1", "origin", BRANCH], cwd=str(repo_cwd))
+        if r.returncode != 0:
+            return "fresh", {}, None, None
+        show = _run(["git", "show", "FETCH_HEAD:data.enc"], binary=True, cwd=str(repo_cwd))
+        if show.returncode != 0 or not show.stdout:
+            return "fresh", {}, None, None
+        meta = {}
+        try:
+            mres = _run(["git", "show", "FETCH_HEAD:meta.json"], cwd=str(repo_cwd))
+            if mres.returncode == 0 and mres.stdout.strip():
+                meta = json.loads(mres.stdout)
+        except Exception:
+            meta = {}
+        tmp = Path(tempfile.mktemp(suffix=".enc"))
+        tmp.write_bytes(show.stdout)
+        return "restored", meta, tmp, tmp
+    if remote_url:
+        work = Path(tempfile.mkdtemp(prefix="cloud-data-clone-"))
+        try:
+            r = _run(["git", "clone", "-q", "--depth", "1", "--branch", BRANCH, remote_url, str(work / "repo")])
+            if r.returncode != 0:
+                shutil.rmtree(work, ignore_errors=True)
+                return "fresh", {}, None, None
+            enc = work / "repo" / "data.enc"
+            if not enc.is_file():
+                shutil.rmtree(work, ignore_errors=True)
+                return "fresh", {}, None, None
+            meta = {}
+            try:
+                mp = work / "repo" / "meta.json"
+                if mp.is_file():
+                    meta = json.loads(mp.read_text(encoding="utf-8"))
+            except Exception:
+                meta = {}
+            return "restored", meta, enc, work
+        except Exception:
+            shutil.rmtree(work, ignore_errors=True)
+            raise
+    raise RuntimeError("fetch_bundle needs repo_cwd or remote_url")
+
+
+def discard_fetched(cleanup_path):
+    if not cleanup_path:
+        return
+    try:
+        p = Path(cleanup_path)
+        if p.is_dir():
+            shutil.rmtree(p, ignore_errors=True)
+        else:
+            p.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def unpack_fetched(enc_path, data_dir, key, meta=None):
+    """Decrypt/swap an already-fetched bundle, wrapping errors consistently."""
+    try:
+        info = unpack(enc_path, data_dir, key)
+    except Exception as e:
+        raise RuntimeError(f"restoring cloud data failed ({type(e).__name__}: {e}) - refusing to sync") from e
+    info["meta"] = meta or {}
+    return info
+
+
 def pull_bundle(data_dir, key, repo_cwd=None, remote_url=None):
     """Restore the bundle into `data_dir`.
 
@@ -219,53 +291,11 @@ def pull_bundle(data_dir, key, repo_cwd=None, remote_url=None):
     source runs); `remote_url` = shallow-clone the branch into a temp dir
     (installed-exe runs without a checkout).
     """
-    if repo_cwd:
-        r = _run(["git", "fetch", "-q", "--no-tags", "--depth=1", "origin", BRANCH], cwd=str(repo_cwd))
-        if r.returncode != 0:
-            return "fresh", {}
-        show = _run(["git", "show", "FETCH_HEAD:data.enc"], binary=True, cwd=str(repo_cwd))
-        if show.returncode != 0 or not show.stdout:
-            return "fresh", {}
-        meta = {}
-        try:
-            mres = _run(["git", "show", "FETCH_HEAD:meta.json"], cwd=str(repo_cwd))
-            if mres.returncode == 0 and mres.stdout.strip():
-                meta = json.loads(mres.stdout)
-        except Exception:
-            meta = {}
-        tmp = Path(tempfile.mktemp(suffix=".enc"))
-        tmp.write_bytes(show.stdout)
-        try:
-            info = unpack(tmp, data_dir, key)
-        except Exception as e:
-            raise RuntimeError(f"restoring cloud data failed ({type(e).__name__}: {e}) - refusing to sync") from e
-        finally:
-            try: tmp.unlink(missing_ok=True)
-            except Exception: pass
-        info["meta"] = meta
+    status, meta, enc_path, cleanup = fetch_bundle(repo_cwd=repo_cwd, remote_url=remote_url)
+    if status != "restored":
+        return "fresh", {}
+    try:
+        info = unpack_fetched(enc_path, data_dir, key, meta=meta)
         return "restored", info
-    if remote_url:
-        work = Path(tempfile.mkdtemp(prefix="cloud-data-clone-"))
-        try:
-            r = _run(["git", "clone", "-q", "--depth", "1", "--branch", BRANCH, remote_url, str(work / "repo")])
-            if r.returncode != 0:
-                return "fresh", {}
-            enc = work / "repo" / "data.enc"
-            if not enc.is_file():
-                return "fresh", {}
-            meta = {}
-            try:
-                mp = work / "repo" / "meta.json"
-                if mp.is_file():
-                    meta = json.loads(mp.read_text(encoding="utf-8"))
-            except Exception:
-                meta = {}
-            try:
-                info = unpack(enc, data_dir, key)
-            except Exception as e:
-                raise RuntimeError(f"restoring cloud data failed ({type(e).__name__}: {e}) - refusing to sync") from e
-            info["meta"] = meta
-            return "restored", info
-        finally:
-            shutil.rmtree(work, ignore_errors=True)
-    raise RuntimeError("pull_bundle needs repo_cwd or remote_url")
+    finally:
+        discard_fetched(cleanup)

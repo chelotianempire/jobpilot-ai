@@ -60,5 +60,7 @@ encrypted bundle restores atomic so locked files never wipe local data, and
 blocks duplicate application emails to the same recipient for the same
 position (including cross-board syndicated postings and corrected resends).
 Automatic cloud sync now also self-heals stale false conflicts caused by
-marking notifications read (local UI-only state), and background git
-helpers time out cleanly instead of hanging.
+marking notifications read (local UI-only state), keeps tunnel logs outside
+the synced data folder so automatic pulls cannot be locked out, preserves
+local sync state if a pull fails, and background git helpers time out cleanly
+instead of hanging.

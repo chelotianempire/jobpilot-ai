@@ -35,6 +35,13 @@
   pauses automatic sync. Older false "cloud changed" conflicts created by
   that marker self-heal on the next auto-sync tick and pull the latest cloud
   bundle automatically.
+- **Automatic pull no longer gets locked out on Windows:** cloudflared
+  runtime logs now live in a sibling `logs/` folder instead of inside the
+  synced `data/` folder, so a persistent tunnel cannot block the data-folder
+  swap. Legacy tunnels are migrated on startup; old-format tunnels are safely
+  stopped before a pull and resumed afterwards. Fetches happen before the DB
+  lock, the DB lock covers the swap, and a failed pull now restores files
+  without deleting local sync state or tripping over locked logs.
 
 ## v1.1.16 - Fresh profile-driven hunting, auto cloud sync & self-update
 

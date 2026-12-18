@@ -620,6 +620,49 @@ def sync_up(source="manual"):
         _SYNC_LOCK.release()
 
 
+def _restore_backup_resilient(data_dir, backup, state_raw=None):
+    """Copy the pre-sync backup back over data_dir without failing on a
+    locked runtime log (e.g. cloudflared stdout on Windows). Existing files
+    are overwritten from the backup; extras from a failed pull are removed
+    best-effort afterwards."""
+    data_dir = Path(data_dir); backup = Path(backup)
+    if not (backup.is_dir() and (backup / "jobpilot.db").is_file()):
+        return False
+    data_dir.mkdir(parents=True, exist_ok=True)
+    for src in sorted(backup.rglob("*")):
+        rel = src.relative_to(backup)
+        dst = data_dir / rel
+        try:
+            if src.is_dir():
+                dst.mkdir(parents=True, exist_ok=True)
+            else:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+        except Exception:
+            continue
+    for cur in sorted(data_dir.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+        try:
+            rel = cur.relative_to(data_dir)
+            if (backup / rel).exists():
+                continue
+            if cur.is_dir():
+                try: cur.rmdir()
+                except Exception: pass
+            else:
+                try: cur.unlink()
+                except Exception: pass
+        except Exception:
+            continue
+    if state_raw is not None:
+        try:
+            tmp = data_dir / (_SYNC_STATE_FILE + ".restore")
+            tmp.write_bytes(state_raw)
+            os.replace(tmp, data_dir / _SYNC_STATE_FILE)
+        except Exception:
+            pass
+    return True
+
+
 def sync_down(source="manual"):
     from . import cloudflare as cf_mod
     from .agent import AGENT
@@ -628,84 +671,113 @@ def sync_down(source="manual"):
     if not _SYNC_LOCK.acquire(blocking=False):
         raise RuntimeError("a sync is already in progress")
     data_dir = Path(db.DATA_DIR)
-    key_file = data_dir / "cloud-data.key"
     state_path = data_dir / _SYNC_STATE_FILE
-    state_raw = state_path.read_bytes() if state_path.is_file() else None
-    backup = data_dir.parent / f"{data_dir.name}-backup-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    backup = None
+    fetched_cleanup = None
+    tunnel_restart = {}
+    stopped_agent = False
     restarted = False
     try:
+        key_file = data_dir / "cloud-data.key"
         if not key_file.exists() and not os.environ.get("JOBPILOT_DATA_KEY"):
             raise RuntimeError("no cloud-data.key in the data folder — run Seed Cloud Data.bat once first")
         key_bytes = key_file.read_bytes().strip() if key_file.exists() else os.environ.get("JOBPILOT_DATA_KEY", "").encode()
         old_agent = (db.get_settings().get("agent_enabled") or "false")
-        # Stop writers first (agent threads + in-app tunnel), close the DB
-        # (last-connection close checkpoints WAL), THEN take the backup copy
-        # of the now-static folder.
+        # Stop local writers first. Also release any legacy cloudflared log
+        # handle that lives inside data/ so the folder can be swapped.
         AGENT.request_stop()
+        stopped_agent = True
         for t in (AGENT._thread, AGENT._send_thread):
             if t and t.is_alive():
                 t.join(timeout=20)
-        try: cf_mod.stop_inapp_only()
-        except Exception: pass
-        if db._conn is not None:
-            try: db._conn.close()
-            except Exception: pass
-            db._conn = None
-        from . import credstore
-        credstore.clear_cache()
-        shutil.copytree(data_dir, backup, ignore=shutil.ignore_patterns("*.db-wal", "*.db-shm", "jobpilot.lock"))
+        try:
+            tunnel_restart = cf_mod.prepare_for_data_replace() or {}
+        except Exception:
+            tunnel_restart = {}
+        # Fetch the bundle before taking the DB lock: slow git/network work
+        # must not freeze the local API.
         if _in_repo():
-            status, _info = clouddata.pull_bundle(str(data_dir), key_bytes, repo_cwd=Path.cwd())
+            status, meta, enc_path, fetched_cleanup = clouddata.fetch_bundle(repo_cwd=Path.cwd())
         else:
-            # Installed-exe runs have no git checkout: clone the branch instead.
-            status, _info = clouddata.pull_bundle(str(data_dir), key_bytes, remote_url=_remote_url())
-        if status != "restored":
+            status, meta, enc_path, fetched_cleanup = clouddata.fetch_bundle(remote_url=_remote_url())
+        if status != "restored" or not enc_path:
             raise RuntimeError("bundle pull did not restore data (no cloud-data branch found?)")
-        data_dir.mkdir(parents=True, exist_ok=True)
-        key_file.write_bytes(key_bytes)  # bundle excludes the key by design; put it back
-        try: os.chmod(key_file, 0o600)
-        except Exception: pass
-        if state_raw is not None:  # local-only sync state, not part of the bundle
-            try: state_path.write_bytes(state_raw)
-            except Exception: pass
-        db.connect()
-        db.set_settings({"agent_enabled": old_agent})
-        AGENT._stop = threading.Event()
-        AGENT.scanning = False
+        state_raw = state_path.read_bytes() if state_path.is_file() else None
+        backup = data_dir.parent / f"{data_dir.name}-backup-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+        counts = {"jobs": 0, "applications": 0}
+        with db._lock:
+            try:
+                if db._conn is not None:
+                    try: db._conn.close()
+                    except Exception: pass
+                    db._conn = None
+                from . import credstore
+                credstore.clear_cache()
+                # Backup the now-static folder, then swap in the fetched bundle.
+                shutil.copytree(data_dir, backup, ignore=shutil.ignore_patterns(
+                    "*.db-wal", "*.db-shm", "jobpilot.lock"))
+                info = clouddata.unpack_fetched(str(enc_path), str(data_dir), key_bytes, meta=meta)
+                data_dir.mkdir(parents=True, exist_ok=True)
+                key_file.write_bytes(key_bytes)  # bundle excludes the key by design; put it back
+                try: os.chmod(key_file, 0o600)
+                except Exception: pass
+                if state_raw is not None:  # local-only sync state, not part of the bundle
+                    try: state_path.write_bytes(state_raw)
+                    except Exception: pass
+                db.connect()
+                db.set_settings({"agent_enabled": old_agent})
+                counts = {"jobs": db.row("SELECT COUNT(*) c FROM jobs")["c"],
+                          "applications": db.row("SELECT COUNT(*) c FROM applications")["c"]}
+                _remote_ts = str(((info or {}).get("meta") or {}).get("updated_at") or "")
+                _st = load_sync_state()
+                _now = db.now_iso()
+                _st.update({"last_cloud_updated_at": _remote_ts or _st.get("last_cloud_updated_at", ""),
+                            "dirty": False, "conflict": False, "dirty_reason": "",
+                            "last_pull_at": _now, "last_sync_at": _now,
+                            "last_action": "pull", "last_error": "", "last_source": source})
+                _save_sync_state(_st)
+            except Exception:
+                # Restore the pre-sync folder without deleting/overwriting a
+                # locked log file; preserve local sync state even on failure.
+                try:
+                    if db._conn is not None:
+                        try: db._conn.close()
+                        except Exception: pass
+                        db._conn = None
+                except Exception:
+                    pass
+                try:
+                    _restore_backup_resilient(data_dir, backup, state_raw=state_raw)
+                except Exception:
+                    pass
+                try: db.connect()
+                except Exception:
+                    pass
+                raise
+        AGENT._stop = threading.Event(); AGENT.scanning = False
         AGENT.start_thread()
         restarted = True
-        _remote_ts = str(((_info or {}).get("meta") or {}).get("updated_at") or "")
-        _st = load_sync_state()
-        _now = db.now_iso()
-        _st.update({"last_cloud_updated_at": _remote_ts or _st.get("last_cloud_updated_at", ""),
-                    "dirty": False, "conflict": False, "dirty_reason": "",
-                    "last_pull_at": _now, "last_sync_at": _now,
-                    "last_action": "pull", "last_error": "", "last_source": source})
-        _save_sync_state(_st)
         _prune_sync_backups(data_dir, keep=5)
         return {"synced": True, "backup": str(backup),
-                "jobs": db.row("SELECT COUNT(*) c FROM jobs")["c"],
-                "applications": db.row("SELECT COUNT(*) c FROM applications")["c"]}
+                "jobs": counts["jobs"], "applications": counts["applications"]}
     except Exception as e:
-        # Restore the pre-sync folder so a failed pull never loses local data.
         try:
-            if db._conn is not None:
-                try: db._conn.close()
-                except Exception: pass
-                db._conn = None
-            if backup.is_dir() and (backup / "jobpilot.db").is_file():
-                for child in list(data_dir.iterdir()):
-                    shutil.rmtree(child) if child.is_dir() else child.unlink()
-                shutil.copytree(backup, data_dir, dirs_exist_ok=True)
-            db.connect()
+            if db._conn is None: db.connect()
         except Exception:
             pass
-        try:
-            AGENT._stop = threading.Event(); AGENT.scanning = False; AGENT.start_thread(); restarted = True
-        except Exception:
-            pass
-        raise RuntimeError(f"sync-down failed ({type(e).__name__}: {e}) — previous data restored from {backup}")
+        raise RuntimeError(f"sync-down failed ({type(e).__name__}: {e}) — previous data restored from {backup or 'backup'}") from e
     finally:
+        if stopped_agent and not restarted:
+            try:
+                AGENT._stop = threading.Event(); AGENT.scanning = False
+                AGENT.start_thread()
+            except Exception:
+                pass
+        try: clouddata.discard_fetched(fetched_cleanup)
+        except Exception: pass
+        try:
+            if tunnel_restart: cf_mod.finish_data_replace(tunnel_restart)
+        except Exception: pass
         _SYNC_LOCK.release()
 
 

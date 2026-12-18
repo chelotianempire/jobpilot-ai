@@ -48,4 +48,7 @@ or clean source checkout), strict local/cloud mutual exclusion, and a
 fresher profile-driven job hunt: Corporate Staffing + Ajiraplex sources,
 MyJobMag XML feed + rotated title pages, BrighterMonday deeper pages,
 Cloudflare-obfuscated email decoding, 14-day freshness, and stored-email
-handoff conversion with unattended gate enforcement.
+handoff conversion with unattended gate enforcement. Job Discovery also has
+Local / International mode buttons and a city selector that change both
+searches and application targeting; inbox checks retry transient network
+errors and background helpers never flash a console window.

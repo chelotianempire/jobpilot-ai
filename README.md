@@ -37,7 +37,11 @@ python-docx if installed and degrades gracefully if not.
    first run. In Job preferences set **Your country** and **Apply to**:
    *Local only* (your country), *International only* (outside it), or
    *All countries*. Worldwide-remote jobs pass both pure scopes; jobs
-   with no stated place are never excluded on scope alone.
+   with no stated place are never excluded on scope alone. On **Job
+   Discovery**, the **Local / International** mode buttons and **City**
+   dropdown change searches and application targeting too: Local uses
+   local boards for your city/country, International uses global sources
+   for the selected city while excluding your home country.
 3. **Find jobs** - the agent fetches live openings from Remotive, RemoteOK,
    Arbeitnow and Kenyan boards (MyJobMag, BrighterMonday, JobWebKenya,
    CareerPoint Kenya, Jobs in Kenya, Corporate Staffing, Ajiraplex) plus

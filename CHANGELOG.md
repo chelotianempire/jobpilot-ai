@@ -25,6 +25,16 @@
 - **Strict mutual exclusion:** desktop lease published to `jobpilot-state`
   (240s TTL); workflow `guard` skips cloud runs while the local executor is
   active. Local scans/dispatch refuse while a cloud run is scheduled/running.
+- **Dashboard Local / International hunt mode + city selector:** Job
+  Discovery now has one-click Local and International mode buttons plus a city
+  dropdown. Local searches only local boards and keeps/targets your selected
+  city or country; International skips local boards, excludes home-country
+  jobs, and targets the selected international city. The mode/city is stored
+  with the profile, shown in Cloud Hub, and synced with cloud runs.
+- **Resilient inbox checks and no console flashes:** transient DNS/network
+  inbox failures retry briefly and repeated failures log once per 30 minutes
+  instead of erroring every scan; background git/GitHub/updater helpers use
+  `CREATE_NO_WINDOW` so no PowerShell/console windows flash on Windows.
 - Regression tests added for new parsers/fetchers, rotation/freshness,
   Cloudflare decoding, stored-email preservation, threshold-gated manual
   conversion and auto-sync/self-update/lease behavior.

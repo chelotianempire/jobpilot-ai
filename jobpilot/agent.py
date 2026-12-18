@@ -1614,4 +1614,167 @@ def maybe_cloud_report(settings=None):
                         out.get("detail") or "email send failed; report saved to file")
     return out
 
+# -- remote command hub status -------------------------------------------------
+# A compact sanitized snapshot written inside the encrypted cloud bundle after
+# every headless cloud run. The Cloudflare command hub decrypts the bundle on
+# the server (Worker secret) and serves this snapshot to an authenticated
+# browser session — reports/emails never live in plaintext in the public repo.
+_HUB_SECRET_KEYS = ("smtp_pass", "gmail_client_secret", "gmail_refresh_token",
+                    "gmail_access_token", "ai_api_key", "ai_models_pool", "ocr_space_key")
+
+def _hub_app_row(r, profile, att_bytes, att_names, has_cv_doc):
+    try: stored_atts = json.loads(r.get("attachments") or "[]")
+    except Exception: stored_atts = []
+    if not isinstance(stored_atts, list): stored_atts = []
+    job = {"title": r.get("title") or "", "company": r.get("company") or "",
+           "description": r.get("description") or "", "location": r.get("location") or ""}
+    try:
+        sent_atts = att_bytes if stored_atts else ()
+        checks = application_checklist(r.get("subject") or "", r.get("body") or "", r.get("cover_letter") or "",
+                                       profile, job, r.get("recipient") or "", sent_atts, stored_atts,
+                                       has_cv_doc=has_cv_doc, method=r.get("method") or "email")
+        fails = checklist_failures(checks)
+        non_cover = [f for f in fails if not f.startswith("Cover letter")]
+    except Exception:
+        fails, non_cover = [], []
+    return {
+        "id": r.get("id") or "", "status": r.get("status") or "", "method": r.get("method") or "",
+        "recipient": r.get("recipient") or "", "subject": r.get("subject") or "",
+        "attachments": stored_atts, "origin": r.get("origin") or "",
+        "prepared_at": r.get("prepared_at") or "", "submitted_at": r.get("submitted_at") or "",
+        "updated_at": r.get("updated_at") or "", "provider_ref": r.get("provider_ref") or "",
+        "title": r.get("title") or "", "company": r.get("company") or "",
+        "location": r.get("location") or "", "source": r.get("source") or "", "url": r.get("url") or "",
+        "checklist_ok": not fails, "checklist_failures": fails,
+        "delivered_complete": not non_cover,
+    }
+
+def build_hub_status(last_mode="", last_result=None):
+    """Safe snapshot of cloud state for the remote command hub. Never contains
+    SMTP/AI credentials; the cloud bundle remains encrypted at rest."""
+    settings = db.get_settings(); profile = db.get_profile()
+    now = db.now_iso()
+    since24 = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+    def cnt(sql, args=()):
+        try: return int((db.row(sql, args) or {}).get("c") or 0)
+        except Exception: return 0
+    att_bytes, att_names = _cv_attachments()
+    try: has_cv_doc = bool(db.row("SELECT id FROM documents WHERE category='CV / Resume' LIMIT 1"))
+    except Exception: has_cv_doc = False
+    app_sql = """SELECT a.id, a.status, a.method, a.recipient, a.subject, a.attachments,
+                        a.prepared_at, a.submitted_at, a.updated_at, a.origin, a.provider_ref,
+                        a.body, a.cover_letter, j.title, j.company, j.location, j.source, j.url,
+                        j.description
+                 FROM applications a LEFT JOIN jobs j ON j.id=a.job_id
+                 ORDER BY COALESCE(NULLIF(a.submitted_at,''), NULLIF(a.updated_at,''), a.created_at) DESC LIMIT 25"""
+    recent_apps = [_hub_app_row(r, profile, att_bytes, att_names, has_cv_doc) for r in db.rows(app_sql)]
+    # Count delivered cloud emails whose body/CV would fail today's checklist.
+    sent_sql = """SELECT a.id, a.status, a.method, a.recipient, a.subject, a.attachments,
+                         a.prepared_at, a.submitted_at, a.updated_at, a.origin, a.provider_ref,
+                         a.body, a.cover_letter, j.title, j.company, j.location, j.source, j.url,
+                         j.description
+                  FROM applications a LEFT JOIN jobs j ON j.id=a.job_id
+                  WHERE a.origin='cloud' AND a.method='email' AND a.status='Submitted'
+                  ORDER BY a.updated_at DESC LIMIT 500"""
+    incomplete_delivered = 0
+    for r in db.rows(sent_sql):
+        info = _hub_app_row(r, profile, att_bytes, att_names, has_cv_doc)
+        if not info["delivered_complete"]: incomplete_delivered += 1
+
+    reports = []
+    rdir = Path(db.DATA_DIR) / "reports"
+    report_total = 0
+    try:
+        if rdir.is_dir():
+            txt_files = sorted([p for p in rdir.glob("*.txt") if p.is_file()],
+                               key=lambda p: p.name, reverse=True)
+            report_total = len(txt_files)
+            for p in txt_files[:12]:
+                try:
+                    st = p.stat()
+                    reports.append({
+                        "name": p.name, "size": st.st_size,
+                        "modified": datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(timespec="seconds"),
+                        "text": p.read_text(encoding="utf-8", errors="replace")[:30000],
+                    })
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+    runs = []
+    try:
+        for r in db.rows("""SELECT started_at, finished_at, status, mode, detail, jobs_found, jobs_new
+                            FROM agent_runs ORDER BY started_at DESC LIMIT 12"""):
+            runs.append({"started_at": r.get("started_at") or "", "finished_at": r.get("finished_at") or "",
+                         "status": r.get("status") or "", "mode": r.get("mode") or "",
+                         "detail": r.get("detail") or "", "jobs_found": r.get("jobs_found") or 0,
+                         "jobs_new": r.get("jobs_new") or 0})
+    except Exception:
+        pass
+
+    activity = []
+    try:
+        for r in db.rows("""SELECT kind, title, detail, created_at FROM activity
+                            ORDER BY created_at DESC LIMIT 30"""):
+            activity.append({"kind": r.get("kind") or "", "title": r.get("title") or "",
+                             "detail": r.get("detail") or "", "created_at": r.get("created_at") or ""})
+    except Exception:
+        pass
+
+    try:
+        report_email = (settings.get("report_email") or settings.get("smtp_from")
+                        or settings.get("smtp_user") or "")
+    except Exception:
+        report_email = ""
+    readiness = {
+        "smtp_ready": bool(mailer.smtp_ready(settings)),
+        "smtp_missing": list(mailer.smtp_missing(settings)),
+        "ai_ready": bool(llm.configured(settings)),
+        "report_email": report_email,
+        "cloud_report_enabled": (settings.get("cloud_report_enabled") or "true").strip().lower() != "false",
+        "daily_report_time": settings.get("daily_report_time") or "18:00",
+        "last_report_date": settings.get("last_report_date") or "",
+        "sources": settings.get("sources") or profile.get("sources") or "",
+        "automation_mode": settings.get("automation_mode") or profile.get("automation_mode") or "",
+    }
+    profile_info = {k: (profile.get(k) or "") for k in (
+        "full_name", "email", "target_titles", "apply_scope", "locations_pref",
+        "max_years_exp", "match_threshold", "home_country")}
+    stats = {
+        "cloud_sent_total": cnt("SELECT COUNT(*) c FROM applications WHERE origin='cloud' AND method='email' AND status='Submitted'"),
+        "cloud_sent_24h": cnt("SELECT COUNT(*) c FROM applications WHERE origin='cloud' AND method='email' AND status='Submitted' AND submitted_at>=?", (since24,)),
+        "cloud_awaiting_approval": cnt("SELECT COUNT(*) c FROM applications WHERE origin='cloud' AND status='Awaiting approval'"),
+        "cloud_prepared": cnt("SELECT COUNT(*) c FROM applications WHERE origin='cloud' AND status='Prepared'"),
+        "pending_handoffs": cnt("SELECT COUNT(*) c FROM handoffs WHERE status='pending'"),
+        "manual_required": cnt("SELECT COUNT(*) c FROM applications WHERE status='Manual action required'"),
+        "failed_sends_24h": cnt("SELECT COUNT(*) c FROM app_events WHERE event='Send failed' AND created_at>=?", (since24,)),
+        "cloud_scans_24h": cnt("SELECT COUNT(*) c FROM agent_runs WHERE mode='cloud' AND started_at>=?", (since24,)),
+        "incomplete_delivered": incomplete_delivered,
+        "reports_saved": report_total,
+        "cv_attached": bool(att_names),
+        "cv_files": att_names,
+        "cv_in_vault": has_cv_doc,
+    }
+    return {
+        "generated_at": now,
+        "last_action": {"mode": last_mode or "", "result": last_result or {}},
+        "stats": stats, "readiness": readiness, "profile": profile_info,
+        "recent_applications": recent_apps, "reports": reports,
+        "recent_runs": runs, "recent_activity": activity,
+    }
+
+def write_hub_status(mode="", result=None):
+    """Write hub-status.json into the data dir (packed into encrypted bundle)."""
+    try:
+        status = build_hub_status(mode, result)
+        p = Path(db.DATA_DIR) / "hub-status.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(status, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, p)
+        return p
+    except Exception:
+        return None
+
 AGENT = Agent()

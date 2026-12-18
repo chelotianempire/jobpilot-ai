@@ -1357,4 +1357,15 @@ assert _rsrow["status"] == "Submitted" and json.loads(_rsrow["attachments"]) == 
 assert db.row("SELECT id FROM app_events WHERE application_id='resendtest01' AND event='Corrected resend sent'")
 assert _rs2["resent"] == 0, _rs2
 
+# Remote command hub snapshot: written safely into the data dir, includes
+# stats/applications/reports, and never leaks credentials.
+_hub_path = _agent_mod.write_hub_status("scan", {"ok": True, "detail": "probe"})
+assert _hub_path and _hub_path.exists()
+_hub_txt = _hub_path.read_text(encoding="utf-8")
+_hub_data = json.loads(_hub_txt)
+assert _hub_data["last_action"]["mode"] == "scan" and _hub_data["stats"]["cloud_sent_total"] >= 1, _hub_data
+assert _hub_data["recent_applications"] and _hub_data["profile"]["full_name"] == "Jane Doe", _hub_data
+assert "smtp_pass" not in _hub_txt and "ai_api_key" not in _hub_txt
+assert "top-secret-pass" not in _hub_txt and "ocr-secret-key" not in _hub_txt and "keep-me" not in _hub_txt
+
 print("ALL CORE TESTS PASSED")

@@ -90,20 +90,50 @@ def _release_instance_lock():
 
 def main():
     if "--headless-scan" in sys.argv:
-        """Cloud/cron mode (GitHub Actions, serverless cron): run one full
-        pipeline scan (fetch -> score -> convert -> auto-approve -> send),
+        """Cloud/cron mode (GitHub Actions, serverless cron): run one cloud
+        action selected by JOBPILOT_RUN_MODE (scan | report | repair | both),
         print a JSON summary and exit. No web server, no browser.
         JOBPILOT_CLOUD=1 semantics: email-only listings, eligible matches
         auto-approved + sent unattended, daily report when due."""
         os.environ.setdefault("JOBPILOT_CLOUD", "1")
         from jobpilot import db as _db
         _db.connect()
-        from jobpilot.agent import AGENT, maybe_cloud_report
-        res = AGENT.scan_once("headless cloud run")
+        from jobpilot.agent import (AGENT, maybe_cloud_report, send_report,
+                                    write_hub_status)
+        _mode = (os.environ.get("JOBPILOT_RUN_MODE") or "scan").strip().lower()
+        if _mode not in ("scan", "report", "repair", "both"):
+            _mode = "scan"
         _report = None
+        if _mode == "report":
+            try:
+                _out = send_report()
+                _report = {k: _out.get(k) for k in ("sent", "detail", "path")}
+                res = {"ok": True, "mode": _mode,
+                       "detail": f"report generated: emailed={_out.get('sent')} · {_out.get('detail')}"}
+            except Exception as e:
+                res = {"ok": False, "mode": _mode, "detail": f"report failed: {type(e).__name__}: {e}"}
+        elif _mode == "repair":
+            try:
+                _rs = AGENT.correct_failed_sends()
+                res = {"ok": True, "mode": _mode, "repair": _rs,
+                       "detail": f"repair: {_rs.get('resent', 0)} corrected resends sent, "
+                                 f"{_rs.get('failed', 0)} failed, {_rs.get('blocked', 0)} blocked "
+                                 f"(checked {_rs.get('checked', 0)})"}
+            except Exception as e:
+                res = {"ok": False, "mode": _mode, "detail": f"repair failed: {type(e).__name__}: {e}"}
+        else:
+            res = AGENT.scan_once("headless cloud run")
+            try:
+                if _mode == "both":
+                    _out = send_report()
+                    _report = {k: _out.get(k) for k in ("sent", "detail", "path")}
+                else:
+                    _rep = maybe_cloud_report()
+                    if _rep: _report = {k: _rep.get(k) for k in ("sent", "detail", "path")}
+            except Exception:
+                pass
         try:
-            _rep = maybe_cloud_report()
-            if _rep: _report = {k: _rep.get(k) for k in ("sent", "detail", "path")}
+            write_hub_status(_mode, {k: v for k, v in res.items() if k != "report"})
         except Exception:
             pass
         print(json.dumps({**res, "report": _report}, default=str))

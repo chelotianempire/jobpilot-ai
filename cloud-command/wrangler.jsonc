@@ -1,11 +1,17 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "jobpilot-command",
+  "main": "src/index.js",
   "compatibility_date": "2026-12-10",
   "observability": {
     "enabled": true
   },
+  "vars": {
+    "REPO_OWNER": "chelotianempire",
+    "REPO_NAME": "jobpilot-ai"
+  },
   "assets": {
-    "directory": "."
+    "directory": "./public",
+    "binding": "ASSETS"
   }
 }

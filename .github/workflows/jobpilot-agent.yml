@@ -30,6 +30,16 @@ on:
   schedule:
     - cron: "*/30 * * * *"
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "Cloud action to run"
+        type: choice
+        default: scan
+        options:
+          - scan          # fetch -> score -> prepare/send -> daily report if due
+          - report        # generate + email the cloud activity report now
+          - repair        # correct + resend sent applications that fail the checklist
+          - both          # run scan then force a report
 
 permissions:
   contents: write  # push the updated encrypted bundle to the cloud-data branch
@@ -46,6 +56,7 @@ jobs:
     env:
       PYTHONUNBUFFERED: "1"
       JOBPILOT_CLOUD: "1"
+      JOBPILOT_RUN_MODE: ${{ inputs.mode || 'scan' }}
       TZ: "Africa/Nairobi"
       JOBPILOT_DATA_KEY: ${{ secrets.JOBPILOT_DATA_KEY }}
     steps:

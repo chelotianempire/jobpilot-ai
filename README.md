@@ -271,13 +271,16 @@ with a fresh key).
    the log — it never overwrites a good bundle with an empty one (a decrypt
    failure aborts the save-back).
 
-**Online command page (Cloudflare):**
+**Online command hub (Cloudflare):**
 https://jobpilot-command.quickserviceslqs.workers.dev (source in
-`cloud-command/`) — run a scan now, pause/resume the schedule, edit the
-scan interval (publishes the cron change to `main`), and see recent runs,
-from anywhere. One-time setup: create a fine-grained GitHub token limited
-to this repo (Actions + Contents read/write), paste it into the page
-(stored only in your browser). See `cloud-command/README.md`.
+`cloud-command/`) — a full remote command hub: run a scan / generate a report
+/ repair & resend failed drafts on demand, pause/resume and edit the schedule,
+view saved cloud reports, readiness, recent applications and activity, inspect
+the encrypted cloud bundle, cancel active runs and see workflow runs/logs from
+anywhere. The Worker decrypts the cloud bundle server-side with its
+`JOBPILOT_DATA_KEY` secret and authenticates via your browser fine-grained
+GitHub token (this repo, Actions + Contents read/write, stored only in your
+browser). See `cloud-command/README.md`.
 
 ### Entire app online (24/7 live server) instead of the desktop app
 

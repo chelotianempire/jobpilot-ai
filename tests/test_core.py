@@ -1398,6 +1398,99 @@ assert _rsrow["status"] == "Submitted" and json.loads(_rsrow["attachments"]) == 
 assert db.row("SELECT id FROM app_events WHERE application_id='resendtest01' AND event='Corrected resend sent'")
 assert _rs2["resent"] == 0, _rs2
 
+# --- duplicate-email guard: same recipient + same position is never emailed twice
+# (same vacancy syndicated on two boards = two job rows/URLs, possibly with
+# different company spelling/title casing; only a genuinely different position
+# may be emailed to the same recipient again).
+_dup_rec = "dupguard@kafuprobe.ac.ke"
+_dj1, _ = db.upsert_job({"title": "Accounts Assistant I", "company": "DupProbe KAFU",
+                         "url": "https://probe.example/dup-kafu-mjm", "description": _cloud_desc,
+                         "location": "Nairobi, Kenya", "apply_email": _dup_rec,
+                         "source": "ProbeDup", "published_at": ""})
+_dj2, _ = db.upsert_job({"title": "accounts assistant i", "company": "KAFU Dup",
+                         "url": "https://probe.example/dup-kafu-cs", "description": _cloud_desc,
+                         "location": "Nairobi, Kenya", "apply_email": _dup_rec,
+                         "source": "ProbeDup", "published_at": ""})
+assert _dj1 != _dj2  # distinct listings must be explicitly guarded at send time
+_da1 = _agent_mod.prepare_application(_dj1, db.get_profile(), auto_approve=True)
+assert _da1 and _da1["status"] == "Prepared", _da1
+_orig_smtp_missing2, _orig_send_email2 = _agent_mod.mailer.smtp_missing, _agent_mod.mailer.send_email
+_dup_calls = []
+_agent_mod.mailer.smtp_missing = lambda s: []
+_agent_mod.mailer.send_email = lambda settings, prof, application, attachments: (
+    _dup_calls.append(application["id"]), "smtp:test:dup")[1]
+try:
+    _ok_da1, _det_da1 = _agent_mod.submit_application(_da1["id"])
+    # Second listing of the same role for the same recipient: the checklist
+    # withholds auto-approval...
+    _da2 = _agent_mod.prepare_application(_dj2, db.get_profile(), auto_approve=True)
+    assert _da2 and _da2["status"] == "Awaiting approval", _da2
+    _chk2 = _agent_mod.application_checklist_for(_da2)
+    assert any("No duplicate email" in f for f in _agent_mod.checklist_failures(_chk2)), _chk2
+    # ...and even a legacy already-approved Prepared draft is blocked before SMTP
+    db.execute("UPDATE applications SET status='Prepared' WHERE id=?", (_da2["id"],))
+    _ok_da2, _det_da2 = _agent_mod.submit_application(_da2["id"])
+    # Same recipient + a genuinely different position IS allowed.
+    _dj3, _ = db.upsert_job({"title": "Finance Officer", "company": "DupProbe KAFU",
+                             "url": "https://probe.example/dup-kafu-fin", "description": _cloud_desc,
+                             "location": "Nairobi, Kenya", "apply_email": _dup_rec,
+                             "source": "ProbeDup", "published_at": ""})
+    _da3 = _agent_mod.prepare_application(_dj3, db.get_profile(), auto_approve=True)
+    assert _da3 and _da3["status"] == "Prepared", _da3
+    _ok_da3, _det_da3 = _agent_mod.submit_application(_da3["id"])
+    # Same position + a different recipient is allowed too.
+    _dj4, _ = db.upsert_job({"title": "Accounts Assistant I", "company": "DupProbe Two",
+                             "url": "https://probe.example/dup-other-rec", "description": _cloud_desc,
+                             "location": "Nairobi, Kenya", "apply_email": "otherrec@kafuprobe.ac.ke",
+                             "source": "ProbeDup", "published_at": ""})
+    _da4 = _agent_mod.prepare_application(_dj4, db.get_profile(), auto_approve=True)
+    assert _da4 and _da4["status"] == "Prepared", _da4
+    _ok_da4, _det_da4 = _agent_mod.submit_application(_da4["id"])
+finally:
+    _agent_mod.mailer.smtp_missing, _agent_mod.mailer.send_email = _orig_smtp_missing2, _orig_send_email2
+assert _ok_da1 and _det_da1 == "sent", (_ok_da1, _det_da1)
+assert not _ok_da2 and _det_da2 == "duplicate-position-email", (_ok_da2, _det_da2)
+assert db.row("SELECT id FROM app_events WHERE application_id=? AND event='Send blocked - duplicate email for same position'",
+              (_da2["id"],))
+assert _ok_da3 and _det_da3 == "sent", (_ok_da3, _det_da3)
+assert _ok_da4 and _det_da4 == "sent", (_ok_da4, _det_da4)
+assert _dup_calls == [_da1["id"], _da3["id"], _da4["id"]], _dup_calls
+
+# Corrected resends are limited to ONE per recipient + position across
+# applications (two syndicated submissions of the same role can't each resend).
+_resend_dup_rec = "dupresend@probe.co.ke"
+_rdj1, _ = db.upsert_job({"title": "Treasury Accountant", "company": "ResendDupOne",
+                          "url": "https://probe.example/resend-dup-1", "description": _cloud_desc,
+                          "location": "Nairobi, Kenya", "apply_email": _resend_dup_rec,
+                          "source": "ProbeResendDup", "published_at": ""})
+_rdj2, _ = db.upsert_job({"title": "treasury accountant", "company": "ResendDupTwo",
+                          "url": "https://probe.example/resend-dup-2", "description": _cloud_desc,
+                          "location": "Nairobi, Kenya", "apply_email": _resend_dup_rec,
+                          "source": "ProbeResendDup", "published_at": ""})
+_now4 = db.now_iso()
+for _rid, _rjid in (("resenddup01", _rdj1), ("resenddup02", _rdj2)):
+    db.execute("""INSERT INTO applications(id,job_id,status,method,recipient,subject,body,cover_letter,
+                  attachments,prepared_at,submitted_at,origin,created_at,updated_at)
+                  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               (_rid, _rjid, "Submitted", "email", _resend_dup_rec, "...", "...\n", "...", "[]",
+                _now4, _now4, "cloud", _now4, _now4))
+_resend_dup_calls = []
+_orig_smtp_missing3, _orig_send_email3 = _agent_mod.mailer.smtp_missing, _agent_mod.mailer.send_email
+_agent_mod.mailer.smtp_missing = lambda s: []
+_agent_mod.mailer.send_email = lambda settings, prof, application, attachments: (
+    _resend_dup_calls.append(application["subject"]), "smtp:test:resenddup")[1]
+try:
+    _rdup_res = _agent_mod.AGENT.correct_failed_sends()
+    _rdup_res2 = _agent_mod.AGENT.correct_failed_sends()
+finally:
+    _agent_mod.mailer.smtp_missing, _agent_mod.mailer.send_email = _orig_smtp_missing3, _orig_send_email3
+assert len(_resend_dup_calls) == 1 and _resend_dup_calls[0].startswith("Application for Treasury Accountant"), _resend_dup_calls
+assert _rdup_res["resent"] == 1 and _rdup_res["duplicate_blocked"] == 1, _rdup_res
+assert db.row("SELECT id FROM app_events WHERE application_id='resenddup01' AND event='Corrected resend sent'")
+assert not db.row("SELECT id FROM app_events WHERE application_id='resenddup02' AND event='Corrected resend sent'")
+assert db.row("SELECT id FROM app_events WHERE application_id='resenddup02' AND event='Duplicate resend skipped'")
+assert _rdup_res2["resent"] == 0 and _rdup_res2["duplicate_blocked"] == 0, _rdup_res2
+
 # Remote command hub snapshot: written safely into the data dir, includes
 # stats/applications/reports, and never leaks credentials.
 _hub_path = _agent_mod.write_hub_status("scan", {"ok": True, "detail": "probe"})

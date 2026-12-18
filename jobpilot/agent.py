@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 _PREPARE_LOCK = threading.RLock()  # serialize draft creation (idempotency under concurrency)
+_SEND_LOCK = threading.RLock()     # serialize duplicate check + SMTP send + Submitted update
 _DETAIL_SEM = threading.BoundedSemaphore(8)  # global cap on detail-page fetches across sources
 _LOCAL_BOARDS = {"myjobmag", "brightermonday", "jobwebkenya", "careerpoint", "jobsinkenya",
                  "careers", "corporate_staffing", "ajiraplex"}
@@ -450,17 +451,22 @@ class Agent:
         """Self-repair already-sent applications whose delivered email failed
         the checklist (old signature-only bodies, clipped text, missing CV):
         rebuild/correct from the profile + current vault CV and resend once.
-        A marker event prevents repeat sends; cover-letter-only failures don't
+        A marker event prevents repeat sends, and at most one corrected resend
+        is allowed per recipient + position; cover-letter-only failures don't
         trigger a resend because the employer already received the full email."""
+        with _SEND_LOCK:
+            return self._correct_failed_sends_locked(limit=limit)
+
+    def _correct_failed_sends_locked(self, limit=50):
         settings = db.get_settings(); profile = db.get_profile()
         att_bytes, att_names = _cv_attachments()
         rows = db.rows("""SELECT * FROM applications a
                           WHERE a.method='email' AND a.status='Submitted' AND a.origin='cloud'
                             AND NOT EXISTS (SELECT 1 FROM app_events e
                                             WHERE e.application_id=a.id
-                                              AND e.event='Corrected resend sent')
+                                              AND e.event IN ('Corrected resend sent', 'Duplicate resend skipped'))
                           ORDER BY a.updated_at ASC LIMIT ?""", (limit,))
-        checked = resent = blocked = failed = 0
+        checked = resent = blocked = failed = duplicate_blocked = 0
         missing = mailer.smtp_missing(settings)
         has_cv_doc = bool(db.row("SELECT id FROM documents WHERE category='CV / Resume' LIMIT 1"))
         for a in rows:
@@ -469,11 +475,24 @@ class Agent:
             recipient = (a.get("recipient") or "").strip()
             if not _usable_board_email(recipient):
                 continue
+            # Only ONE corrected resend per recipient + position, even when
+            # the same role was originally emailed via two different boards.
+            _dup_resend = _find_corrected_resend(recipient, job.get("title") or "", exclude_app_id=a["id"])
+            if _dup_resend:
+                duplicate_blocked += 1
+                db.add_event(a["id"], "Duplicate resend skipped",
+                             f"Position '{job.get('title','')}' was already corrected-resent to {recipient} "
+                             f"for application {_dup_resend.get('id','')} - not sending another duplicate")
+                db.log_activity("email", "Duplicate resend blocked",
+                                f"{job.get('title','')} at {job.get('company','')}  {recipient} "
+                                f"(already resent for same position)")
+                continue
             try: stored_atts = json.loads(a.get("attachments") or "[]")
             except Exception: stored_atts = []
             sent_att_bytes = att_bytes if stored_atts else ()
             checks = application_checklist(a.get("subject", ""), a.get("body", ""), a.get("cover_letter", ""),
-                                           profile, job, recipient, sent_att_bytes, stored_atts)
+                                           profile, job, recipient, sent_att_bytes, stored_atts,
+                                           app_id=a["id"], job_id=a.get("job_id") or "", duplicate_ok=True)
             if not checklist_failures(checks):
                 continue
             non_cover = [c for c in checks if not c["ok"] and not c["item"].startswith("Cover letter")]
@@ -486,12 +505,13 @@ class Agent:
             fixed, repairs, _ = repair_application_draft(
                 {"subject": a.get("subject", ""), "body": a.get("body", ""),
                  "cover_letter": a.get("cover_letter", "")},
-                profile, job, recipient, att_bytes, att_names, method="email")
+                profile, job, recipient, att_bytes, att_names, method="email", duplicate_ok=True)
             fixed_body = _add_correction_note(fixed["body"], bool(att_bytes and att_names))
             final = {"recipient": recipient, "subject": fixed["subject"], "body": fixed_body,
                      "cover_letter": fixed["cover_letter"]}
             final_checks = application_checklist(final["subject"], final["body"], final["cover_letter"],
-                                                 profile, job, recipient, att_bytes, att_names)
+                                                 profile, job, recipient, att_bytes, att_names,
+                                                 app_id=a["id"], job_id=a.get("job_id") or "", duplicate_ok=True)
             if checklist_failures(final_checks):
                 blocked += 1
                 continue
@@ -516,10 +536,12 @@ class Agent:
             db.log_activity("email", "Corrected application resent",
                             f"{job.get('title','')} at {job.get('company','')} → {recipient} · {why}")
             resent += 1
-        if resent or failed or (blocked and not missing):
+        if resent or failed or duplicate_blocked or (blocked and not missing):
             db.log_activity("email", "Corrected resend sweep",
-                            f"{resent} resent, {failed} failed, {blocked} still blocked (of {checked} flagged)")
+                            f"{resent} resent, {failed} failed, {duplicate_blocked} duplicate resend(s) blocked, "
+                            f"{blocked} still blocked (of {checked} flagged)")
         return {"ok": True, "checked": checked, "resent": resent, "blocked": blocked,
+                "duplicate_blocked": duplicate_blocked,
                 "failed": failed, "smtp_missing": bool(missing)}
 
     def rediscover(self):
@@ -1038,6 +1060,58 @@ def _usable_board_email(email):
     dom = cleaned.rsplit("@", 1)[-1].lower()
     return "" if any(dom == d or dom.endswith("." + d) for d in _BOARD_DOMAINS) else cleaned
 
+# --- duplicate-email guard: at most one email per recipient + position ------
+# The same vacancy is often syndicated on several boards under different URLs,
+# company spellings and title casing. A recipient may receive different roles
+# from the same employer, but never the SAME position twice (including a
+# corrected resend to fix an earlier incomplete email).
+def _position_key(title):
+    s = (title or "").casefold().replace("&", " and ")
+    s = re.sub(r"\b\d+\s*(?:posts?|positions?|openings?|vacancies)\b", " ", s)
+    s = re.sub(r"[^a-z0-9]+", " ", s)
+    return " ".join(s.split())
+
+def _find_sent_duplicate(recipient, title, exclude_app_id="", exclude_job_id=""):
+    """Return a previously SENT application for the same recipient + position
+    (case/punctuation-normalised title), ignoring the given application/job."""
+    rec = (recipient or "").strip().lower()
+    key = _position_key(title)
+    if not rec or not key: return None
+    rows = db.rows("""SELECT a.id, a.job_id, a.recipient, a.status, a.submitted_at, a.subject,
+                             j.title, j.company
+                      FROM applications a JOIN jobs j ON j.id=a.job_id
+                      WHERE lower(trim(a.recipient))=?
+                        AND COALESCE(a.method,'')='email'
+                        AND (a.status='Submitted' OR COALESCE(a.submitted_at,'')<>''
+                             OR EXISTS (SELECT 1 FROM app_events e
+                                        WHERE e.application_id=a.id
+                                          AND e.event IN ('Submitted by email','Corrected resend sent')))
+                      ORDER BY COALESCE(NULLIF(a.submitted_at,''), NULLIF(a.updated_at,''), a.created_at)""",
+                   (rec,))
+    for r in rows:
+        if exclude_app_id and r.get("id") == exclude_app_id: continue
+        if exclude_job_id and r.get("job_id") == exclude_job_id: continue
+        if _position_key(r.get("title") or "") == key:
+            return r
+    return None
+
+def _find_corrected_resend(recipient, title, exclude_app_id=""):
+    """Return another application already corrected-resent to this recipient
+    for the same position (one corrective resend per position, max)."""
+    rec = (recipient or "").strip().lower()
+    key = _position_key(title)
+    if not rec or not key: return None
+    rows = db.rows("""SELECT a.id, a.job_id, a.recipient, j.title, j.company, e.created_at
+                      FROM applications a
+                      JOIN app_events e ON e.application_id=a.id AND e.event='Corrected resend sent'
+                      JOIN jobs j ON j.id=a.job_id
+                      WHERE lower(trim(a.recipient))=? ORDER BY e.created_at""", (rec,))
+    for r in rows:
+        if exclude_app_id and r.get("id") == exclude_app_id: continue
+        if _position_key(r.get("title") or "") == key:
+            return r
+    return None
+
 # --- pre-approval / pre-send application checklist --------------------------
 # Every application must match this checklist before it can be auto-approved
 # or emailed. It guards against placeholder AI drafts ("..."), signature-only
@@ -1068,9 +1142,11 @@ def _has_placeholder(*texts):
 
 def application_checklist(subject="", body="", cover_letter="", profile=None, job=None,
                           recipient="", att_bytes=(), att_names=(), has_cv_doc=None,
-                          method="email"):
+                          method="email", app_id="", job_id="", duplicate_ok=None):
     """Reviewable checklist run before auto-approval and again before every
-    send. Returns a list of {item, ok, detail} dicts (see checklist_failures)."""
+    send. Returns a list of {item, ok, detail} dicts (see checklist_failures).
+    app_id/job_id exclude the current application when checking duplicate sends;
+    duplicate_ok lets the one-time corrected-resend flow supply its own result."""
     checks = []
     def add(item, ok, detail=""):
         checks.append({"item": item, "ok": bool(ok), "detail": str(detail or "")[:240]})
@@ -1088,6 +1164,25 @@ def application_checklist(subject="", body="", cover_letter="", profile=None, jo
         rec_ok = bool(rec_valid and _usable_board_email(recipient))
         add("Recipient is a valid employer email (not a job-board service address)", rec_ok,
             recipient or "missing")
+        # 1b. No duplicate email to the same recipient for the SAME position.
+        # Different positions at the same recipient are allowed; a syndicated
+        # copy of the same role (other board/URL/company spelling) is blocked.
+        if duplicate_ok is None:
+            _dup = _find_sent_duplicate(recipient, title, exclude_app_id=app_id,
+                                        exclude_job_id=job_id or (jb.get("id") or ""))
+            duplicate_ok = _dup is None
+            if _dup is None:
+                dup_detail = "no earlier email for this position"
+            else:
+                dup_detail = ("already sent: " + (title or "") + " at "
+                              + (_dup.get("company") or _dup.get("title") or "")
+                              + " (application " + str(_dup.get("id") or "")
+                              + ") - different positions only")
+        else:
+            dup_detail = ("corrected resend checked separately (one per position)" if duplicate_ok
+                          else "this position was already emailed to this recipient")
+        add("No duplicate email sent to this recipient for the same position",
+            bool(duplicate_ok), dup_detail)
     else:
         add("Manual form handoff (no email recipient needed)", True, "application form")
 
@@ -1209,7 +1304,8 @@ def application_checklist_for(app_row, profile=None, job=None):
     return application_checklist(app_row.get("subject", ""), app_row.get("body", ""),
                                  app_row.get("cover_letter", ""), profile, job,
                                  app_row.get("recipient", "") if app_row.get("method") == "email" else "",
-                                 att_b, att_n, method=app_row.get("method") or "email")
+                                 att_b, att_n, method=app_row.get("method") or "email",
+                                 app_id=app_row.get("id") or "", job_id=app_row.get("job_id") or "")
 
 def _insert_paragraph_after_greeting(body, paragraph):
     paras = [p.strip() for p in re.split(r"\n\s*\n", (body or "").strip()) if p.strip()]
@@ -1232,7 +1328,7 @@ def _insert_before_closing(body, sentence):
     return (body + ("\n\n" if body else "") + sentence).strip()
 
 def repair_application_draft(gen, profile, job, recipient="", att_bytes=(), att_names=(),
-                             method="email", style="standard"):
+                             method="email", style="standard", duplicate_ok=None):
     """Correct a draft that fails the checklist instead of bouncing it back.
 
     Missing pieces are added in place (greeting, role sentence, CV reference,
@@ -1246,7 +1342,8 @@ def repair_application_draft(gen, profile, job, recipient="", att_bytes=(), att_
     repairs = []
 
     def checks_for(s, b, c):
-        return application_checklist(s, b, c, prof, jb, recipient, att_bytes, att_names, method=method)
+        return application_checklist(s, b, c, prof, jb, recipient, att_bytes, att_names,
+                                     method=method, duplicate_ok=duplicate_ok)
 
     def tpl():
         g = generator.generate(prof, jb, att_names if method == "email" else [], style=style)
@@ -1558,6 +1655,12 @@ def prepare_application(job_id, profile, auto_approve=False):
         return _prepare_application_impl(job_id, profile, auto_approve=auto_approve)
 
 def submit_application(app_id, settings=None, profile=None):
+    """Guarded public entry: duplicate check + SMTP send + status update are
+    serialized so two quick clicks/queues can never both deliver the email."""
+    with _SEND_LOCK:
+        return _submit_application_locked(app_id, settings=settings, profile=profile)
+
+def _submit_application_locked(app_id, settings=None, profile=None):
     """Email setup is MANDATORY for sending: without complete SMTP settings
     the send is refused (logged) and the draft stays unsent. Returns (ok, detail)."""
     settings = settings or db.get_settings()
@@ -1583,6 +1686,21 @@ def submit_application(app_id, settings=None, profile=None):
         return False, "approval-required"
     if app["status"] != "Prepared":
         return False, f"not approved/prepared (status: {app['status']})"
+    _job = db.row("SELECT * FROM jobs WHERE id=?", (app["job_id"],)) or {}
+    # Hard duplicate-email gate: the same recipient may get DIFFERENT positions,
+    # but never the same position again (e.g. the same vacancy syndicated on
+    # MyJobMag + Corporate Staffing under two URLs).
+    _dup = _find_sent_duplicate(app.get("recipient") or "", _job.get("title") or "",
+                                exclude_app_id=app_id, exclude_job_id=app.get("job_id") or "")
+    if _dup:
+        _dup_detail = (f"Position '{_job.get('title','')}' was already emailed to {_dup.get('recipient','')} "
+                       f"(application {_dup.get('id','')}, sent {_dup.get('submitted_at') or 'earlier'}) - "
+                       f"duplicate send blocked; only a different position may be sent.")
+        db.add_event(app_id, "Send blocked - duplicate email for same position", _dup_detail)
+        db.log_activity("email", "Send blocked: duplicate email for same position",
+                        f"{_job.get('title','')} at {_job.get('company','')}  {app['recipient']} "
+                        f"(already sent as application {_dup.get('id','')})")
+        return False, "duplicate-position-email"
     # re-read current attachments (CV may have changed)
     att_bytes, att_names = _cv_attachments()
     if not att_bytes and db.row("SELECT id FROM documents WHERE category='CV / Resume' LIMIT 1"):
@@ -1595,15 +1713,15 @@ def submit_application(app_id, settings=None, profile=None):
     # profile/job and current CV bytes right before any email leaves. If the
     # draft is incomplete, correct the missing pieces in place and send the
     # corrected version instead of bouncing it back to review.
-    _job = db.row("SELECT * FROM jobs WHERE id=?", (app["job_id"],)) or {}
     _checks = application_checklist(app.get("subject", ""), app.get("body", ""), app.get("cover_letter", ""),
-                                    profile, _job, app.get("recipient", ""), att_bytes, att_names)
+                                    profile, _job, app.get("recipient", ""), att_bytes, att_names,
+                                    app_id=app_id, job_id=app.get("job_id") or "", duplicate_ok=True)
     _draft_ok = generator.draft_is_complete({"subject": app.get("subject", ""), "body": app.get("body", ""),
                                              "cover_letter": app.get("cover_letter", "")})
     if not _draft_ok or checklist_failures(_checks):
         _fixed, _repairs, _checks = repair_application_draft(
             {"subject": app.get("subject", ""), "body": app.get("body", ""), "cover_letter": app.get("cover_letter", "")},
-            profile, _job, app.get("recipient", ""), att_bytes, att_names, method="email")
+            profile, _job, app.get("recipient", ""), att_bytes, att_names, method="email", duplicate_ok=True)
         if _repairs:
             db.execute("""UPDATE applications SET subject=?, body=?, cover_letter=?, attachments=?, updated_at=?
                           WHERE id=?""",
@@ -1773,11 +1891,14 @@ def _hub_app_row(r, profile, att_bytes, att_names, has_cv_doc):
         sent_atts = att_bytes if stored_atts else ()
         checks = application_checklist(r.get("subject") or "", r.get("body") or "", r.get("cover_letter") or "",
                                        profile, job, r.get("recipient") or "", sent_atts, stored_atts,
-                                       has_cv_doc=has_cv_doc, method=r.get("method") or "email")
+                                       has_cv_doc=has_cv_doc, method=r.get("method") or "email",
+                                       app_id=r.get("id") or "")
         fails = checklist_failures(checks)
-        non_cover = [f for f in fails if not f.startswith("Cover letter")]
+        non_cover = [f for f in fails if not f.startswith("Cover letter")
+                     and "no duplicate email" not in f.lower()]
+        duplicate_position = any("no duplicate email" in f.lower() for f in fails)
     except Exception:
-        fails, non_cover = [], []
+        fails, non_cover, duplicate_position = [], [], False
     return {
         "id": r.get("id") or "", "status": r.get("status") or "", "method": r.get("method") or "",
         "recipient": r.get("recipient") or "", "subject": r.get("subject") or "",
@@ -1787,6 +1908,7 @@ def _hub_app_row(r, profile, att_bytes, att_names, has_cv_doc):
         "title": r.get("title") or "", "company": r.get("company") or "",
         "location": r.get("location") or "", "source": r.get("source") or "", "url": r.get("url") or "",
         "checklist_ok": not fails, "checklist_failures": fails,
+        "duplicate_position": duplicate_position,
         "delivered_complete": not non_cover,
     }
 

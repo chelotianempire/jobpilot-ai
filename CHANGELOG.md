@@ -18,6 +18,14 @@
   into a staging folder first, then swaps the live data folder; a locked file
   (e.g. a tunnel log on Windows) fails the pull cleanly with the previous data
   folder intact and clear restore error messages.
+- **Duplicate application emails stopped:** a recipient+position checklist
+  item and pre-send gate now refuse to email the same position to the same
+  recipient twice, even when the vacancy was syndicated across different
+  boards/URLs or an old already-approved draft is queued. Different positions
+  at the same recipient still send normally. Corrected resends are limited to
+  one per recipient+position, so the same role can never be resent by two
+  duplicate applications. Duplicate checks and sends are serialized under one
+  lock to close concurrent click/queue races.
 
 ## v1.1.16 - Fresh profile-driven hunting, auto cloud sync & self-update
 

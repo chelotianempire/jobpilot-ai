@@ -55,5 +55,7 @@ errors and background helpers never flash a console window.
 
 v1.1.17 fixes malformed AI draft replies falling back to the local template
 instead of dropping a cloud worker, blocks local desktop cloud-mode
---headless-scan runs from bypassing the cloud executor lease, and makes
-encrypted bundle restores atomic so locked files never wipe local data.
+--headless-scan runs from bypassing the cloud executor lease, makes
+encrypted bundle restores atomic so locked files never wipe local data, and
+blocks duplicate application emails to the same recipient for the same
+position (including cross-board syndicated postings and corrected resends).

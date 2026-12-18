@@ -607,6 +607,11 @@ checkHealth();
 if(token()){
   refreshAll();
   if($("#autor").checked) state.timer = setInterval(() => { if(token() && !document.hidden) refreshAll(); }, 45000);
+} else {
+  $("#hubBadge").className = "pill idle";
+  $("#hubBadge").textContent = "not connected · token needed";
+  $("#connState").textContent = "No GitHub token saved in this browser yet — paste one above and click Save & connect.";
+  $("#connErr").textContent = "The hub does not store your GitHub token server-side; each browser/device connects once with your fine-grained token.";
 }
 </script>
 </body>

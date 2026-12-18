@@ -30,6 +30,11 @@
   git/`gh` helper calls now have finite timeouts and disable interactive
   credential prompts, so a stalled push fails cleanly (visible in sync state)
   instead of blocking the auto-sync thread forever.
+- **Notification read toggles no longer cause sync conflicts:** marking
+  activity as read is local UI state, so it never marks the database dirty or
+  pauses automatic sync. Older false "cloud changed" conflicts created by
+  that marker self-heal on the next auto-sync tick and pull the latest cloud
+  bundle automatically.
 
 ## v1.1.16 - Fresh profile-driven hunting, auto cloud sync & self-update
 

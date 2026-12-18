@@ -324,6 +324,21 @@ try:
             assert cloudsync.load_sync_state().get("conflict") is True
             assert _sync_calls == ["down", "up"], _sync_calls
             assert cloudsync.auto_sync_tick({}).get("action") == "conflict"
+            # marking notifications read is local UI state, never a data edit
+            cloudsync._save_sync_state({"last_cloud_updated_at": _remote["updated_at"],
+                                        "dirty": False, "conflict": False})
+            cloudsync.mark_local_dirty("POST /api/activity/read")
+            assert cloudsync.load_sync_state().get("dirty") is not True
+            # an old false conflict from that benign marker self-heals and pulls
+            cloudsync._save_sync_state({"last_cloud_updated_at": "2026-05-01T00:00:00+00:00",
+                                        "dirty": True, "conflict": True,
+                                        "dirty_reason": "POST /api/activity/read",
+                                        "dirty_since": "2026-05-01T00:01:00+00:00",
+                                        "last_action": "conflict", "last_error": "stale"})
+            _tick4 = cloudsync.auto_sync_tick({})
+            assert _tick4.get("action") == "pulled" and _sync_calls[-1] == "down", (_tick4, _sync_calls)
+            _st4 = cloudsync.load_sync_state()
+            assert not _st4.get("dirty") and not _st4.get("conflict"), _st4
             # disabled setting is a no-op
             assert cloudsync.auto_sync_tick({"auto_cloud_sync": "false"}) == {"action": "disabled"}
         finally:

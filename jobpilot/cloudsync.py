@@ -29,6 +29,12 @@ _NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW: n
 WORKFLOW = "jobpilot-agent.yml"
 _SYNC_LOCK = threading.Lock()
 _SYNC_STATE_FILE = "cloud-sync-state.json"
+# Notification read-state toggles are local UI convenience only. Treating
+# them as data edits used to leave auto-sync "dirty" and create false
+# conflicts whenever a scheduled cloud run updated the bundle.
+_NON_SUBSTANTIVE_DIRTY = (
+    "POST /api/activity/read",
+)
 _AUTO_STOP = threading.Event()
 _AUTO_THREAD = None
 # The local desktop app publishes a tiny plaintext lease on its own branch so
@@ -740,6 +746,16 @@ def _save_sync_state(st):
         return False
 
 
+def _dirty_is_benign(reason):
+    r = str(reason or "").strip()
+    return any(r == x or r.endswith(x) for x in _NON_SUBSTANTIVE_DIRTY)
+
+
+# Backward-compatible alias used by auto_sync_tick.
+def _is_non_substantive_dirty(reason):
+    return _dirty_is_benign(reason)
+
+
 def sync_state_summary():
     st = load_sync_state()
     return {k: st.get(k) for k in (
@@ -748,14 +764,19 @@ def sync_state_summary():
 
 
 def mark_local_dirty(reason=""):
-    """Called after local UI data edits so automatic sync can seed them safely."""
+    """Called after local UI data edits so automatic sync can seed them safely.
+    Read-only activity markers never count as real data edits."""
     if os.environ.get("JOBPILOT_CLOUD", "").strip().lower() in ("1", "true", "yes"):
         return
     try:
+        reason = str(reason or "")[:200]
+        if _is_non_substantive_dirty(reason):
+            return
         st = load_sync_state()
         if not st.get("dirty"):
             st["dirty_since"] = db.now_iso()
-            st["dirty_reason"] = str(reason or "")[:200]
+        if reason:
+            st["dirty_reason"] = reason
         st["dirty"] = True
         _save_sync_state(st)
     except Exception:
@@ -838,6 +859,12 @@ def auto_sync_tick(settings=None):
         return {"action": "no-cloud-bundle"}
     state = load_sync_state()
     marker = str(state.get("last_cloud_updated_at") or "")
+    # A UI "mark notifications read" call is not a substantive data edit; an
+    # old benign dirty/conflict marker from it must not pause automatic sync.
+    if _is_non_substantive_dirty(state.get("dirty_reason")) and (state.get("dirty") or state.get("conflict")):
+        state.update({"dirty": False, "dirty_reason": "", "dirty_since": "",
+                      "conflict": False, "last_error": ""})
+        _save_sync_state(state)
     if state.get("conflict"):
         return {"action": "conflict", "detail": state.get("last_error", "")}
     if state.get("dirty"):

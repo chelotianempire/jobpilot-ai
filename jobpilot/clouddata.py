@@ -153,7 +153,14 @@ def unpack(enc_path, data_dir, key):
 
 
 def _run(cmd, binary=False, cwd=None, **kw):
+    # Background sync helpers must never flash a console, hang forever on a
+    # stalled network/credential prompt, or wait for interactive git auth.
     kw.setdefault("creationflags", _NO_WINDOW)
+    kw.setdefault("timeout", 120)
+    env = dict(os.environ if kw.get("env") is None else kw["env"])
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    env.setdefault("GCM_INTERACTIVE", "never")
+    kw["env"] = env
     if binary:
         return subprocess.run(cmd, capture_output=True, cwd=cwd, **kw)
     return subprocess.run(cmd, capture_output=True, text=True, cwd=cwd, **kw)

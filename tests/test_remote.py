@@ -169,6 +169,20 @@ try:
         clouddata.os.replace = _orig_replace
     assert (_dst2 / "keep.txt").read_text(encoding="utf-8") == "old-local"
     assert not list(_dst2.parent.glob("data.unpack-*")), "staging folder cleaned up"
+    # Background git helpers always have a finite timeout + no interactive prompt
+    _orig_sub_run = clouddata.subprocess.run
+    _seen_run = {}
+    class _FakeRunDone:
+        returncode = 0; stdout = ""; stderr = ""
+    def _fake_sub_run(cmd, **kw):
+        _seen_run.update(kw); return _FakeRunDone()
+    try:
+        clouddata.subprocess.run = _fake_sub_run
+        clouddata._run(["git", "status"])
+    finally:
+        clouddata.subprocess.run = _orig_sub_run
+    assert _seen_run.get("timeout", 0) > 0, _seen_run
+    assert _seen_run.get("env", {}).get("GIT_TERMINAL_PROMPT") == "0", _seen_run
 
     # --- mutual exclusion: local ⇄ cloud (no duplicate sends) ---------------------
     _set_host("127.0.0.1")

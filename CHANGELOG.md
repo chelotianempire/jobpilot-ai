@@ -26,6 +26,10 @@
   one per recipient+position, so the same role can never be resent by two
   duplicate applications. Duplicate checks and sends are serialized under one
   lock to close concurrent click/queue races.
+- **Automatic sync can no longer hang on background git:** background
+  git/`gh` helper calls now have finite timeouts and disable interactive
+  credential prompts, so a stalled push fails cleanly (visible in sync state)
+  instead of blocking the auto-sync thread forever.
 
 ## v1.1.16 - Fresh profile-driven hunting, auto cloud sync & self-update
 

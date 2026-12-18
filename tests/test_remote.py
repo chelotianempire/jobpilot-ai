@@ -150,6 +150,25 @@ try:
     _info = clouddata.unpack(str(_enc), str(_dst), _key)
     assert (_dst / "note.txt").read_text(encoding="utf-8") == "hello cloud" and (_dst / "jobpilot.db").is_file(), _info
     assert not (_dst / "cloud-data.key").exists(), "key must never travel inside the bundle"
+    # A failed swap (e.g. locked file on Windows) restores the previous data
+    # folder intact and cleans up the staging copy.
+    _dst2 = Path(tempfile.mkdtemp()) / "data"; _dst2.mkdir()
+    (_dst2 / "keep.txt").write_text("old-local", encoding="utf-8")
+    _orig_replace = clouddata.os.replace; _rep = {"n": 0}
+    def _fail_second(src, dst):
+        _rep["n"] += 1
+        if _rep["n"] == 2: raise PermissionError("locked file")
+        return _orig_replace(src, dst)
+    try:
+        clouddata.os.replace = _fail_second
+        try:
+            clouddata.unpack(str(_enc), str(_dst2), _key); raise AssertionError("expected swap failure")
+        except RuntimeError as _e:
+            assert "previous data left intact" in str(_e), _e
+    finally:
+        clouddata.os.replace = _orig_replace
+    assert (_dst2 / "keep.txt").read_text(encoding="utf-8") == "old-local"
+    assert not list(_dst2.parent.glob("data.unpack-*")), "staging folder cleaned up"
 
     # --- mutual exclusion: local ⇄ cloud (no duplicate sends) ---------------------
     _set_host("127.0.0.1")
@@ -308,6 +327,31 @@ try:
         # the workflow checks that lease before running
         _wf_txt = (Path(__file__).resolve().parent.parent / ".github" / "workflows" / "jobpilot-agent.yml").read_text(encoding="utf-8")
         assert "jobpilot-state" in _wf_txt and "needs: guard" in _wf_txt and "run_cloud" in _wf_txt
+
+        # cloud-mode headless scans are refused on a local desktop (they
+        # bypass the local lease), allowed on the Actions runner / override
+        _save_env = {k: os.environ.get(k) for k in ("JOBPILOT_CLOUD", "JOBPILOT_NO_CLOUD_GUARD",
+                                                     "GITHUB_ACTIONS", "JOBPILOT_ALLOW_LOCAL_CLOUD")}
+        try:
+            os.environ["JOBPILOT_CLOUD"] = "1"
+            os.environ.pop("JOBPILOT_NO_CLOUD_GUARD", None)
+            os.environ.pop("GITHUB_ACTIONS", None)
+            os.environ.pop("JOBPILOT_ALLOW_LOCAL_CLOUD", None)
+            _reason = cloudsync.cloud_mode_local_block_reason()
+            assert "disabled on this desktop" in _reason, _reason
+            _before = db.row("SELECT COUNT(*) c FROM agent_runs")["c"]
+            _res = _AG.scan_once("test-local-cloud-guard")
+            assert _res.get("ok") is False and _res.get("blocked_by_local_cloud_guard") is True, _res
+            assert db.row("SELECT COUNT(*) c FROM agent_runs")["c"] == _before
+            os.environ["GITHUB_ACTIONS"] = "true"
+            assert cloudsync.cloud_mode_local_block_reason() == ""
+            os.environ.pop("GITHUB_ACTIONS", None)
+            os.environ["JOBPILOT_NO_CLOUD_GUARD"] = "1"
+            assert cloudsync.cloud_mode_local_block_reason() == ""
+        finally:
+            for k, v in _save_env.items():
+                if v is None: os.environ.pop(k, None)
+                else: os.environ[k] = v
     finally:
         cloudsync._gh_request = _orig_gh2
         cloudsync._sched_cache.update(at=0.0, state="unknown")

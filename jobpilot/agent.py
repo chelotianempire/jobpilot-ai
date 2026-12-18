@@ -1,7 +1,7 @@
 """Background agent: discovery -> matching -> (policy-aware) preparation/sending
 -> handoffs -> inbox. Runs in a daemon thread inside the local app process, so
 it keeps working after the browser/UI is closed or minimized."""
-import json, os, queue, re, threading, time
+import json, os, queue, re, threading, time, traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -68,8 +68,13 @@ def _cloud_requirements_met(job, res, profile):
 def _generate_smart(settings, profile, job, attachments, style="standard"):
     """Generation Agent: AI model when delegated+configured, local template otherwise."""
     if llm.configured_for(settings, "generation"):
-        got = llm.generate_application(settings, profile, job, attachments, style=style)
-        _on, model = llm.agent_cfg(settings, "generation")
+        got = None
+        model = ""
+        try:
+            got = llm.generate_application(settings, profile, job, attachments, style=style)
+            _on, model = llm.agent_cfg(settings, "generation")
+        except Exception:
+            got = None
         if got and generator.draft_is_complete(got):
             db.log_activity("ai", "Generation Agent (AI) drafted application",
                             f"{job.get('title','')} at {job.get('company','')} · model {model}")
@@ -558,6 +563,19 @@ class Agent:
                     return {"ok": False, "detail": _detail, "blocked_by_cloud": True}
             except Exception:
                 pass  # state unknown (offline/no auth): don't block local work
+        else:
+            # Strict mutual exclusion for cloud mode too: a scheduled GitHub
+            # Actions run must never share the data/targets with a local
+            # desktop process invoking --headless-scan (JOBPILOT_CLOUD=1).
+            try:
+                from . import cloudsync as _cs
+                _detail = _cs.cloud_mode_local_block_reason()
+                if _detail:
+                    self.last_result = _detail
+                    self._scan_lock.release()
+                    return {"ok": False, "detail": _detail, "blocked_by_local_cloud_guard": True}
+            except Exception:
+                pass
         self.scanning = True
         self._publish_local_executor(scanning=True)
         with self._pipe_lock:
@@ -621,7 +639,17 @@ class Agent:
                             if res.get("_auto_approved"): self._pipe_inc("auto_approved")
                             if res.get("_queued_send"): self.enqueue_send(app["id"])
                     except Exception as e:
-                        with self._pipe_lock: self.pipeline["errors"].append(f"worker: {type(e).__name__}: {e}")
+                        _loc = ""
+                        try:
+                            _tb = traceback.extract_tb(e.__traceback__)
+                            if _tb:
+                                _f = _tb[-1]
+                                _loc = f" ({Path(_f.filename).name}:{_f.lineno} in {_f.name})"
+                        except Exception:
+                            pass
+                        with self._pipe_lock:
+                            self.pipeline["errors"].append(
+                                f"worker: {type(e).__name__}: {e}{_loc}"[:500])
                     finally:
                         with self._pipe_lock: self.pipeline["in_bucket"] = max(0, self.pipeline["in_bucket"] - 1)
                         job_q.task_done()

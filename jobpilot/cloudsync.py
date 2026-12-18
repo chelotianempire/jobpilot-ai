@@ -237,6 +237,39 @@ def local_scan_block_reason(timeout=12):
     return st.get("reason") or "" if st.get("reachable") and st.get("active") else ""
 
 
+def cloud_mode_local_block_reason(timeout=12):
+    """Cloud-mode (email-only, auto-send) scans are only allowed on the
+    GitHub Actions runner or a live exposed server. A local desktop invoking
+    --headless-scan with JOBPILOT_CLOUD=1 would bypass the local executor
+    lease and could race the scheduled cloud run. An explicit
+    JOBPILOT_ALLOW_LOCAL_CLOUD=1 override still refuses while the cloud
+    workflow is active."""
+    if not _cloud_mode() or not guard_enabled():
+        return ""
+    if os.environ.get("GITHUB_ACTIONS", "").strip().lower() == "true":
+        return ""
+    try:
+        from . import account as _acct
+        if _acct.server_exposed():
+            return ""
+    except Exception:
+        pass
+    override = os.environ.get("JOBPILOT_ALLOW_LOCAL_CLOUD", "").strip().lower() in ("1", "true", "yes")
+    if override:
+        try:
+            st = workflow_run_state(timeout=timeout)
+            if st.get("reachable") and st.get("active"):
+                return ("cloud workflow is active on GitHub ("
+                        + (st.get("reason") or "run active")
+                        + ") - local cloud-mode scan blocked to prevent duplicate applications")
+        except Exception:
+            pass
+        return ""
+    return ("cloud-mode headless scan is disabled on this desktop (it bypasses the "
+            "local executor lease and could race the scheduled GitHub Actions run). "
+            "Use the scheduled cloud workflow, or start the local agent in the app.")
+
+
 def prepare_local_agent_start(timeout=20):
     """Desktop guard: check the cloud first, pause its schedule when it is
     idle, then let the caller enable the local agent.

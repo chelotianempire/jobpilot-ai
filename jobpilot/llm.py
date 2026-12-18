@@ -331,6 +331,7 @@ def generate_application(settings, profile, job, attachments=(), style="standard
         obj = _parse_json_obj(text)
     except Exception:
         return None
+    if not isinstance(obj, dict): return None
     if not _meaningful(obj.get("body"), 80, 15): return None
     body = _strip_signoff(str(obj["body"]).strip()[:8000], profile)
     if not _meaningful(body, 80, 15): return None

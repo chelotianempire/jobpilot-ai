@@ -85,8 +85,8 @@ def cmd_pull(args):
     marker = Path(getattr(args, "marker", ".cloud-sync-ok"))
     try:
         status, info = _cd.pull_bundle(args.data, key, repo_cwd=Path.cwd())
-    except RuntimeError:
-        print("::error::decrypting cloud data failed — refusing to sync", file=sys.stderr)
+    except RuntimeError as e:
+        print(f"::error::restoring cloud data failed ({e}) - refusing to sync", file=sys.stderr)
         return 3
     if status == "fresh":
         print(f"::warning::no '{BRANCH}' branch yet (or fetch failed) — starting fresh. "

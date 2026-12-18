@@ -196,6 +196,12 @@ _llmmod.configured_for = lambda s, a: True
 _llmmod.chat_auto = lambda *a, **k: ('{"subject": "...", "body": "...", "cover_letter": "..."}', {"model": "free-router"})
 try:
     assert _llmmod.generate_application({}, profile, job, []) is None
+    # Unparseable AI prose must return None (not AttributeError on None.get)
+    _llmmod.chat_auto = lambda *a, **k: ("Sorry, I cannot return JSON today.", {"model": "free-router"})
+    assert _llmmod.generate_application({}, profile, job, []) is None
+    from jobpilot import agent as _agent_llm
+    _fb = _agent_llm._generate_smart({}, profile, job, [])
+    assert isinstance(_fb, dict) and _fb.get("subject") and _fb.get("body")
 finally:
     _llmmod.configured_for, _llmmod.chat_auto = _ocfg, _ochat
 # Clipped highlights drop the role/date header and never end mid-sentence with "…".

@@ -1,6 +1,25 @@
 # Changelog
 
-## v1.1.16 — Fresh profile-driven hunting, auto cloud sync & self-update
+## v1.1.17 - Unattended AI fallback, strict local cloud-mode guard & atomic sync restore
+
+### Fixes
+- **Unattended AI generation errors fixed:** malformed/unparseable AI
+  replies (no JSON object) now fall back cleanly to the local template
+  instead of raising `AttributeError: 'NoneType' object has no attribute 'get'`
+  and dropping a cloud scan worker. Worker error details include a bounded
+  file:line location for diagnosis.
+- **Strict local/cloud mutual exclusion for cloud mode:** a local desktop
+  running `--headless-scan` / `JOBPILOT_CLOUD=1` is refused unless it is the
+  GitHub Actions runner, an exposed live server, or explicitly overridden
+  with `JOBPILOT_ALLOW_LOCAL_CLOUD=1` (which still refuses while the cloud
+  workflow is active). Local cloud-mode actions can no longer bypass the
+  desktop lease or race the scheduled cloud run.
+- **Atomic, lock-safe cloud bundle restore:** `unpack` decrypts and extracts
+  into a staging folder first, then swaps the live data folder; a locked file
+  (e.g. a tunnel log on Windows) fails the pull cleanly with the previous data
+  folder intact and clear restore error messages.
+
+## v1.1.16 - Fresh profile-driven hunting, auto cloud sync & self-update
 
 ### Highlights
 - **Intelligent fresh hunting:** each run rotates profile-driven title

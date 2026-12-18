@@ -6,7 +6,7 @@ on the dedicated `cloud-data` branch: ciphertext only, plus a tiny
 plaintext `meta.json`. The key lives in the `JOBPILOT_DATA_KEY` secret /
 local `data/cloud-data.key` — never in the repo.
 """
-import hashlib, io, json, os, shutil, sqlite3, subprocess, sys, tempfile, zipfile
+import hashlib, io, json, os, shutil, sqlite3, subprocess, sys, tempfile, time, zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -101,23 +101,54 @@ def pack(data_dir, out_path, key):
 
 def unpack(enc_path, data_dir, key):
     data_dir = Path(data_dir)
-    plain = _fernet(key).decrypt(Path(enc_path).read_bytes())
-    if data_dir.exists():
-        for child in data_dir.iterdir():  # dispose of restored/fresh state first
-            shutil.rmtree(child) if child.is_dir() else child.unlink()
-    data_dir.mkdir(parents=True, exist_ok=True)
+    raw = Path(enc_path).read_bytes()
+    try:
+        plain = _fernet(key).decrypt(raw)
+    except Exception as e:
+        raise RuntimeError(f"decrypting cloud data failed ({type(e).__name__})") from e
+    # Extract into a sibling staging folder first. The live data folder is
+    # only swapped in after the bundle is fully validated/extracted; if a
+    # file is locked (e.g. a tunnel log), the swap fails cleanly and the
+    # previous data folder is left intact instead of half-wiped.
+    parent = data_dir.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=data_dir.name + ".unpack-", dir=str(parent)))
     files = 0
-    with zipfile.ZipFile(io.BytesIO(plain)) as z:
-        for name in z.namelist():
-            target = (data_dir / name).resolve()
-            base = data_dir.resolve()
-            if not str(target).startswith(str(base) + os.sep) and target != base:
-                raise SystemExit(f"unsafe path in bundle: {name}")
-            if name.endswith("/"):
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(z.read(name))
-            files += 1
+    try:
+        base = staging.resolve()
+        with zipfile.ZipFile(io.BytesIO(plain)) as z:
+            for name in z.namelist():
+                target = (staging / name).resolve()
+                if not str(target).startswith(str(base) + os.sep) and target != base:
+                    raise RuntimeError(f"unsafe path in bundle: {name}")
+                if name.endswith("/"):
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(z.read(name))
+                files += 1
+    except Exception:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    backup = None
+    try:
+        if data_dir.exists():
+            backup = parent / f"{data_dir.name}.unpack-old-{os.getpid()}-{int(time.time() * 1000)}"
+            os.replace(data_dir, backup)
+        os.replace(staging, data_dir)
+        staging = None
+    except Exception as e:
+        if backup is not None and backup.exists() and not data_dir.exists():
+            try:
+                os.replace(backup, data_dir)
+                backup = None
+            except Exception:
+                pass
+        if staging is not None and staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        raise RuntimeError(f"replacing {data_dir.name} failed ({type(e).__name__}: {e}) - previous data left intact") from e
+    if backup is not None and backup.exists():
+        shutil.rmtree(backup, ignore_errors=True)
     return {"files": files, "zip_bytes": len(plain)}
 
 
@@ -138,8 +169,8 @@ def push_bundle(enc_path, meta, remote=None, branch=BRANCH, token=None):
     try:
         shutil.copy(enc_path, work / "data.enc")
         (work / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
-        for cmd in (["git", "init", "-q"], ["git", "config", "user.email", "cloud-run@jobpilot.local"],
-                    ["git", "config", "user.name", "JobPilot cloud data"],
+        for cmd in (["git", "init", "-q"], ["git", "config", "user.email", "364500774+chelotianempire@users.noreply.github.com"],
+                    ["git", "config", "user.name", "chelotianempire"],
                     ["git", "add", "data.enc", "meta.json"],
                     ["git", "commit", "-qm", f"cloud data {meta.get('updated_at','')}"]):
             r = _run(cmd, cwd=work)
@@ -200,7 +231,7 @@ def pull_bundle(data_dir, key, repo_cwd=None, remote_url=None):
         try:
             info = unpack(tmp, data_dir, key)
         except Exception as e:
-            raise RuntimeError(f"decrypting cloud data failed ({type(e).__name__}) — refusing to sync") from e
+            raise RuntimeError(f"restoring cloud data failed ({type(e).__name__}: {e}) - refusing to sync") from e
         finally:
             try: tmp.unlink(missing_ok=True)
             except Exception: pass
@@ -225,7 +256,7 @@ def pull_bundle(data_dir, key, repo_cwd=None, remote_url=None):
             try:
                 info = unpack(enc, data_dir, key)
             except Exception as e:
-                raise RuntimeError(f"decrypting cloud data failed ({type(e).__name__}) — refusing to sync") from e
+                raise RuntimeError(f"restoring cloud data failed ({type(e).__name__}: {e}) - refusing to sync") from e
             info["meta"] = meta
             return "restored", info
         finally:

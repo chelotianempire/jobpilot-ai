@@ -1,4 +1,4 @@
-JobPilot AI v1.1.16 — quick start
+JobPilot AI v1.1.17 - quick start
 ================================
 
 1. Double-click JobPilotAI.exe
@@ -52,3 +52,8 @@ handoff conversion with unattended gate enforcement. Job Discovery also has
 Local / International mode buttons and a city selector that change both
 searches and application targeting; inbox checks retry transient network
 errors and background helpers never flash a console window.
+
+v1.1.17 fixes malformed AI draft replies falling back to the local template
+instead of dropping a cloud worker, blocks local desktop cloud-mode
+--headless-scan runs from bypassing the cloud executor lease, and makes
+encrypted bundle restores atomic so locked files never wipe local data.

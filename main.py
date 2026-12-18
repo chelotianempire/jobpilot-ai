@@ -103,6 +103,22 @@ def main():
         _mode = (os.environ.get("JOBPILOT_RUN_MODE") or "scan").strip().lower()
         if _mode not in ("scan", "report", "repair", "both"):
             _mode = "scan"
+        # Strict mutual exclusion: never run a cloud-mode headless action on a
+        # local desktop (it bypasses the local executor lease). GitHub Actions
+        # (GITHUB_ACTIONS=true), an exposed live server, or an explicit
+        # JOBPILOT_ALLOW_LOCAL_CLOUD=1 override (still refused while cloud is
+        # active) are allowed.
+        try:
+            from jobpilot import cloudsync as _cs
+            _blocked = _cs.cloud_mode_local_block_reason()
+            if _blocked:
+                print(json.dumps({"ok": False, "mode": _mode, "detail": _blocked,
+                                  "blocked_by_local_cloud_guard": True}))
+                sys.exit(1)
+        except SystemExit:
+            raise
+        except Exception:
+            pass
         _report = None
         if _mode == "report":
             try:

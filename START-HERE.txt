@@ -59,3 +59,6 @@ instead of dropping a cloud worker, blocks local desktop cloud-mode
 encrypted bundle restores atomic so locked files never wipe local data, and
 blocks duplicate application emails to the same recipient for the same
 position (including cross-board syndicated postings and corrected resends).
+Automatic cloud sync now also self-heals stale false conflicts caused by
+marking notifications read (local UI-only state), and background git
+helpers time out cleanly instead of hanging.

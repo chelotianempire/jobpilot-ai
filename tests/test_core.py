@@ -1261,7 +1261,9 @@ assert _fapp and _fapp["subject"].startswith("Application for Accountant"), _fap
 assert len((_fapp.get("body") or "").strip()) > 100 and "Dear Hiring Team" in _fapp["body"], _fapp
 assert json.loads(_fapp["attachments"]) == ["CV_Probe.pdf"], _fapp["attachments"]
 assert "Please find my CV attached" in _fapp["body"]
-# ...and submit refuses an already-stored empty/placeholder draft outright.
+# ...and submit auto-corrects an already-stored empty/placeholder draft
+# instead of bouncing it back, then proceeds to the normal SMTP gate.
+db.set_settings({"smtp_host": "", "smtp_port": "", "smtp_user": "", "smtp_pass": "", "smtp_from": ""})
 _now2 = db.now_iso()
 _badjid, _ = db.upsert_job({"title": "Accountant", "company": "BadDraftCo", "url": "https://probe.example/baddraft",
                             "description": _cloud_desc, "location": "Nairobi, Kenya",
@@ -1269,7 +1271,11 @@ _badjid, _ = db.upsert_job({"title": "Accountant", "company": "BadDraftCo", "url
 db.execute("INSERT INTO applications(id,job_id,status,method,recipient,subject,body,cover_letter,attachments,prepared_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
            ("baddraft01", _badjid, "Prepared", "email", "hr@emptyset.co.ke", "...", "...\n", "...", "[]", _now2, _now2, _now2))
 _okbad, _detbad = _agent_mod.submit_application("baddraft01")
-assert _okbad is False and _detbad == "incomplete-draft", (_okbad, _detbad)
+assert _okbad is False and _detbad == "smtp-not-configured", (_okbad, _detbad)
+_badrow = db.row("SELECT * FROM applications WHERE id='baddraft01'")
+assert _badrow["subject"].startswith("Application for Accountant") and len(_badrow["body"]) > 120, _badrow
+assert json.loads(_badrow["attachments"]) == ["CV_Probe.pdf"], _badrow["attachments"]
+assert db.row("SELECT id FROM app_events WHERE application_id='baddraft01' AND event='Checklist auto-corrected before send'")
 
 # The pre-approval/pre-send checklist rejects signature-only bodies, dangling
 # ellipses, CV-less body text and incomplete contact details; a normal
@@ -1303,5 +1309,52 @@ assert _noid_app and _noid_app["status"] == "Awaiting approval", _noid_app
 # Regenerating keeps the current vault CV attached and reports the checklist.
 _regen, _regen_err = _agent_mod.regenerate_application(_fapp["id"], style="short")
 assert _regen and not _regen_err and json.loads(_regen["attachments"]) == ["CV_Probe.pdf"], (_regen, _regen_err)
+
+# Targeted repair adds missing greeting / CV reference / closing in place,
+# preserving the existing personalised content.
+_fixed, _fixes, _fchecks = _agent_mod.repair_application_draft({
+    "subject": "Application for Accountant - Jane Doe",
+    "body": ("I am writing to apply for the Accountant position at FallbackCo. "
+             "Accountant with 4 years experience in Excel, QuickBooks, accounting, reconciliations, "
+             "payroll support, statutory reporting and financial controls across several branches and offices. "
+             "I have delivered accurate monthly reports and supported audits with complete documentation."),
+    "cover_letter": _fapp["cover_letter"],
+}, db.get_profile(), _jobrow, _fapp["recipient"], _att_b, _att_n)
+assert not _agent_mod.checklist_failures(_fchecks), (_fixes, _agent_mod.checklist_failures(_fchecks))
+assert "added proper greeting" in _fixes and "added CV attachment reference" in _fixes and "added closing paragraph" in _fixes, _fixes
+assert "supported audits" in _fixed["body"] and "Please find my CV attached" in _fixed["body"], _fixed
+
+# Previously sent cloud applications that failed the checklist are repaired
+# and resent once with the current CV; a repeat sweep doesn't resend them.
+_rsjid, _ = db.upsert_job({"title": "Accountant", "company": "ResendProbeCo",
+                           "url": "https://probe.example/resendprobe", "description": _cloud_desc,
+                           "location": "Nairobi, Kenya", "apply_email": "hr@resendprobe.co.ke",
+                           "source": "ProbeResend", "published_at": ""})
+_now3 = db.now_iso()
+db.execute("""INSERT INTO applications(id,job_id,status,method,recipient,subject,body,cover_letter,
+              attachments,prepared_at,submitted_at,origin,created_at,updated_at)
+              VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+           ("resendtest01", _rsjid, "Submitted", "email", "hr@resendprobe.co.ke",
+            "...", "...\n", "...", "[]", _now3, _now3, "cloud", _now3, _now3))
+_orig_smtp_missing, _orig_send_email = _agent_mod.mailer.smtp_missing, _agent_mod.mailer.send_email
+_resend_calls = []
+_agent_mod.mailer.smtp_missing = lambda s: []
+_agent_mod.mailer.send_email = lambda settings, prof, application, attachments: (
+    _resend_calls.append((application, attachments)), "smtp:test:resend")[1]
+try:
+    _rs1 = _agent_mod.AGENT.correct_failed_sends()
+    _rs2 = _agent_mod.AGENT.correct_failed_sends()
+finally:
+    _agent_mod.mailer.smtp_missing, _agent_mod.mailer.send_email = _orig_smtp_missing, _orig_send_email
+_mine = [(a, f) for a, f in _resend_calls if a.get("recipient") == "hr@resendprobe.co.ke"]
+assert len(_mine) == 1, len(_mine)
+_rsapp, _rsfiles = _mine[0]
+assert _rsfiles and _rsfiles[0][0] == "CV_Probe.pdf" and _rsfiles[0][1] == _cv_bytes, _rsfiles
+assert _rsapp["subject"].startswith("Application for Accountant"), _rsapp["subject"]
+assert "This replaces my earlier email" in _rsapp["body"] and "Please find my CV attached" in _rsapp["body"], _rsapp["body"]
+_rsrow = db.row("SELECT * FROM applications WHERE id='resendtest01'")
+assert _rsrow["status"] == "Submitted" and json.loads(_rsrow["attachments"]) == ["CV_Probe.pdf"], _rsrow
+assert db.row("SELECT id FROM app_events WHERE application_id='resendtest01' AND event='Corrected resend sent'")
+assert _rs2["resent"] == 0, _rs2
 
 print("ALL CORE TESTS PASSED")

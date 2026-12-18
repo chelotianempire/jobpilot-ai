@@ -98,27 +98,25 @@ def regenerate_application(app_id, style="standard"):
     except Exception: atts = []
     if (app.get("method") or "") == "email" and att_names:
         atts = att_names  # always regenerate against the current vault CV
+    method = app.get("method") or "email"
     gen = _generate_smart(settings, profile, job, atts, style=style)
-    checks = application_checklist(gen.get("subject", ""), gen.get("body", ""), gen.get("cover_letter", ""),
-                                   profile, job, app.get("recipient", ""), att_bytes, atts,
-                                   method=(app.get("method") or "email"))
-    if checklist_failures(checks):
-        tpl = generator.generate(profile, job, atts, style=style)
-        tpl_checks = application_checklist(tpl.get("subject", ""), tpl.get("body", ""), tpl.get("cover_letter", ""),
-                                           profile, job, app.get("recipient", ""), att_bytes, atts,
-                                           method=(app.get("method") or "email"))
-        if not checklist_failures(tpl_checks):
-            gen, checks = tpl, tpl_checks
+    gen, repairs, checks = repair_application_draft(gen, profile, job, app.get("recipient", ""),
+                                                    att_bytes, atts, method=method, style=style)
     quote = discovery.find_subject_quote(job.get("description", "") or "")
     if quote:
         gen = {**gen, "subject": quote[:200]}
         checks = application_checklist(gen.get("subject", ""), gen.get("body", ""), gen.get("cover_letter", ""),
-                                       profile, job, app.get("recipient", ""), att_bytes, atts,
-                                       method=(app.get("method") or "email"))
+                                       profile, job, app.get("recipient", ""), att_bytes, atts, method=method)
+        if checklist_failures(checks):
+            gen, _more, checks = repair_application_draft(gen, profile, job, app.get("recipient", ""),
+                                                          att_bytes, atts, method=method, style=style)
+            repairs.extend(_more)
     db.execute("UPDATE applications SET subject=?, body=?, cover_letter=?, attachments=?, updated_at=? WHERE id=?",
                (gen["subject"], gen["body"], gen["cover_letter"], json.dumps(atts), db.now_iso(), app_id))
     db.add_event(app_id, "Draft regenerated", f"Style: {style} — review the new draft before approving "
                                                f"· checklist {checklist_summary(checks)}")
+    if repairs:
+        db.add_event(app_id, "Checklist auto-corrected", "; ".join(repairs))
     reason = checklist_failures(checks)
     if reason:
         db.add_event(app_id, "Checklist failed", "; ".join(reason))
@@ -304,6 +302,8 @@ class Agent:
             if auto_send and time.time() - _t0 > 240:
                 still += 1; continue  # enrichment budget: next run picks up the rest
             email, closing, quote = _enrich_job_listing(job, force=True)
+            _fresh_job = db.row("SELECT * FROM jobs WHERE id=?", (a["job_id"],))
+            if _fresh_job: job = _fresh_job
             if closing and closing < datetime.now(timezone.utc).date().isoformat():
                 db.execute("UPDATE jobs SET status='expired', closing_at=? WHERE id=?", (closing, job["id"]))
                 db.execute("DELETE FROM handoffs WHERE application_id=?", (a["id"],))
@@ -322,18 +322,16 @@ class Agent:
                     blocked += 1; continue
             _att_bytes, att_names = _cv_attachments()
             gen = _generate_smart(settings, profile, job, att_names)
-            checks = application_checklist(gen.get("subject", ""), gen.get("body", ""), gen.get("cover_letter", ""),
-                                           profile, job, email, _att_bytes, att_names)
-            if checklist_failures(checks):
-                tpl = generator.generate(profile, job, att_names)
-                tpl_checks = application_checklist(tpl.get("subject", ""), tpl.get("body", ""), tpl.get("cover_letter", ""),
-                                                   profile, job, email, _att_bytes, att_names)
-                if not checklist_failures(tpl_checks):
-                    gen, checks = tpl, tpl_checks
+            gen, repairs, checks = repair_application_draft(gen, profile, job, email,
+                                                            _att_bytes, att_names, method="email")
             if quote:
                 gen = {**gen, "subject": quote[:200]}
                 checks = application_checklist(gen.get("subject", ""), gen.get("body", ""), gen.get("cover_letter", ""),
                                                profile, job, email, _att_bytes, att_names)
+                if checklist_failures(checks):
+                    gen, _more, checks = repair_application_draft(
+                        gen, profile, job, email, _att_bytes, att_names, method="email")
+                    repairs.extend(_more)
             fails = checklist_failures(checks)
             _send_ok = bool(auto_send and not fails)
             _status = "Prepared" if _send_ok else "Awaiting approval"
@@ -359,6 +357,10 @@ class Agent:
                          + ("approved and queued to send by the cloud agent." if _send_ok
                             else ("auto-approval withheld by checklist; awaiting review." if auto_send
                                   else "draft regenerated and awaiting your approval (Approve sends immediately).")))
+            if repairs:
+                db.add_event(a["id"], "Checklist auto-corrected", "; ".join(repairs))
+                db.log_activity("apply", "Checklist auto-corrected before sending",
+                                f"{job.get('title','')} at {job.get('company','')} — {'; '.join(repairs)}")
             if fails:
                 db.add_event(a["id"], "Checklist failed", "; ".join(fails))
                 db.log_activity("apply", "Pre-approval checklist failed (converted handoff)",
@@ -392,6 +394,82 @@ class Agent:
             db.log_activity("email", f"Pending send sweep: {sent} sent, {failed} not sent",
                             f"Checked {len(rows)} approved draft(s).")
         return {"ok": True, "sent": sent, "failed": failed, "checked": len(rows)}
+
+    def correct_failed_sends(self, limit=50):
+        """Self-repair already-sent applications whose delivered email failed
+        the checklist (old signature-only bodies, clipped text, missing CV):
+        rebuild/correct from the profile + current vault CV and resend once.
+        A marker event prevents repeat sends; cover-letter-only failures don't
+        trigger a resend because the employer already received the full email."""
+        settings = db.get_settings(); profile = db.get_profile()
+        att_bytes, att_names = _cv_attachments()
+        rows = db.rows("""SELECT * FROM applications a
+                          WHERE a.method='email' AND a.status='Submitted' AND a.origin='cloud'
+                            AND NOT EXISTS (SELECT 1 FROM app_events e
+                                            WHERE e.application_id=a.id
+                                              AND e.event='Corrected resend sent')
+                          ORDER BY a.updated_at ASC LIMIT ?""", (limit,))
+        checked = resent = blocked = failed = 0
+        missing = mailer.smtp_missing(settings)
+        has_cv_doc = bool(db.row("SELECT id FROM documents WHERE category='CV / Resume' LIMIT 1"))
+        for a in rows:
+            job = db.row("SELECT * FROM jobs WHERE id=?", (a["job_id"],))
+            if not job: continue
+            recipient = (a.get("recipient") or "").strip()
+            if not _usable_board_email(recipient):
+                continue
+            try: stored_atts = json.loads(a.get("attachments") or "[]")
+            except Exception: stored_atts = []
+            sent_att_bytes = att_bytes if stored_atts else ()
+            checks = application_checklist(a.get("subject", ""), a.get("body", ""), a.get("cover_letter", ""),
+                                           profile, job, recipient, sent_att_bytes, stored_atts)
+            if not checklist_failures(checks):
+                continue
+            non_cover = [c for c in checks if not c["ok"] and not c["item"].startswith("Cover letter")]
+            if not non_cover:
+                continue  # delivered email itself was complete (cover letter isn't attached)
+            checked += 1
+            if missing or ((not att_bytes) and has_cv_doc):
+                blocked += 1
+                continue
+            fixed, repairs, _ = repair_application_draft(
+                {"subject": a.get("subject", ""), "body": a.get("body", ""),
+                 "cover_letter": a.get("cover_letter", "")},
+                profile, job, recipient, att_bytes, att_names, method="email")
+            fixed_body = _add_correction_note(fixed["body"], bool(att_bytes and att_names))
+            final = {"recipient": recipient, "subject": fixed["subject"], "body": fixed_body,
+                     "cover_letter": fixed["cover_letter"]}
+            final_checks = application_checklist(final["subject"], final["body"], final["cover_letter"],
+                                                 profile, job, recipient, att_bytes, att_names)
+            if checklist_failures(final_checks):
+                blocked += 1
+                continue
+            try:
+                ref = mailer.send_email(settings, profile, final, att_bytes)
+            except Exception as e:
+                failed += 1
+                db.add_event(a["id"], "Corrected resend failed",
+                             f"To {recipient}: {type(e).__name__}: {e}")
+                db.log_activity("email", "Corrected resend failed",
+                                f"{job.get('title','')} at {job.get('company','')} → {recipient} — {e}")
+                continue
+            ts = db.now_iso()
+            db.execute("""UPDATE applications SET subject=?, body=?, cover_letter=?, attachments=?,
+                          provider_ref=?, submitted_at=?, updated_at=? WHERE id=?""",
+                       (final["subject"], final["body"], final["cover_letter"], json.dumps(att_names),
+                        ref, ts, ts, a["id"]))
+            why = "; ".join(repairs) if repairs else "rebuilt complete email and attached current CV"
+            db.add_event(a["id"], "Corrected resend sent",
+                         f"To {recipient} · ref {ref} · attachments: {', '.join(att_names) or 'none'} "
+                         f"· auto-corrected: {why}")
+            db.log_activity("email", "Corrected application resent",
+                            f"{job.get('title','')} at {job.get('company','')} → {recipient} · {why}")
+            resent += 1
+        if resent or failed or (blocked and not missing):
+            db.log_activity("email", "Corrected resend sweep",
+                            f"{resent} resent, {failed} failed, {blocked} still blocked (of {checked} flagged)")
+        return {"ok": True, "checked": checked, "resent": resent, "blocked": blocked,
+                "failed": failed, "smtp_missing": bool(missing)}
 
     def rediscover(self):
         """Wipe the previously discovered pool for a fresh scan. Jobs already
@@ -597,6 +675,15 @@ class Agent:
                 self._send_thread.start()
             try: self._send_q.join()
             except Exception: pass
+            # Cloud self-repair: correct and resend previously delivered emails
+            # that failed the checklist (signature-only/clipped body, missing
+            # CV). One marker event per application prevents repeat sends.
+            _rs = None
+            if _cloud_mode():
+                try: _rs = self.correct_failed_sends()
+                except Exception as _e:
+                    with self._pipe_lock:
+                        self.pipeline["errors"].append(f"corrected-resend: {type(_e).__name__}: {_e}")
             inbox_note = self._poll_inbox(settings)
             self._followup_nudges()
             snap = self.pipeline_snapshot()
@@ -606,6 +693,7 @@ class Agent:
                       f"{snap['handoffs']} handoffs, {snap['duplicates_skipped']} duplicates skipped"
                       + (f"; errors: {'; '.join(snap['errors'][:3])}" if snap["errors"] else "") + _skip_note
                       + (f"; cloud email-only: skipped {snap.get('cloud_skipped_no_email', 0)} no-email, {snap.get('cloud_skipped_below', 0)} below-threshold, {snap.get('cloud_skipped_expired', 0)} expired, {snap.get('cloud_skipped_requirements', 0)} unmet-requirements" if _cloud_mode() else "")
+                      + (f"; corrected resends: {_rs.get('resent', 0)} sent, {_rs.get('failed', 0)} failed, {_rs.get('blocked', 0)} blocked" if _rs and (_rs.get('resent') or _rs.get('failed') or _rs.get('blocked')) else "")
                       + (f"; handoff queue: {_ho.get('converted', 0)} converted ({_ho.get('queued', 0)} queued to send), {_ho.get('blocked', 0)} gate-blocked, {_ho.get('still_manual', 0)} still manual" if _ho else "")
                       + inbox_note)
             self.last_result = detail; self.last_scan_at = db.now_iso()
@@ -876,9 +964,12 @@ def application_checklist(subject="", body="", cover_letter="", profile=None, jo
         add("Manual form handoff (no email recipient needed)", True, "application form")
 
     # 2. Subject: present, meaningful, not placeholder, names the role/post
+    # (or exactly follows a subject line the employer asked candidates to quote)
+    _quoted_subject = discovery.find_subject_quote(jb.get("description") or "")
     subj_ok = (generator._meaningful(subject, 5, 2)
                and not _has_placeholder(subject)
-               and (not title_words or bool(title_words & _checklist_words(subject))
+               and (bool(_quoted_subject) and subject.lower() == _quoted_subject.strip().lower()
+                    or not title_words or bool(title_words & _checklist_words(subject))
                     or any(w in subject.lower() for w in ("application", "apply", "vacanc", "role", "position"))))
     add("Subject is complete and names the role", subj_ok, subject[:140])
 
@@ -991,6 +1082,115 @@ def application_checklist_for(app_row, profile=None, job=None):
                                  app_row.get("cover_letter", ""), profile, job,
                                  app_row.get("recipient", "") if app_row.get("method") == "email" else "",
                                  att_b, att_n, method=app_row.get("method") or "email")
+
+def _insert_paragraph_after_greeting(body, paragraph):
+    paras = [p.strip() for p in re.split(r"\n\s*\n", (body or "").strip()) if p.strip()]
+    if paras and re.match(r"^(dear|hello|hi)\b", paras[0], re.I):
+        paras.insert(1, paragraph)
+        return "\n\n".join(paras)
+    return (paragraph + ("\n\n" + (body or "").strip() if (body or "").strip() else "")).strip()
+
+_CORRECTION_CLOSING_RE = re.compile(
+    r"(?im)^(?:I would welcome|I would be glad|Thank you for your|I look forward|"
+    r"I am available|Kind regards|Best regards|Yours sincerely|Sincerely)\b")
+
+def _insert_before_closing(body, sentence):
+    body = (body or "").strip()
+    m = _CORRECTION_CLOSING_RE.search(body)
+    if m:
+        before = body[:m.start()].rstrip()
+        after = body[m.start():].lstrip()
+        return (before + ("\n\n" if before else "") + sentence + "\n\n" + after).strip()
+    return (body + ("\n\n" if body else "") + sentence).strip()
+
+def repair_application_draft(gen, profile, job, recipient="", att_bytes=(), att_names=(),
+                             method="email", style="standard"):
+    """Correct a draft that fails the checklist instead of bouncing it back.
+
+    Missing pieces are added in place (greeting, role sentence, CV reference,
+    closing, subject); placeholder/truncated drafts are regenerated from the
+    confirmed profile. Returns (fixed_draft, repairs, checks)."""
+    prof = profile or {}; jb = job or {}
+    if not isinstance(gen, dict): gen = {}
+    subject = (gen.get("subject") or "").strip()
+    body = (gen.get("body") or "").strip()
+    cover = (gen.get("cover_letter") or "").strip()
+    repairs = []
+
+    def checks_for(s, b, c):
+        return application_checklist(s, b, c, prof, jb, recipient, att_bytes, att_names, method=method)
+
+    def tpl():
+        g = generator.generate(prof, jb, att_names if method == "email" else [], style=style)
+        return g.get("subject", ""), g.get("body", ""), g.get("cover_letter", "")
+
+    checks = checks_for(subject, body, cover)
+    fails = checklist_failures(checks)
+    if not fails:
+        return {"subject": subject, "body": body, "cover_letter": cover}, repairs, checks
+
+    rebuilt = False
+    if (_has_placeholder(subject, body, cover)
+            or not generator._meaningful(body, 120, 25)
+            or not generator._meaningful(cover, 150, 25)):
+        subject, body, cover = tpl()
+        rebuilt = True
+        repairs.append("regenerated incomplete/placeholder draft from profile")
+        checks = checks_for(subject, body, cover); fails = checklist_failures(checks)
+
+    if fails:
+        title = (jb.get("title") or "").strip() or "the position"
+        company = (jb.get("company") or "").strip()
+        def failing(prefix):
+            return any(f.startswith(prefix) for f in fails)
+        if failing("Subject is complete"):
+            _quoted = discovery.find_subject_quote(jb.get("description") or "")
+            if _quoted and subject.strip().lower() == _quoted.strip().lower():
+                pass  # employer asked for this exact subject line
+            else:
+                name = (prof.get("full_name") or "").strip()
+                subject = f"Application for {title} - {name}" if name else f"Application for {title}"
+                repairs.append("corrected subject line")
+        if failing("Email opens with a proper greeting"):
+            greeting = f"Dear Hiring Team at {company}," if company else "Dear Hiring Team,"
+            body = greeting + ("\n\n" + body.lstrip() if body else "")
+            repairs.append("added proper greeting")
+        if failing("Role title appears"):
+            loc = (jb.get("location") or "").strip()
+            addr = f" ({loc})" if loc and loc.lower() != "remote" else ""
+            body = _insert_paragraph_after_greeting(
+                body, f"I am writing to apply for the {title} position{addr}.")
+            repairs.append("added role title sentence")
+        if failing("CV/Resume is attached"):
+            if att_bytes and att_names and not re.search(r"(?i)\b(cv|resume|curriculum vitae)\b", body):
+                body = _insert_before_closing(body, "Please find my CV attached for your consideration.")
+                repairs.append("added CV attachment reference")
+        if failing("Email has a closing paragraph"):
+            body = (body.rstrip() + "\n\n"
+                    "I would welcome the opportunity to discuss how my background fits this role. "
+                    "I am available for an interview at your convenience. Thank you for your consideration.")
+            repairs.append("added closing paragraph")
+        if body and not body.endswith((".", "!", "?")):
+            body += "."
+            repairs.append("completed final sentence punctuation")
+        checks = checks_for(subject, body, cover); fails = checklist_failures(checks)
+
+    if fails and not rebuilt:
+        t_subject, t_body, t_cover = tpl()
+        t_checks = checks_for(t_subject, t_body, t_cover)
+        t_fails = checklist_failures(t_checks)
+        if len(t_fails) < len(fails):
+            subject, body, cover = t_subject, t_body, t_cover
+            checks, fails = t_checks, t_fails
+            repairs.append("regenerated from profile to fix remaining checklist items")
+
+    return {"subject": subject, "body": body, "cover_letter": cover}, repairs, checks
+
+def _add_correction_note(body, has_cv=True):
+    note = ("Please find my complete application below"
+            + (", with my CV attached" if has_cv else "")
+            + ". This replaces my earlier email, which was sent incomplete.")
+    return _insert_paragraph_after_greeting(body, note)
 
 def _apply_section_email(text):
     """Prefer an email in the posting's apply/method section over page chrome
@@ -1130,6 +1330,8 @@ def _prepare_application_impl(job_id, profile, auto_approve=False):
     closing = (job.get("closing_at") or "")[:10]
     if not email and has_url:
         _em, _closing, subject_quote = _enrich_job_listing(job)
+        _fresh_job = db.row("SELECT * FROM jobs WHERE id=?", (job_id,))
+        if _fresh_job: job = _fresh_job
         if _em:
             email = _em; job = dict(job, apply_email=_em)
         if _closing:
@@ -1141,22 +1343,16 @@ def _prepare_application_impl(job_id, profile, auto_approve=False):
         return None
     if email:
         gen = _generate_smart(settings, profile, job, att_names)
-        checks = application_checklist(gen.get("subject", ""), gen.get("body", ""), gen.get("cover_letter", ""),
-                                       profile, job, email, att_bytes, att_names)
-        if checklist_failures(checks):
-            # never store/send a placeholder, signature-only, CV-less or
-            # incomplete draft — retry with the deterministic local template
-            tpl = generator.generate(profile, job, att_names)
-            tpl_checks = application_checklist(tpl.get("subject", ""), tpl.get("body", ""), tpl.get("cover_letter", ""),
-                                               profile, job, email, att_bytes, att_names)
-            if not checklist_failures(tpl_checks):
-                gen, checks = tpl, tpl_checks
-                db.log_activity("ai", "Generation fell back to local template",
-                                f"Checklist rejected the draft for {job.get('title','')} at {job.get('company','')}")
+        gen, repairs, checks = repair_application_draft(gen, profile, job, email,
+                                                        att_bytes, att_names, method="email")
         if subject_quote:
             gen = {**gen, "subject": subject_quote[:200]}
             checks = application_checklist(gen.get("subject", ""), gen.get("body", ""), gen.get("cover_letter", ""),
                                            profile, job, email, att_bytes, att_names)
+            if checklist_failures(checks):
+                gen, _more, checks = repair_application_draft(
+                    gen, profile, job, email, att_bytes, att_names, method="email")
+                repairs.extend(_more)
         fails = checklist_failures(checks)
         _approved = bool(auto_approve and not fails)
         status = "Prepared" if _approved else "Awaiting approval"
@@ -1170,6 +1366,10 @@ def _prepare_application_impl(job_id, profile, auto_approve=False):
                      f"Draft prepared for {email} · attachments: {', '.join(att_names) or 'none'} · checklist {checklist_summary(checks)}"
                      + (" · AUTO-APPROVED by agent (approval policy)" if _approved
                         else (" · AUTO-APPROVAL WITHHELD — awaiting review" if auto_approve else " · awaiting your approval")))
+        if repairs:
+            db.add_event(app["id"], "Checklist auto-corrected", "; ".join(repairs))
+            db.log_activity("apply", "Checklist auto-corrected before approval",
+                            f"{job.get('title','')} at {job.get('company','')} — {'; '.join(repairs)}")
         if fails:
             db.add_event(app["id"], "Checklist failed",
                          "; ".join(fails))
@@ -1242,13 +1442,6 @@ def submit_application(app_id, settings=None, profile=None):
         return False, "approval-required"
     if app["status"] != "Prepared":
         return False, f"not approved/prepared (status: {app['status']})"
-    if not generator.draft_is_complete({"subject": app.get("subject", ""), "body": app.get("body", ""),
-                                        "cover_letter": app.get("cover_letter", "")}):
-        db.add_event(app_id, "Send blocked — incomplete draft",
-                     "Draft subject/body is empty or a placeholder — regenerate it before sending.")
-        db.log_activity("email", "Send blocked: incomplete draft",
-                        f"{app.get('subject','')} → {app['recipient']} (empty/placeholder body)")
-        return False, "incomplete-draft"
     # re-read current attachments (CV may have changed)
     att_bytes, att_names = _cv_attachments()
     if not att_bytes and db.row("SELECT id FROM documents WHERE category='CV / Resume' LIMIT 1"):
@@ -1258,16 +1451,40 @@ def submit_application(app_id, settings=None, profile=None):
                         f"{app.get('subject','')} → {app['recipient']} (vault file missing)")
         return False, "cv-attachment-missing"
     # Final pre-send checklist: re-run against the stored draft, current
-    # profile/job and current CV bytes right before any email leaves.
+    # profile/job and current CV bytes right before any email leaves. If the
+    # draft is incomplete, correct the missing pieces in place and send the
+    # corrected version instead of bouncing it back to review.
     _job = db.row("SELECT * FROM jobs WHERE id=?", (app["job_id"],)) or {}
     _checks = application_checklist(app.get("subject", ""), app.get("body", ""), app.get("cover_letter", ""),
                                     profile, _job, app.get("recipient", ""), att_bytes, att_names)
-    _fails = checklist_failures(_checks)
-    if _fails:
-        db.add_event(app_id, "Send blocked — checklist failed", "; ".join(_fails))
-        db.log_activity("email", "Send blocked: checklist failed",
-                        f"{app.get('subject','')} → {app['recipient']} — {'; '.join(_fails[:4])}")
-        return False, "checklist-failed: " + "; ".join(_fails[:3])
+    _draft_ok = generator.draft_is_complete({"subject": app.get("subject", ""), "body": app.get("body", ""),
+                                             "cover_letter": app.get("cover_letter", "")})
+    if not _draft_ok or checklist_failures(_checks):
+        _fixed, _repairs, _checks = repair_application_draft(
+            {"subject": app.get("subject", ""), "body": app.get("body", ""), "cover_letter": app.get("cover_letter", "")},
+            profile, _job, app.get("recipient", ""), att_bytes, att_names, method="email")
+        if _repairs:
+            db.execute("""UPDATE applications SET subject=?, body=?, cover_letter=?, attachments=?, updated_at=?
+                          WHERE id=?""",
+                       (_fixed["subject"], _fixed["body"], _fixed["cover_letter"], json.dumps(att_names),
+                        db.now_iso(), app_id))
+            app = db.row("SELECT * FROM applications WHERE id=?", (app_id,))
+            db.add_event(app_id, "Checklist auto-corrected before send", "; ".join(_repairs))
+            db.log_activity("email", "Checklist auto-corrected before send",
+                            f"{_job.get('title','')} at {_job.get('company','')} — {'; '.join(_repairs)}")
+        if not generator.draft_is_complete({"subject": app.get("subject", ""), "body": app.get("body", ""),
+                                            "cover_letter": app.get("cover_letter", "")}):
+            db.add_event(app_id, "Send blocked — incomplete draft",
+                         "Draft subject/body is empty or a placeholder and could not be auto-corrected.")
+            db.log_activity("email", "Send blocked: incomplete draft",
+                            f"{app.get('subject','')} → {app['recipient']} (empty/placeholder body)")
+            return False, "incomplete-draft"
+        _fails = checklist_failures(_checks)
+        if _fails:
+            db.add_event(app_id, "Send blocked — checklist failed", "; ".join(_fails))
+            db.log_activity("email", "Send blocked: checklist failed",
+                            f"{app.get('subject','')} → {app['recipient']} — {'; '.join(_fails[:4])}")
+            return False, "checklist-failed: " + "; ".join(_fails[:3])
     missing = mailer.smtp_missing(settings)
     if missing:
         db.add_event(app_id, "Send blocked — email setup required",

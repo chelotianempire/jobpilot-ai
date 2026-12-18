@@ -93,7 +93,8 @@ def init_schema(c):
       status TEXT, detail TEXT DEFAULT '', jobs_found INTEGER DEFAULT 0, jobs_new INTEGER DEFAULT 0,
       mode TEXT DEFAULT '');
     CREATE TABLE IF NOT EXISTS detail_cache(url TEXT PRIMARY KEY, apply_email TEXT DEFAULT '',
-      closing_at TEXT DEFAULT '', quote TEXT DEFAULT '', fetched_at TEXT);
+      closing_at TEXT DEFAULT '', quote TEXT DEFAULT '', fetched_at TEXT,
+      v INTEGER DEFAULT 0);
     """)
     c.execute("INSERT OR IGNORE INTO profile(id,updated_at) VALUES(1,?)", (now_iso(),))
     # migrations for DBs created before these columns existed
@@ -109,7 +110,8 @@ def init_schema(c):
                  "ALTER TABLE applications ADD COLUMN origin TEXT DEFAULT ''",
                  "ALTER TABLE messages ADD COLUMN origin TEXT DEFAULT ''",
                  "ALTER TABLE agent_runs ADD COLUMN mode TEXT DEFAULT ''",
-                 "ALTER TABLE jobs ADD COLUMN enriched_at TEXT DEFAULT ''"):
+                 "ALTER TABLE jobs ADD COLUMN enriched_at TEXT DEFAULT ''",
+                 "ALTER TABLE detail_cache ADD COLUMN v INTEGER DEFAULT 0"):
         try: c.execute(stmt)
         except sqlite3.OperationalError: pass
     _migrate_sources(c)
@@ -311,6 +313,16 @@ def _is_same_listing(old, new):
 
 _UPSERT_LOCK = threading.Lock()
 
+_JUNK_DESC_MARKERS = (
+    "myjobmag x employers", "brightermonday we have an app",
+    "jobs in kenya cover letter/cv about us", "arbeitnow is now in the uk",
+    "join remote ok", "jobs in kenya .co .ke jobs in kenya .co .ke",
+)
+
+def _looks_polluted_desc(s):
+    low = (s or "").lower()
+    return any(m in low for m in _JUNK_DESC_MARKERS)
+
 def upsert_job(job):
     """Serialized wrapper: scan producers fetch from several boards in
     parallel threads — without the lock, the same listing arriving from two
@@ -323,18 +335,21 @@ def _upsert_job_impl(job):
     """Returns (job_id, is_new). Cross-site duplicates resolve to the
     existing job row, so one listing can never become two applications."""
     key = dedupe_key(job)
-    ex = row("SELECT id FROM jobs WHERE dedupe_key=?", (key,))
+    ex = row("SELECT id, description FROM jobs WHERE dedupe_key=?", (key,))
     ts = now_iso()
     if ex:
-        # Never let a later excerpt-only refetch overwrite an enriched detail
-        # page: keep the longer description and any already-known apply email.
+        # Prefer the longer description (detail enrichment), but let a clean
+        # posting body replace an older full-page-chrome description even when
+        # the clean version is shorter.
+        _nd = (job.get("description") or "")[:12000]
+        _od = ex.get("description") or ""
+        _take_desc = bool(_nd) and (len(_nd) > len(_od) or _looks_polluted_desc(_od))
         execute("""UPDATE jobs SET title=?,company=?,
-          description=CASE WHEN length(?)>length(description) THEN ? ELSE description END,
+          description=CASE WHEN ? THEN ? ELSE description END,
           requirements=?,location=?,arrangement=?,salary=?,
           apply_email=CASE WHEN ?<>'' THEN ? ELSE apply_email END,
           source=?,published_at=?,last_verified=? WHERE id=?""",
-          (job.get("title",""), job.get("company",""),
-           job.get("description","")[:12000], job.get("description","")[:12000],
+          (job.get("title",""), job.get("company",""), _take_desc, _nd,
            job.get("requirements","")[:4000], job.get("location",""), job.get("arrangement",""),
            job.get("salary",""), job.get("apply_email",""), job.get("apply_email",""),
            job.get("source",""), job.get("published_at",""), ts, ex["id"]))
@@ -349,8 +364,12 @@ def _upsert_job_impl(job):
         full = row("SELECT id,title,company,description,location,apply_email FROM jobs WHERE id=?", (old["id"],)) or old
         if _is_same_listing(full, job):
             patch_email = job.get("apply_email","") if not old.get("apply_email") else old.get("apply_email","")
-            execute("UPDATE jobs SET last_verified=?,apply_email=? WHERE id=?",
-                    (ts, patch_email, old["id"]))
+            _nd = (job.get("description") or "")[:12000]
+            _od = full.get("description") or ""
+            _take_desc = bool(_nd) and (len(_nd) > len(_od) or _looks_polluted_desc(_od))
+            execute("""UPDATE jobs SET last_verified=?,apply_email=?,
+                       description=CASE WHEN ? THEN ? ELSE description END WHERE id=?""",
+                    (ts, patch_email, _take_desc, _nd, old["id"]))
             return old["id"], False
     jid = new_id()
     execute("""INSERT INTO jobs(id,title,company,description,requirements,location,arrangement,

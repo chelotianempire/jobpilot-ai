@@ -53,18 +53,42 @@ BOARD_EMAIL_DOMAINS = ("myjobmag.co.ke", "myjobmag.com", "brightermonday.co.ke",
                        "kenyanjobs.blogspot.com", "fuzu.com")
 _BAD_EMAIL_LOCAL = ("noreply", "no-reply", "no_reply", "donotreply", "do-not-reply",
                     "do_not_reply", "mailer-daemon", "postmaster", "privacy", "dpo",
-                    "dataprotection", "data-protection", "abuse", "example")
+                    "dataprotection", "data-protection", "abuse", "example",
+                    "application-assistance", "applicationassistance", "application_assistance")
 _BAD_EMAIL_DOMAINS = ("example.com", "example.org", "example.net", "sentry.io")
+# TLDs accepted for longer-than-2-letter endings. Two-letter endings are all
+# country codes (ke, uk, co, ...) and accepted as-is. This rejects sentence
+# fragments that look like addresses ("Accountant@Synnefa.This").
+_GTLD = {
+    "com", "org", "net", "edu", "gov", "mil", "int", "info", "biz", "name", "pro",
+    "africa", "agency", "app", "art", "asia", "bank", "care", "career", "careers",
+    "charity", "church", "cloud", "club", "coffee", "college", "community", "company",
+    "consulting", "coop", "data", "design", "dev", "digital", "email", "energy",
+    "engineering", "events", "farm", "finance", "financial", "foundation", "global",
+    "group", "health", "holdings", "hospital", "host", "hotel", "institute",
+    "insurance", "international", "investments", "irish", "jobs", "law", "legal",
+    "life", "limited", "llc", "llp", "ltd", "management", "market", "media", "money",
+    "news", "ngo", "one", "online", "partners", "plus", "press", "properties",
+    "property", "realestate", "rehab", "rentals", "report", "restaurant", "run",
+    "school", "services", "shop", "site", "solutions", "space", "store", "studio",
+    "support", "systems", "tax", "team", "tech", "technology", "tel", "tips", "today",
+    "tools", "travel", "trust", "university", "ventures", "villas", "vision", "world",
+    "zone",
+}
 _BAD_EMAIL_CONTEXT = re.compile(
     r"(technical\s+difficult|for\s+assistance|for\s+help|for\s+enquir|for\s+inquir|"
     r"any\s+questions?|data\s+protection|privacy\s+(?:policy|notice|statement)|"
-    r"unsubscribe|do\s+not\s+reply|not\s+monitored|for\s+clarification|technical\s+support)",
+    r"unsubscribe|do\s+not\s+reply|not\s+monitored|for\s+clarification|technical\s+support|"
+    r"application\s+assistance|application-assistance|reasonable\s+accommodation|"
+    r"accessible\s+format|report\s+(?:a\s+)?(?:fraud|scam|suspicious)|recruitment\s+fraud)",
     re.I)
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _OBF_AT = re.compile(r"\s*(?:\[\s*at\s*\]|\(\s*at\s*\)|\{\s*at\s*\}|&#64;|&commat;)\s*", re.I)
 _OBF_DOT = re.compile(r"\s*(?:\[\s*dot\s*\]|\(\s*dot\s*\)|\{\s*dot\s*\})\s*", re.I)
+# Bare obfuscation only with the literal word "dot" (never sentence periods,
+# which turned "Accountant at Synnefa. This…" into a fake address).
 _TEXT_OBF = re.compile(
-    r"\b([A-Za-z0-9._%+-]+)\s+(?:at|@)\s+([A-Za-z0-9-]+(?:\s*(?:dot|\.)\s*[A-Za-z0-9-]+)+)",
+    r"\b([A-Za-z0-9._%+-]+)\s+(?:at|@)\s+([A-Za-z0-9-]+(?:\s+dot\s+[A-Za-z0-9-]+)+)\b",
     re.I)
 _APPLY_MARKERS = (
     "method of application", "mode of application", "how to apply",
@@ -94,14 +118,21 @@ def _deobfuscate(text):
     t = _OBF_DOT.sub(".", t)
 
     def _rep(m):
-        dom = re.sub(r"\s*(?:dot|\.)\s*", ".", m.group(2), flags=re.I)
+        dom = re.sub(r"\s+dot\s+", ".", m.group(2), flags=re.I)
         return f"{m.group(1)}@{dom}"
 
     return _TEXT_OBF.sub(_rep, t)
 
 
+def _valid_tld(tld):
+    tld = (tld or "").lower()
+    if len(tld) == 2 and tld.isalpha():
+        return True
+    return tld in _GTLD
+
+
 def _clean_email(email):
-    e = (email or "").strip().strip(".,;:<>()[]{}\"'“”‘’")
+    e = html.unescape(email or "").strip().strip(".,;:<>()[]{}\"'“”‘’")
     if not e or "@" not in e:
         return ""
     e = urllib.parse.unquote(e)
@@ -113,7 +144,14 @@ def _clean_email(email):
     local, dom = e.rsplit("@", 1)
     local_l = local.lower()
     dom_l = dom.lower().rstrip(".")
-    if not local_l or "." not in dom_l or not re.fullmatch(r"[a-z0-9.-]+", dom_l):
+    if (not local_l or "." not in dom_l or not re.fullmatch(r"[a-z0-9.-]+", dom_l)
+            or not re.fullmatch(r"[a-z0-9._%+-]+", local_l)
+            or ".." in dom_l or dom_l.startswith(".")):
+        return ""
+    labels = dom_l.split(".")
+    if any(not x or len(x) > 63 or x.startswith("-") or x.endswith("-") for x in labels):
+        return ""
+    if not _valid_tld(labels[-1]):
         return ""
     if any(x in local_l for x in _BAD_EMAIL_LOCAL):
         return ""
@@ -193,6 +231,182 @@ def extract_apply_email_from_html(raw_html):
     if not raw_html:
         return ""
     return find_apply_email(strip_html(expand_mailto_html(raw_html)))
+
+
+# --- Clean posting body extraction from detail pages ----------------------
+# Board detail pages wrap the posting in site navigation/header/footer chrome
+# ("Jobs by Field…", related-jobs lists, app banners). Stripping the whole
+# page pollutes the description (and matching/gates see unrelated skills),
+# and can surface footer addresses. Extract just the posting container.
+_DETAIL_REGIONS = {
+    "myjobmag": [("li", "id", "printable"), ("li", "class", "job-description"),
+                 ("div", "class", "job-description")],
+    "brightermonday": [("article", "class", "job__details")],
+    "jobs in kenya": [("div", "class", "wpjb-job-content"),
+                      ("div", "class", "wpjb-job-text")],
+    "jobwebkenya": [("div", "class", "section single"),
+                    ("div", "class", "job-details")],
+    "careerpoint kenya": [("div", "class", "entry-content"),
+                          ("article", None, "")],
+}
+_GENERIC_REGIONS = [
+    ("main", None, ""), ("article", None, ""),
+    ("div", "class", "entry-content"), ("div", "class", "job-description"),
+    ("div", "class", "job-details"), ("div", "class", "job__details"),
+    ("div", "class", "job-content"), ("div", "class", "wpjb-job-content"),
+    ("div", "class", "post-content"), ("div", "class", "content-area"),
+]
+
+
+class _RegionText(HTMLParser):
+    """Collect visible text (and mailto addresses) inside the first matching
+    element; nested tags are tracked so the whole container is captured."""
+
+    def __init__(self, selectors):
+        super().__init__(convert_charrefs=True)
+        self.selectors = selectors or []
+        self.parts = []
+        self._target = None
+        self._depth = 0
+        self._skip = 0
+        self._done = False
+
+    def _matches(self, tag, attrs):
+        ad = {str(k).lower(): (v or "") for k, v in (attrs or [])}
+        ident = ad.get("id", "").lower()
+        classes = ad.get("class", "").lower().split()
+        for stag, kind, val in self.selectors:
+            if stag and tag != stag:
+                continue
+            if kind == "id" and ident == val:
+                return True
+            if kind == "class" and all(w in classes for w in val.split()):
+                return True
+        return False
+
+    def _mailto(self, attrs):
+        for k, v in attrs or []:
+            if (k or "").lower() == "href" and (v or "").strip().lower().startswith("mailto:"):
+                em = _clean_email(urllib.parse.unquote((v or "").strip()[7:]))
+                if em:
+                    self.parts.append(" " + em + " ")
+
+    def handle_starttag(self, tag, attrs):
+        tag = (tag or "").lower()
+        if self._done:
+            return
+        if not self._target:
+            if tag in _Strip._SKIP:
+                return
+            if self._matches(tag, attrs):
+                self._target = tag
+                self._depth = 1
+            return
+        if tag in _Strip._SKIP:
+            self._skip += 1
+            return
+        if tag == self._target:
+            self._depth += 1
+        if tag == "a":
+            self._mailto(attrs)
+
+    def handle_startendtag(self, tag, attrs):
+        if self._target and not self._skip and (tag or "").lower() == "a":
+            self._mailto(attrs)
+
+    def handle_endtag(self, tag):
+        tag = (tag or "").lower()
+        if not self._target:
+            return
+        if tag in _Strip._SKIP:
+            if self._skip:
+                self._skip -= 1
+            return
+        if tag == self._target:
+            self._depth -= 1
+            if self._depth <= 0:
+                self._target = None
+                self._done = True
+
+    def handle_data(self, data):
+        if self._target and not self._skip and not self._done:
+            self.parts.append(data)
+
+
+def _region_text(raw_html, selectors):
+    try:
+        p = _RegionText(selectors)
+        p.feed(raw_html or "")
+        p.close()
+        return re.sub(r"\s+", " ", " ".join(p.parts)).strip()
+    except Exception:
+        return ""
+
+
+def _source_region_key(source, url=""):
+    src = (source or "").strip().lower()
+    if src in _DETAIL_REGIONS:
+        return src
+    host = ""
+    try:
+        host = (urllib.parse.urlparse(url or "").hostname or "").lower()
+    except Exception:
+        pass
+    h = host
+    if "myjobmag." in h: return "myjobmag"
+    if "brightermonday." in h: return "brightermonday"
+    if "jobwebkenya." in h: return "jobwebkenya"
+    if "jobsinkenya." in h: return "jobs in kenya"
+    if "careerpointkenya." in h: return "careerpoint kenya"
+    return ""
+
+
+_BOILERPLATE_PHRASE_RE = re.compile(r"when\s+in\s+doubt,?\s*contact\s+us\.?\s*", re.I)
+
+def _clean_detail_body(txt):
+    """Drop board boilerplate sentences (scam warnings, CV-tool promos) that
+    live inside the posting container but are not part of the job ad — they
+    otherwise inject noise terms like "recruitment" into matching/gates."""
+    t = re.sub(r"\s+", " ", txt or "").strip()
+    if not t:
+        return t
+    t = _BOILERPLATE_PHRASE_RE.sub("", t).strip()
+    parts = re.split(r"(?<=[.!?])\s+", t)
+    keep = [p for p in parts if not any(m in p.lower() for m in _BOILERPLATE_MARKERS)]
+    return re.sub(r"\s+", " ", " ".join(keep)).strip()
+
+_BOILERPLATE_MARKERS = (
+    "never pay for any notarisation",
+    "never pay any application, training or certification fee",
+    "build your cv for free",
+    "download in different templates",
+)
+
+def extract_detail_text(raw_html, source="", url=""):
+    """Return just the posting's readable content from a detail page, or a
+    best-effort fallback when the page has no recognisable container."""
+    raw = raw_html or ""
+    if not raw:
+        return ""
+    key = _source_region_key(source, url)
+    if key:
+        raw_txt = _region_text(raw, _DETAIL_REGIONS[key])
+        if len(raw_txt) >= 80:
+            return _clean_detail_body(raw_txt)
+    raw_txt = _region_text(raw, _GENERIC_REGIONS)
+    if len(raw_txt) >= 180:
+        return _clean_detail_body(raw_txt)
+    # Schema.org JobPosting pages (ATS/career sites) carry the clean body.
+    try:
+        for jp in _jsonld_job_postings(raw):
+            desc_raw = jp.get("description") or ""
+            if isinstance(desc_raw, str) and desc_raw.strip():
+                d = strip_html(expand_mailto_html(desc_raw))
+                if len(d) >= 80:
+                    return _clean_detail_body(d)
+    except Exception:
+        pass
+    return _clean_detail_body(strip_html(raw))
 
 
 def _fetch(url, timeout=14):

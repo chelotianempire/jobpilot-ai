@@ -3,11 +3,80 @@ education 15, role 15, location 10, salary 10, other 5). No invented facts."""
 import datetime, re
 
 KNOWN_SKILLS = ["python","javascript","typescript","react","node","sql","postgresql","excel",
-    "accounting","bookkeeping","quickbooks","marketing","sales","customer support","project management",
+    "accounting","bookkeeping","quickbooks","accounts payable","accounts receivable",
+    "reconciliation","payroll","tax","taxation","treasury","financial reporting","budgeting",
+    "invoicing","statutory compliance","auditing","audit","sap","ifrs","data entry",
+    "marketing","sales","customer support","project management",
     "data analysis","power bi","tableau","aws","docker","kubernetes","java","c#","php","laravel",
     "wordpress","seo","content writing","graphic design","figma","photoshop","video editing",
     "communication","leadership","nursing","teaching","logistics","supply chain","hr","recruitment",
-    "finance","auditing","photography","typing","microsoft office","google workspace"]
+    "finance","photography","typing","microsoft office","google workspace"]
+
+# Word-boundary skill matching avoids substring false positives ("hr" inside
+# "through", "aws" inside "laws", "java" inside "javascript").
+_SKILL_RE_CACHE = {}
+def _skill_present(skill, text):
+    s = (skill or "").strip().lower()
+    t = (text or "").lower()
+    if not s or not t:
+        return False
+    pat = _SKILL_RE_CACHE.get(s)
+    if pat is None:
+        pat = re.compile(r"(?<![a-z0-9])" + re.escape(s) + r"(?:s|es)?(?![a-z0-9])")
+        _SKILL_RE_CACHE[s] = pat
+    return pat.search(t) is not None
+
+# Employer-side synonyms: a profile listing "Accounts Payable, Reconciliations,
+# VAT, PAYE" demonstrably covers "accounting", "bookkeeping", "finance" and
+# "tax" even if those exact words never appear in the profile.
+SKILL_SYNONYMS = {
+    "accounting": ("accounts payable", "accounts receivable", "bookkeeping",
+                   "reconciliation", "ledger", "general ledger", "trial balance",
+                   "treasury", "financial reporting", "statutory compliance",
+                   "invoice verification", "invoicing", "vat", "paye", "wht"),
+    "bookkeeping": ("accounts payable", "accounts receivable", "ledger",
+                    "general ledger", "trial balance", "reconciliation", "invoicing"),
+    "finance": ("financial reporting", "accounts payable", "accounts receivable",
+                "treasury", "reconciliation", "budgeting", "financial analysis",
+                "financial management", "accounting", "liquidity"),
+    "financial reporting": ("financial statements", "management accounts", "reporting", "ifrs"),
+    "auditing": ("audit", "internal audit", "statutory audit", "audit support"),
+    "audit": ("auditing", "internal audit", "statutory audit", "audit support"),
+    "tax": ("taxation", "vat", "paye", "wht", "withholding tax", "statutory compliance"),
+    "taxation": ("tax", "vat", "paye", "wht", "withholding tax"),
+    "accounts payable": ("payables", "accounts payable", "invoice verification", "supplier invoices"),
+    "accounts receivable": ("receivables", "accounts receivable", "invoicing", "credit control"),
+    "reconciliation": ("reconciliations", "bank reconciliation", "bank reconciliations",
+                       "reconciling", "ledger reconciliation"),
+    "payroll": ("payroll processing", "paye", "statutory deductions"),
+    "invoicing": ("invoice", "invoice verification", "invoices", "billing"),
+    "excel": ("microsoft excel", "ms excel", "spreadsheet", "spreadsheets", "advanced excel"),
+    "microsoft office": ("ms office", "microsoft word", "microsoft excel", "powerpoint", "outlook"),
+    "communication": ("interpersonal", "verbal", "written", "liaison", "vendor relations",
+                      "stakeholder", "presentation", "communicate"),
+    "customer support": ("customer service", "client service", "client support", "customer care"),
+    "project management": ("project coordination", "project planning", "pmp"),
+    "data analysis": ("data analytics", "analytics", "data analyst", "reporting"),
+    "leadership": ("team leadership", "supervision", "supervisory", "team management",
+                   "supervise", "managed a team"),
+    "logistics": ("procurement", "inventory management", "warehouse", "dispatch"),
+    "supply chain": ("procurement", "supply chain management", "inventory management"),
+    "hr": ("human resource", "human resources", "hrm"),
+    "recruitment": ("talent acquisition", "recruiting", "staffing"),
+    "typing": ("typing skills", "data entry"),
+}
+
+def profile_covers_skill(skill, profile):
+    """True when the candidate's profile demonstrably has `skill` — exact
+    (word-boundary) or via an employer-side synonym in skills/summary/CV text."""
+    text = " ".join(str((profile or {}).get(k) or "") for k in (
+        "skills", "summary", "experience", "education", "certifications"))
+    if _skill_present(skill, text):
+        return True
+    for syn in SKILL_SYNONYMS.get((skill or "").strip().lower(), ()):
+        if _skill_present(syn, text):
+            return True
+    return False
 
 def _words(s): return set(re.findall(r"[a-z0-9][a-z0-9+#.-]*", (s or "").lower()))
 def _has(text, needle): return needle.lower() in (text or "").lower()
@@ -287,16 +356,16 @@ def score_job(profile, job):
 
     # Skills (25)
     prof_skills = [s.strip() for s in re.split(r"[,;]", profile.get("skills","")) if s.strip()]
-    skill_hits = [s for s in prof_skills if _has(desc_l, s)]
-    job_skills = [s for s in KNOWN_SKILLS if _has(desc_l, s)]
-    missing_skills = [s for s in job_skills if s not in [x.lower() for x in prof_skills] and not _has(profile.get("skills",""), s)]
+    skill_hits = [s for s in prof_skills if _skill_present(s, desc_l)]
+    job_skills = [s for s in KNOWN_SKILLS if _skill_present(s, desc_l)]
+    missing_skills = [s for s in job_skills if not profile_covers_skill(s, profile)]
     if prof_skills:
         # Blend profile-list coverage with coverage of the job's own known
         # skills — a long profile list alone shouldn't dilute a role whose
         # every required skill the candidate demonstrably has.
         _ratio = len(skill_hits) / max(1, len(prof_skills))
         if job_skills:
-            _job_hits = [s for s in job_skills if s in [x.lower() for x in prof_skills]]
+            _job_hits = [s for s in job_skills if profile_covers_skill(s, profile)]
             skills_pts = 25 * (0.5 * _ratio + 0.5 * (len(_job_hits) / max(1, len(job_skills))))
         else:
             skills_pts = 25 * _ratio

@@ -10,6 +10,13 @@ _PREPARE_LOCK = threading.RLock()  # serialize draft creation (idempotency under
 _DETAIL_SEM = threading.BoundedSemaphore(8)  # global cap on detail-page fetches across sources
 _LOCAL_BOARDS = {"myjobmag", "brightermonday", "jobwebkenya", "careerpoint", "jobsinkenya", "careers"}
 _DETAIL_CACHE_TTL = timedelta(hours=24)
+# Page-chrome signatures from older full-page detail enrichment; fresh clean
+# descriptions may replace these even when shorter.
+_JUNK_DESC_MARKERS = (
+    "myjobmag x employers", "brightermonday we have an app",
+    "jobs in kenya cover letter/cv about us", "arbeitnow is now in the uk",
+    "join remote ok", "jobs in kenya .co .ke jobs in kenya .co .ke",
+)
 
 def _cloud_mode():
     """Unattended cloud run (VPS/Docker/Render/GitHub Actions/headless):
@@ -19,13 +26,15 @@ def _cloud_mode():
     return os.environ.get("JOBPILOT_CLOUD", "").strip().lower() in ("1", "true", "yes")
 
 from . import cleanup, db, discovery, generator, llm, mailer, notify, places
-from .matching import KNOWN_SKILLS, _required_years, _years, score_job
+from .matching import (KNOWN_SKILLS, _required_years, _skill_present, _years,
+                       profile_covers_skill, score_job)
 
 def _cloud_requirements_met(job, res, profile):
     """Strict unattended-send gate for cloud mode: most stated requirements
     must demonstrably be met — no senior-titled roles, asked-for years within
-    the candidate's experience (+1 stretch), at least 60% of listed skills
-    covered, a target-role title match, and education met when demanded.
+    the candidate's experience (+1 stretch) or their own stated experience
+    limit, at least 60% of listed skills covered, a target-role title match,
+    and education met when demanded.
     Returns (met, reasons[]) — reasons feed the skipped counter/report."""
     import re as _re
     reasons = []
@@ -35,12 +44,17 @@ def _cloud_requirements_met(job, res, profile):
     text = ((job.get("title") or "") + " " + (job.get("description") or "") + " " + (job.get("requirements") or "")).lower()
     need = _required_years(text)
     have = _years((profile.get("experience", "") or "") + " " + (profile.get("summary", "") or "")) or 0
-    if need is not None and need > have + 1:
-        reasons.append(f"asks ~{need}+ years (you have ~{have})")
-    prof_skills = {s.strip().lower() for s in _re.split(r"[,;]", profile.get("skills", "") or "") if s.strip()}
-    job_skills = [s for s in KNOWN_SKILLS if s in text]
+    try:
+        _maxy = int(_re.sub(r"[^0-9]", "", str(profile.get("max_years_exp", "") or "")) or 0) or None
+    except Exception:
+        _maxy = None
+    allowed = max(have + 1, _maxy or 0)
+    if need is not None and need > allowed:
+        reasons.append(f"asks ~{need}+ years (you have ~{have}, limit {allowed})")
+    job_skills = [s for s in KNOWN_SKILLS if _skill_present(s, text)]
     if len(job_skills) >= 3:
-        cov = len([s for s in job_skills if s in prof_skills]) / len(job_skills)
+        covered = [s for s in job_skills if profile_covers_skill(s, profile)]
+        cov = len(covered) / len(job_skills)
         if cov < 0.6:
             reasons.append(f"skills coverage {cov:.0%} < 60%")
     comps = res.get("components") or {}
@@ -465,6 +479,7 @@ class Agent:
                             def _one(idx):
                                 j = batch[idx]
                                 return idx, _detail_enrich({"id": "", "url": j.get("url", ""),
+                                                            "source": j.get("source", ""),
                                                             "description": j.get("description", "")})
                             _pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="detail")
                             try:
@@ -745,11 +760,14 @@ _BOARD_DOMAINS = tuple(dict.fromkeys(
      "careerpointkenya.co.ke", "jobsinkenya.co.ke", "fuzu.com")))
 
 def _usable_board_email(email):
-    """Board service addresses (services@myjobmag.co.ke in page chrome) are NOT
-    the employer's application email — exclude the boards' own domains."""
+    """Employer-listed addresses only: reject board service addresses
+    (services@myjobmag.co.ke from page chrome) and malformed/stale extraction
+    artefacts ("Auditor@Accor.This") via the shared email validator."""
     if not email: return ""
-    dom = email.rsplit("@", 1)[-1].lower()
-    return "" if any(dom == d or dom.endswith("." + d) for d in _BOARD_DOMAINS) else email
+    cleaned = discovery._clean_email(email)
+    if not cleaned: return ""
+    dom = cleaned.rsplit("@", 1)[-1].lower()
+    return "" if any(dom == d or dom.endswith("." + d) for d in _BOARD_DOMAINS) else cleaned
 
 def _apply_section_email(text):
     """Prefer an email in the posting's apply/method section over page chrome
@@ -771,10 +789,12 @@ def _apply_section_email(text):
             start = i + len(marker)
     return ""
 
+_DETAIL_CACHE_V = 2  # bump invalidates caches built with older extraction
+
 def _detail_cache_get(url):
     if not url: return None
     try:
-        r = db.row("SELECT * FROM detail_cache WHERE url=?", (url,))
+        r = db.row("SELECT * FROM detail_cache WHERE url=? AND v=?", (url, _DETAIL_CACHE_V))
     except Exception:
         return None
     if not r or not r.get("fetched_at"):
@@ -792,11 +812,11 @@ def _detail_cache_get(url):
 def _detail_cache_put(url, email, closing, quote):
     if not url: return
     try:
-        db.execute("""INSERT INTO detail_cache(url,apply_email,closing_at,quote,fetched_at)
-                      VALUES(?,?,?,?,?) ON CONFLICT(url) DO UPDATE SET
+        db.execute("""INSERT INTO detail_cache(url,apply_email,closing_at,quote,fetched_at,v)
+                      VALUES(?,?,?,?,?,?) ON CONFLICT(url) DO UPDATE SET
                       apply_email=excluded.apply_email, closing_at=excluded.closing_at,
-                      quote=excluded.quote, fetched_at=excluded.fetched_at""",
-                   (url, email or "", closing or "", quote or "", db.now_iso()))
+                      quote=excluded.quote, fetched_at=excluded.fetched_at, v=excluded.v""",
+                   (url, email or "", closing or "", quote or "", db.now_iso(), _DETAIL_CACHE_V))
     except Exception:
         pass
 
@@ -820,6 +840,11 @@ def _detail_enrich(job, force=False):
             return em, (cached.get("closing_at") or "")[:10], discovery.find_subject_quote(d), d, False
     if not url:
         return "", "", "", desc, False
+    src = (job.get("source") or "").strip()
+    if src in ("Remotive", "RemoteOK", "Arbeitnow", "CareerPoint Kenya"):
+        # Public API/feed sources already deliver the full posting body; a
+        # detail-page fetch would only add page chrome and false emails.
+        return "", discovery.find_deadline(desc), discovery.find_subject_quote(desc), desc, False
     if not jid and not force:
         c = _detail_cache_get(url)
         if c is not None:
@@ -830,22 +855,23 @@ def _detail_enrich(job, force=False):
             raw = discovery._fetch_html_browser(url, timeout=15)
     except Exception:
         return "", "", "", "", False
-    text = discovery.strip_html(raw)
-    email = (_apply_section_email(text) or
-             _usable_board_email(discovery.extract_apply_email_from_html(raw)) or
-             _usable_board_email(discovery.find_apply_email(text)))
-    closing = discovery.find_deadline(text)
-    quote = discovery.find_subject_quote(text)
+    text = discovery.extract_detail_text(raw, src, url)
+    full_text = discovery.strip_html(raw) if text != discovery.strip_html(raw) else text
+    email = _usable_board_email(_apply_section_email(text) or discovery.find_apply_email(text))
+    closing = discovery.find_deadline(text) or discovery.find_deadline(full_text)
+    quote = discovery.find_subject_quote(text) or discovery.find_subject_quote(full_text)
     fuller = text[:12000]
     if jid:
+        _polluted = any(m in (desc or "").lower() for m in _JUNK_DESC_MARKERS)
+        _set_desc = bool(fuller) and (len(fuller) > len(desc) or _polluted)
         try:
             db.execute("""UPDATE jobs SET
                 apply_email = CASE WHEN ? <> '' THEN ? ELSE apply_email END,
                 closing_at = CASE WHEN ? <> '' THEN ? ELSE closing_at END,
-                description = CASE WHEN length(?) > length(description) THEN ? ELSE description END,
+                description = CASE WHEN ? THEN ? ELSE description END,
                 enriched_at = ?, last_verified = ?
                 WHERE id = ?""",
-                (email, email, closing, closing, fuller, fuller, db.now_iso(), db.now_iso(), jid))
+                (email, email, closing, closing, _set_desc, fuller, db.now_iso(), db.now_iso(), jid))
         except Exception:
             pass
     else:

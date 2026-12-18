@@ -1138,6 +1138,37 @@ assert _okjob_row
 _met_ok, _reasons_ok = _agent_mod._cloud_requirements_met(_okjob_row, score_job(db.get_profile(), _okjob_row), db.get_profile())
 assert _met_ok, _reasons_ok
 
+# Skills matching is word-boundary based + accounting-aware: "hr" inside
+# "through" and "aws" inside "laws" are not skills, and an accounts-payable /
+# reconciliations profile covers "accounting" without needing that exact word.
+from jobpilot.matching import _skill_present as _skp, profile_covers_skill as _pcs
+assert not _skp("hr", "through the other share there")
+assert not _skp("aws", "labour laws and draws")
+assert _skp("reconciliation", "bank reconciliations required")
+assert _pcs("accounting", {"skills": "Accounts Payable, Reconciliations, VAT, PAYE"})
+assert not _pcs("accounting", {"skills": "Python, JavaScript, AWS"})
+# The unattended gate honours the profile's own stated experience limit.
+_cap_job = {"title": "Accountant", "company": "CapCo",
+            "description": "Accountant required. Excel, QuickBooks, accounting, 3 years experience, salary $6,000. Nairobi.",
+            "requirements": "", "location": "Nairobi, Kenya", "arrangement": "On-site", "salary": "$6,000",
+            "apply_email": "hr@capco.co.ke", "source": "ProbeCloud", "published_at": ""}
+_cap_prof = dict(db.get_profile(), max_years_exp="3",
+                 experience="Accounts Assistant Feb-Jun 2025", summary="")
+_met_cap, _r_cap = _agent_mod._cloud_requirements_met(_cap_job, score_job(_cap_prof, _cap_job), _cap_prof)
+assert _met_cap, _r_cap
+# Board boilerplate inside the posting container is stripped from detail bodies.
+_detail_html = ("<li id='printable' class='job-description'><p>Never pay for any notarisation, certificate or "
+                "assessment as part of any recruitment process. When in doubt, contact us</p>"
+                "<p>Accountant role with Excel and QuickBooks. Send CV to jobs@acme.co.ke.</p>"
+                "<p>Build your CV for free. Download in different templates.</p></li>")
+_det_txt = _disc.extract_detail_text(_detail_html, "MyJobMag", "https://www.myjobmag.co.ke/job/x")
+assert "notarisation" not in _det_txt.lower() and "build your cv" not in _det_txt.lower(), _det_txt
+assert "Accountant role" in _det_txt and "jobs@acme.co.ke" in _det_txt, _det_txt
+# Stale/fake extracted addresses are never usable recipients.
+assert not _agent_mod._usable_board_email("Auditor@Accor.This")
+assert not _agent_mod._usable_board_email("services@myjobmag.co.ke")
+assert _agent_mod._usable_board_email("jobs@peoplelink.co.ke") == "jobs@peoplelink.co.ke"
+
 # Cloud report scope + listed-email-only sending
 assert _capp_row.get("origin") == "cloud", _capp_row  # prepared during the cloud scan above
 _ljid, _lnew = db.upsert_job({"title": "Accountant", "company": "LocalOnlyCo", "url": "https://probe.example/local-only",

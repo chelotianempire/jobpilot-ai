@@ -60,5 +60,7 @@ Live at: **https://jobpilot-command.quickserviceslqs.workers.dev**
 ## What this page does not edit
 
 Profile facts, SMTP/IMAP credentials, sources and the daily-report time live in
-the encrypted cloud data bundle. Change those in the JobPilot desktop app,
-then double-click **Seed Cloud Data.bat** to publish them to the cloud.
+the encrypted cloud data bundle. Change those in the JobPilot desktop app; while
+the GitHub cloud schedule is active the desktop app auto-syncs them (encrypted)
+both ways and pauses safely on conflict. **Seed Cloud Data.bat** remains the
+manual fallback.

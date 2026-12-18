@@ -127,6 +127,7 @@ def init_schema(c):
     CREATE TABLE IF NOT EXISTS detail_cache(url TEXT PRIMARY KEY, apply_email TEXT DEFAULT '',
       closing_at TEXT DEFAULT '', quote TEXT DEFAULT '', fetched_at TEXT,
       v INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS hunt_state(k TEXT PRIMARY KEY, v TEXT);
     """)
     c.execute("INSERT OR IGNORE INTO profile(id,updated_at) VALUES(1,?)", (now_iso(),))
     # migrations for DBs created before these columns existed
@@ -159,21 +160,28 @@ def _migrate_sources(c):
     newer Kenyan boards without overwriting a genuinely customised list."""
     try:
         r = c.execute("SELECT v FROM settings WHERE k='sources'").fetchone()
-        if not r or not r[0]:
+        cur = [x.strip().lower() for x in str(r[0]).split(",") if x.strip()] if r and r[0] else []
+        if not cur:
             return
-        cur = [x.strip().lower() for x in str(r[0]).split(",") if x.strip()]
         cur_set = set(cur)
         if cur_set == _OLD_DEFAULT_SOURCES:
-            new = list(DEFAULT_SETTINGS["sources"].split(","))
-            c.execute("UPDATE settings SET v=? WHERE k='sources'", (",".join(new),))
+            cur = list(DEFAULT_SETTINGS["sources"].split(","))
         elif {"myjobmag", "brightermonday", "jobwebkenya", "careers"} <= cur_set and "careerpoint" not in cur_set:
             # Keep the user's other choices, just add the two new email-rich local boards.
             cur.extend(["careerpoint", "jobsinkenya"])
-            seen = []
-            for x in cur:
-                if x not in seen:
-                    seen.append(x)
-            c.execute("UPDATE settings SET v=? WHERE k='sources'", (",".join(seen),))
+        marker = c.execute("SELECT v FROM settings WHERE k='sources_version'").fetchone()
+        if not marker:
+            if any(x in cur for x in ("myjobmag", "brightermonday", "jobwebkenya",
+                                      "careerpoint", "jobsinkenya")):
+                for extra in ("corporate_staffing", "ajiraplex"):
+                    if extra not in cur:
+                        cur.append(extra)
+            c.execute("INSERT OR REPLACE INTO settings(k,v) VALUES('sources_version','2')")
+        seen = []
+        for x in cur:
+            if x not in seen:
+                seen.append(x)
+        c.execute("UPDATE settings SET v=? WHERE k='sources'", (",".join(seen),))
     except Exception:
         pass
 
@@ -198,7 +206,7 @@ def execute(sql, args=()):
 # settings -----------------------------------------------------------------
 DEFAULT_SETTINGS = {
     "agent_enabled": "false", "agent_interval": "300", "automation_mode": "hybrid",
-    "match_threshold": "70", "sources": "remotive,remoteok,arbeitnow,myjobmag,brightermonday,jobwebkenya,careerpoint,jobsinkenya,careers",
+    "match_threshold": "70", "sources": "remotive,remoteok,arbeitnow,myjobmag,brightermonday,jobwebkenya,careerpoint,jobsinkenya,careers,corporate_staffing,ajiraplex",
     "career_pages": "", "report_email": "", "daily_report_time": "18:00",
     "last_report_date": "", "cloud_report_enabled": "true",
     "smtp_host": "", "smtp_port": "587", "smtp_user": "", "smtp_pass": "", "smtp_from": "",
@@ -225,11 +233,14 @@ DEFAULT_SETTINGS = {
     # local installer override, and the last version that ran (upgrade proof).
     "update_manifest_url": "https://api.github.com/repos/chelotianempire/jobpilot-ai/releases/latest",
     "update_local_installer": "", "app_version_seen": "",
-    "auto_update_mode": "notify",
+    "auto_update_mode": "install",
     # Cloud Hub GitHub controls (dispatch/schedule/cron + bundle push remote).
     # github_token is optional when the gh CLI is already signed in on this PC;
     # stored encrypted (credstore) when set.
     "github_repo": "chelotianempire/jobpilot-ai", "github_token": "",
+    # Automatic cloud sync (Cloud Hub): while the GitHub cloud schedule is
+    # active, auto-pull newer bundles + safely auto-seed local edits.
+    "auto_cloud_sync": "true",
 }
 def get_settings():
     s = dict(DEFAULT_SETTINGS)
@@ -380,10 +391,12 @@ def _upsert_job_impl(job):
           description=CASE WHEN ? THEN ? ELSE description END,
           requirements=?,location=?,arrangement=?,salary=?,
           apply_email=CASE WHEN ?<>'' THEN ? ELSE apply_email END,
+          closing_at=CASE WHEN ?<>'' THEN ? ELSE closing_at END,
           source=?,published_at=?,last_verified=? WHERE id=?""",
           (job.get("title",""), job.get("company",""), _take_desc, _nd,
            job.get("requirements","")[:4000], job.get("location",""), job.get("arrangement",""),
            job.get("salary",""), job.get("apply_email",""), job.get("apply_email",""),
+           (job.get("closing_at","") or "")[:10], (job.get("closing_at","") or "")[:10],
            job.get("source",""), job.get("published_at",""), ts, ex["id"]))
         return ex["id"], False
     # Cross-site duplicate check (same listing, different board/URL).
@@ -405,18 +418,19 @@ def _upsert_job_impl(job):
             return old["id"], False
     jid = new_id()
     execute("""INSERT INTO jobs(id,title,company,description,requirements,location,arrangement,
-      salary,url,apply_email,source,published_at,discovered_at,last_verified,dedupe_key,status,fingerprint)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'discovered',?)""",
-      (jid, job.get("title",""), job.get("company",""), job.get("description","")[:12000],
+      salary,url,apply_email,source,published_at,closing_at,discovered_at,last_verified,dedupe_key,status,fingerprint)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'discovered',?)""",
+      (jid, job.get("title",""), job.get("company",""), (job.get("description","") or "")[:12000],
        job.get("requirements","")[:4000], job.get("location",""), job.get("arrangement",""),
        job.get("salary",""), job.get("url",""), job.get("apply_email",""), job.get("source",""),
-       job.get("published_at",""), ts, ts, key, job_fingerprint(job)))
+       job.get("published_at",""), (job.get("closing_at","") or "")[:10], ts, ts, key,
+       job_fingerprint(job)))
     return jid, True
 
 def reset_all():
     c = connect()
     with _lock:
-        for t in ["documents","matches","applications","app_events","handoffs","messages","activity","agent_runs","jobs","detail_cache"]:
+        for t in ["documents","matches","applications","app_events","handoffs","messages","activity","agent_runs","jobs","detail_cache","hunt_state"]:
             c.execute(f"DELETE FROM {t}")
         c.execute("DELETE FROM profile WHERE id=1")
         c.execute("INSERT INTO profile(id,updated_at) VALUES(1,?)", (now_iso(),))

@@ -40,11 +40,12 @@ python-docx if installed and degrades gracefully if not.
    with no stated place are never excluded on scope alone.
 3. **Find jobs** - the agent fetches live openings from Remotive, RemoteOK,
    Arbeitnow and Kenyan boards (MyJobMag, BrighterMonday, JobWebKenya,
-   CareerPoint Kenya, Jobs in Kenya) plus direct company career pages (no API
-   key), de-duplicates them and scores each one
-   (skills 25 · experience 20 · education 15 · role 15 · location 10 ·
-   salary 10 · other 5) with written reasons and hard-constraint checks.
-   The first scan runs automatically on first launch.
+   CareerPoint Kenya, Jobs in Kenya, Corporate Staffing, Ajiraplex) plus
+   direct company career pages (no API key), de-duplicates them and scores
+   each one (skills 25 · experience 20 · education 15 · role 15 · location
+   10 · salary 10 · other 5) with written reasons and hard-constraint checks.
+   Each run rotates profile-driven title searches and recent postings (last
+   14 days or open deadline). The first scan runs automatically on first launch.
 4. **Start agent** (top bar) — from then on it scans in the background
    (default every 5 minutes). Strong eligible matches are auto-prepared in
    Hybrid mode; lower scores wait for your approval.
@@ -233,7 +234,7 @@ Ways to run it away from this machine:
 | **VPS + Docker** (Hetzner, Oracle Free ARM, …) | Live app 24/7 at your URL | Cheapest real option; `docker compose up -d` |
 | **Render** (`render.yaml` blueprint) from GitHub | Live app, managed | Connect repo in Render; persistent disk needs a paid instance |
 | **Railway / Fly.io** from GitHub | Live app, managed | Attach the `data/` volume; set a password first |
-| **GitHub Actions** (`.github/workflows/jobpilot-agent.yml`) | Headless agent every 30 min, no live UI | **The scheduled cloud run.** Seed once with `Seed Cloud Data.bat` (below), then your PC can stay off. Works on a public repo — data travels encrypted |
+| **GitHub Actions** (`.github/workflows/jobpilot-agent.yml`) | Headless agent every 30 min, no live UI | **The scheduled cloud run.** Seed once with `Seed Cloud Data.bat`, then the desktop auto-syncs; your PC can stay off. Works on a public repo — data travels encrypted |
 | **Cloudflare Tunnel** (`start-cloudflare-tunnel.bat`) | Secure public URL to this machine/VPS, no open ports | Free; needs `cloudflared`. Quick tunnels give a temporary `*.trycloudflare.com` URL; Named Tunnels give a stable one. Set a password first! |
 | GitHub Pages / Cloudflare Pages | — | Static hosting only: cannot run this Python + SQLite server |
 | Cloudflare Workers / D1 | — | Would need a JS rewrite (Workers has no filesystem/Python server); possible future port, not included |
@@ -249,27 +250,34 @@ lives in the `JOBPILOT_DATA_KEY` GitHub Actions secret and locally in
 `data\cloud-data.key` (git-ignored; back it up — losing both means re-seeding
 with a fresh key).
 
-1. **Seed (once, and after any profile/email change):** double-click
-   **`Seed Cloud Data.bat`** — it packs a consistent SQLite snapshot of
-   `data\` (safe even while the app is running), sets the secret via `gh`,
+1. **Seed once:** double-click **`Seed Cloud Data.bat`** (or use Cloud Hub
+   → Sync cloud ← PC) — it packs a consistent SQLite snapshot of `data/`
+   (safe even while the app is running), sets the secret via `gh`,
    force-pushes the bundle, and dispatches a first cloud run. Needs `gh`
    (logged in) + git.
 2. **Every scheduled run:** restores the bundle → scans/sends/reports →
    saves the updated bundle back. The **Cloud Hub** page (nav → Cloud Hub)
-   shows the schedule, readiness (SMTP/AI), last scan and commands.
-3. **Your PC can be off afterwards.** Local mode is unaffected; the local app
-   remains the place to change settings — just re-run the seed bat afterwards
-   (the cloud never sees unsynced changes).
-4. **As the permanent €0 setup (no VPS):** keep the local agent **paused**
-   (the scheduled runs are the only executor — `Sync PC from Cloud.bat` /
-   `tools/local_pull.py` enforces this). Editing discipline: quit the app →
-   sync PC from cloud (pulls the runs' latest sent/replies state, with a
-   backup) → make your settings/profile changes in the app → quit → re-seed.
-   Never seed a stale local copy over newer cloud progress, and never let
-   the local agent scan/send while scheduled runs are active.
-4. No secret/branch yet? The run starts with an empty database and warns in
-   the log — it never overwrites a good bundle with an empty one (a decrypt
-   failure aborts the save-back).
+   shows the schedule, readiness (SMTP/AI), auto-sync state, last scan and
+   commands.
+3. **Automatic sync after seeding:** while the GitHub cloud schedule is
+   ACTIVE, this PC auto-syncs with the encrypted bundle every ~2 minutes.
+   It pulls newer cloud-run progress (backup first), publishes local edits
+   after a short debounce, and pauses on conflict instead of overwriting
+   either side. Toggle it in Settings → Automation → Automatic cloud sync.
+   The `.bat` sync tools remain manual fallbacks.
+4. **Strict local/cloud mutual exclusion:** the desktop publishes a short
+   lease to the `jobpilot-state` branch (240s TTL, heartbeated while it is
+   active); the workflow `guard` job skips a scheduled run while that lease
+   is live. In the other direction, local scans and cloud dispatch refuse
+   while a cloud run is queued/running, and dispatching a cloud run pauses
+   the local agent first. Neither executor starts while the other is active.
+5. **Self-update is automatic by default:** the app checks every 30 minutes
+   and silently installs newer releases (data kept). A clean git checkout
+   fast-forwards `origin/main` and restarts itself; local uncommitted
+   changes are never overwritten.
+6. **No secret/branch yet?** The run starts with an empty database and
+   warns in the log — it never overwrites a good bundle with an empty one (a
+   decrypt failure aborts the save-back).
 
 **Online command hub (Cloudflare):**
 https://jobpilot-command.quickserviceslqs.workers.dev (source in
@@ -357,7 +365,7 @@ pyinstaller --onefile --windowed --name JobPilotAI --add-data "static;static" ma
 is the recommended path — same app, faster startup, no unpacking delay.)
 
 **Windows installer (Inno Setup):** `installer\JobPilotAI.iss` builds
-`release\JobPilotAI-v1.1.14-Setup.exe` (per-user install, Start Menu +
+`release\JobPilotAI-v1.1.16-Setup.exe` (per-user install, Start Menu +
 optional desktop shortcuts, brand icon from `installer\jobpilot.ico`):
 ```powershell
 & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\JobPilotAI.iss
@@ -372,9 +380,10 @@ reopens the upgraded app, which confirms **“Upgrade successful ✓
 that introduced this module is manual: run the new Setup.exe once — it
 upgrades in place.)
 **Automatic updates:** Settings → App updates → *Automatic updates* —
-*Notify* (default: check on startup + daily and tell you), *Download*
-(also fetch the installer in the background), or *Install* (silent
-install + restart, data kept). For online detection, publish each
+*Install* (default: silent install + restart, data kept; a clean source
+checkout fast-forwards `origin/main` and restarts), *Download* (also fetch
+the installer in the background), or *Notify* (check every 30 minutes and
+tell you). For online detection, publish each
 release somewhere reachable and set the manifest URL once (GitHub
 latest-release API URL, or JSON `{"version","installer_url","notes"}`
 on any HTTPS host) and upload the new `JobPilotAI-vX.Y.Z-Setup.exe`
@@ -383,10 +392,10 @@ there per release. Silent installs work best with a code-signed build.
 **This project's releases:** https://github.com/chelotianempire/jobpilot-ai/releases —
 set the manifest URL to
 `https://api.github.com/repos/chelotianempire/jobpilot-ai/releases/latest`
-(Settings → App updates). With *Notify*, JobPilot checks on startup and daily,
-announces “update available”, and the in-app **Upgrade now** flow downloads
-the Setup.exe from the release, installs it in place (data untouched) and
-confirms “Upgrade successful ✓”.
+(Settings → App updates). JobPilot checks every 30 minutes in the background,
+announces “update available”, and in *Install* mode (the default) downloads,
+installs in place and restarts automatically with an “Upgrade successful ✓”
+confirmation (data untouched).
 
 The build is **unsigned** until you sign it with your own code-signing
 certificate (signing cannot be done without one): `installer\sign-exe.ps1`

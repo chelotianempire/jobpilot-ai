@@ -363,10 +363,24 @@ class Handler(BaseHTTPRequestHandler):
         # preflight, which this server never approves — blocks localhost CSRF.
         return self.headers.get("X-JobPilot") == "1"
 
+    def _mark_data_dirty(self, path):
+        """Local UI edits feed the automatic cloud-bundle sync. Cloud control
+        and auth/session routes don't change synced data."""
+        if not path.startswith("/api/"):
+            return
+        if (path.startswith("/api/cloud/")
+                or path in ("/api/login", "/api/unlock", "/api/logout", "/api/online")):
+            return
+        try:
+            cloudsync_mod.mark_local_dirty(f"{self.command} {path}")
+        except Exception:
+            pass
+
     def do_POST(self):
         u = urlparse(self.path); path = u.path.rstrip("/") or "/"
         if not self._gate(path, "POST"): return self._err("locked — sign in required", 401)
         if not self._csrf_ok(): return self._err("forbidden — missing X-JobPilot header", 403)
+        self._mark_data_dirty(path)
         try: self._post(path, self._body())
         except BrokenPipeError: pass
         except Exception as e: self._err(f"{type(e).__name__}: {e}", 500)
@@ -375,6 +389,7 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path); path = u.path.rstrip("/") or "/"
         if not self._gate(path, "PUT"): return self._err("locked — sign in required", 401)
         if not self._csrf_ok(): return self._err("forbidden — missing X-JobPilot header", 403)
+        self._mark_data_dirty(path)
         try: self._put(path, self._body())
         except Exception as e: self._err(f"{type(e).__name__}: {e}", 500)
 
@@ -382,6 +397,7 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path); path = u.path.rstrip("/") or "/"
         if not self._gate(path, "DELETE"): return self._err("locked — sign in required", 401)
         if not self._csrf_ok(): return self._err("forbidden — missing X-JobPilot header", 403)
+        self._mark_data_dirty(path)
         try: self._delete(path)
         except Exception as e: self._err(f"{type(e).__name__}: {e}", 500)
 
@@ -461,10 +477,13 @@ class Handler(BaseHTTPRequestHandler):
                 "sources": _s.get("sources") or "",
                 "tunnel": cf_mod.status(),
                 "version": _pub_settings(_s).get("app_version", ""),
-                "auto_update_mode": _s.get("auto_update_mode") or "notify",
+                "auto_update_mode": _s.get("auto_update_mode") or "install",
                 "manifest_url": _s.get("update_manifest_url") or "",
                 "smtp_ready": mailer.smtp_ready(_s), "ai_configured": llm.configured(_s),
                 "cloud_run": cloudsync_mod.cloud_run_status(),
+                "auto_sync": {"enabled": cloudsync_mod.auto_sync_enabled(_s),
+                              "state": cloudsync_mod.sync_state_summary()},
+                "local_lock": cloudsync_mod.local_executor_state(),
             })
         if path == "/api/cloud/status":
             return self._ok(cf_mod.status())
@@ -594,11 +613,20 @@ class Handler(BaseHTTPRequestHandler):
                                    "match_threshold": s.get("match_threshold",70)})
             return self._ok(_pub_settings(s))
         if path == "/api/agent/start":
-            AGENT.set_enabled(True); AGENT.scan_async("started")
+            try:
+                AGENT.set_enabled(True)
+            except RuntimeError as e:
+                return self._err(str(e)[:600], 409)
             return self._ok({"enabled": True})
         if path == "/api/agent/pause":
             AGENT.set_enabled(False); return self._ok({"enabled": False})
         if path == "/api/agent/scan-now":
+            try:
+                _blocked = cloudsync_mod.local_scan_block_reason()
+            except Exception:
+                _blocked = ""
+            if _blocked:
+                return self._err(_blocked[:600], 409)
             AGENT.scan_async("manual scan now"); return self._ok({"scanning": True})
         if path == "/api/agent/rediscover":
             _rr = AGENT.rediscover()
@@ -955,15 +983,13 @@ class Handler(BaseHTTPRequestHandler):
                 elif path == "/api/cloud/gh/dispatch":
                     _r = cloudsync_mod.dispatch_run()
                     db.log_activity("cloud", "Cloud scan dispatched (GitHub Actions)", "One headless cloud run triggered from Cloud Hub")
-                    if AGENT.enabled():  # mutual exclusion: cloud runs → local agent pauses
-                        AGENT.set_enabled(False)
+                    if _r.get("local_paused"):
                         _r["local_agent_paused"] = True
                 elif path == "/api/cloud/gh/schedule":
                     _want = bool((body or {}).get("enabled"))
                     _r = cloudsync_mod.set_schedule_enabled(_want)
                     db.log_activity("cloud", f"Cloud schedule {'resumed' if _r.get('enabled') else 'paused'} (GitHub Actions)", "")
-                    if _want and AGENT.enabled():  # mutual exclusion: cloud active → local agent pauses
-                        AGENT.set_enabled(False)
+                    if _r.get("local_paused"):
                         _r["local_agent_paused"] = True
                 else:
                     _r = cloudsync_mod.set_cron((body or {}).get("cron", ""))
@@ -1105,16 +1131,23 @@ def serve(host="127.0.0.1", port=8765):
     db.connect()
     try: updater.note_version_change()  # "Upgrade successful ✓" run after an in-app/manual upgrade
     except Exception: pass
-    # Mutual exclusion at startup (desktop runs): if the GitHub cloud
-    # schedule is active, the cloud is the executor — keep the local agent
-    # paused so the two can never send duplicates from diverged copies.
+    # Mutual exclusion at startup (desktop runs): check the cloud FRESHLY
+    # (schedule + queued/running workflow runs). If the cloud executor is
+    # active, keep the local agent paused so the two can never send duplicates
+    # from diverged copies. Otherwise publish this PC's lease/heartbeat.
     try:
-        if not account_mod.server_exposed() and cloudsync_mod.guard_enabled() and db.get_settings().get("agent_enabled") == "true":
-            if cloudsync_mod.schedule_state(timeout=15) == "active":
-                db.set_settings({"agent_enabled": "false"})
-                cloudsync_mod.note_schedule_state("active")
-                db.log_activity("cloud", "Local agent auto-paused (cloud schedule active)",
-                                "GitHub Actions is the running executor — pause the cloud schedule in Cloud Hub to run locally instead.")
+        if not account_mod.server_exposed() and cloudsync_mod.guard_enabled():
+            _local_on = db.get_settings().get("agent_enabled") == "true"
+            _wf = cloudsync_mod.workflow_run_state(timeout=15)
+            if _wf.get("reachable"):
+                if _wf.get("active") and _local_on:
+                    db.set_settings({"agent_enabled": "false"})
+                    db.log_activity("cloud", "Local agent auto-paused (cloud executor active)",
+                                    _wf.get("reason") or "GitHub Actions is queueing/running - pause the cloud schedule in Cloud Hub to run locally instead.")
+                    _local_on = False
+            cloudsync_mod.publish_local_executor_state(_local_on, False, force=True, timeout=10)
+            cloudsync_mod.start_local_lock_heartbeat()
+        cloudsync_mod.start_auto_sync()
     except Exception:
         pass
     AGENT.start_thread()
@@ -1122,6 +1155,10 @@ def serve(host="127.0.0.1", port=8765):
     srv = ThreadingHTTPServer((host, port), Handler)
     srv.daemon_threads = True
     def _auto_shutdown():
+        try: cloudsync_mod.stop_auto_sync()
+        except Exception: pass
+        try: cloudsync_mod.stop_local_lock_heartbeat(publish_inactive=True)
+        except Exception: pass
         try: AGENT.request_stop()
         except Exception: pass
         try: srv.shutdown()

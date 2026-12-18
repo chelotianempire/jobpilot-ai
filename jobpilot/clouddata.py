@@ -12,7 +12,7 @@ from pathlib import Path
 
 BRANCH = "cloud-data"
 KEY_ENV = "JOBPILOT_DATA_KEY"
-EXCLUDE_NAMES = {"jobpilot.lock", "cloud-data.key", "data.enc", ".cloud-sync-ok"}
+EXCLUDE_NAMES = {"jobpilot.lock", "cloud-data.key", "data.enc", ".cloud-sync-ok", "cloud-sync-state.json"}
 EXCLUDE_SUFFIXES = (".log", "-wal", "-shm")
 
 
@@ -185,6 +185,13 @@ def pull_bundle(data_dir, key, repo_cwd=None, remote_url=None):
         show = _run(["git", "show", "FETCH_HEAD:data.enc"], binary=True, cwd=str(repo_cwd))
         if show.returncode != 0 or not show.stdout:
             return "fresh", {}
+        meta = {}
+        try:
+            mres = _run(["git", "show", "FETCH_HEAD:meta.json"], cwd=str(repo_cwd))
+            if mres.returncode == 0 and mres.stdout.strip():
+                meta = json.loads(mres.stdout)
+        except Exception:
+            meta = {}
         tmp = Path(tempfile.mktemp(suffix=".enc"))
         tmp.write_bytes(show.stdout)
         try:
@@ -194,6 +201,7 @@ def pull_bundle(data_dir, key, repo_cwd=None, remote_url=None):
         finally:
             try: tmp.unlink(missing_ok=True)
             except Exception: pass
+        info["meta"] = meta
         return "restored", info
     if remote_url:
         work = Path(tempfile.mkdtemp(prefix="cloud-data-clone-"))
@@ -204,10 +212,18 @@ def pull_bundle(data_dir, key, repo_cwd=None, remote_url=None):
             enc = work / "repo" / "data.enc"
             if not enc.is_file():
                 return "fresh", {}
+            meta = {}
+            try:
+                mp = work / "repo" / "meta.json"
+                if mp.is_file():
+                    meta = json.loads(mp.read_text(encoding="utf-8"))
+            except Exception:
+                meta = {}
             try:
                 info = unpack(enc, data_dir, key)
             except Exception as e:
                 raise RuntimeError(f"decrypting cloud data failed ({type(e).__name__}) — refusing to sync") from e
+            info["meta"] = meta
             return "restored", info
         finally:
             shutil.rmtree(work, ignore_errors=True)

@@ -822,7 +822,7 @@ async function loadCloudHub(){
   if(csSched) csSched.innerHTML = `
     <div class="checkitem"><span class="ok">●</span><span>Scheduled scans: <b>${esc(every)}</b> (GitHub Actions cloud runs: every 30 min) — agent ${a.enabled ? "enabled" : "paused"}${a.scanning ? ", scanning now" : ""}${a.next_scan_at ? ` · next local scan ${fmtAt(a.next_scan_at)}` : ""}</span></div>
     <div class="checkitem"><span class="ok">●</span><span>Daily cloud report at <b>${esc(sch.daily_report_time || "18:00")}</b> (Africa/Nairobi on GitHub runners) — ${sch.report_enabled ? "enabled" : "disabled"}${sch.last_report_date ? ` · last sent ${esc(sch.last_report_date)}` : ""} to <b>${esc(sch.report_email || "not set (falls back to your From address)")}</b></span></div>
-    <div class="checkitem"><span class="${h.smtp_ready ? "ok" : ""}">●</span><span>Email sending: <b>${h.smtp_ready ? "configured — cloud runs can auto-send eligible matches" : "NOT configured — cloud scans prepare but cannot send until SMTP is set in Settings and re-seeded (Seed Cloud Data.bat)"}</b></span></div>
+    <div class="checkitem"><span class="${h.smtp_ready ? "ok" : ""}">●</span><span>Email sending: <b>${h.smtp_ready ? "configured — cloud runs can auto-send eligible matches" : "NOT configured — cloud scans prepare but cannot send until SMTP is set in Settings (auto-synced while the cloud schedule is active)"}</b></span></div>
     <div class="checkitem"><span class="ok">●</span><span>Scope: <b>${esc((h.scope||{}).apply_scope || "all")}</b>${(h.scope||{}).home_country ? ` · home country ${esc(h.scope.home_country)}` : ""} · Sources: ${esc(h.sources || "defaults")}</span></div>`;
   const lr = a.last_run || {};
   const cl = $("#cloudLastRun");
@@ -830,7 +830,7 @@ async function loadCloudHub(){
   const wk = $("#cloudWorkers");
   if(wk) wk.innerHTML = (a.workers && a.workers.length) ? a.workers.map(w=>`<div class="checkitem"><span class="${w.status==="blocked"||String(w.status||"").startsWith("blocked") ? "" : "ok"}">●</span><span><b>${esc(w.name)}</b> — ${esc(w.task)}<br><span class="hint">${esc(w.engine)} · ${esc(w.status)}</span></span></div>`).join("") : '<p class="hint">No agent status available.</p>';
   const rd = $("#cloudReady");
-  if(rd) rd.innerHTML = `<span class="hint">AI configured: <b>${h.ai_configured ? "yes" : "no (local rules agents run instead)"}</b> · App version: ${esc(h.version || "—")} · Auto-updates: ${esc(h.auto_update_mode || "notify")}${h.manifest_url ? ` · manifest ${esc(h.manifest_url)}` : ""}</span>`;
+  if(rd) rd.innerHTML = `<span class="hint">AI configured: <b>${h.ai_configured ? "yes" : "no (local rules agents run instead)"}</b> · App version: ${esc(h.version || "-")} · Auto-updates: ${esc(h.auto_update_mode || "install")}${h.manifest_url ? ` · manifest ${esc(h.manifest_url)}` : ""}</span>`;
   const pb = $("#cloudPauseBtn");
   if(pb) pb.textContent = a.enabled ? "Pause agent (this PC)" : "Resume agent (this PC)";
   const rb = $("#cloudReportBtn");
@@ -858,8 +858,14 @@ async function loadCloudHub(){
   const gsEl = $("#cloudGhStatus");
   if(gsEl){ const b = gr.bundle || {}; const runs = (gr.last_runs || []).map(r =>
       `#${r.number} ${r.conclusion || r.status || ""} · ${r.event || ""} · ${r.created_at ? fmtAt(r.created_at) : ""}`).join("<br>");
+    const as = h.auto_sync || {}; const ast = as.state || {}; const lk = h.local_lock || {};
+    const asTxt = as.enabled
+      ? `ON${ast.dirty ? " · local edits pending sync" : ""}${ast.conflict ? " · CONFLICT paused — resolve before pushing" : ""}${ast.last_sync_at ? ` · last sync ${fmtAt(ast.last_sync_at)}` : ""}${ast.last_error ? ` · ${esc(ast.last_error)}` : ""}`
+      : "OFF (enable in Settings → Automation policy)";
     gsEl.innerHTML = `
     <div class="checkitem"><span class="${gr.schedule_state==="active" ? "ok" : ""}">●</span><span>GitHub schedule: <b>${esc(gr.schedule_state || "unknown")}</b> · cron <b>${esc(gr.cron || "—")}</b> · repo <b>${esc(gr.repo || "—")}</b>${gr.schedule_state==="active" ? ` — <b>cloud is the executor</b>; the local agent auto-pauses and local scans are skipped (no duplicates)` : ""}</span></div>
+    <div class="checkitem"><span class="${as.enabled && !ast.conflict ? "ok" : ""}">●</span><span>Automatic local ⇄ cloud sync: <b>${asTxt}</b></span></div>
+    <div class="checkitem"><span class="${lk.active ? "" : "ok"}">●</span><span>Local executor lease: <b>${lk.active ? "ACTIVE — cloud workflow skips scheduled runs until it expires" : "idle"}</b>${lk.last_write_at ? ` · last published ${fmtAt(lk.last_write_at)}` : ""}</span></div>
     <div class="checkitem"><span class="ok">●</span><span>Cloud bundle last updated: <b>${b.updated_at ? esc(fmtAt(b.updated_at)) : "unknown"}</b>${b.files ? ` · ${esc(b.files)} files` : ""}</span></div>
     ${runs ? `<div class="mt"><span class="hint">Recent cloud runs:</span><br><span class="hint">${runs}</span></div>` : ""}`; }
   const gout = msg => { const el = $("#cloudGhOut"); if(el) el.textContent = msg; };
@@ -995,6 +1001,7 @@ async function loadSettings(){
     const c = document.querySelector(`[name="agent_ai_${a}"]`); if(c) c.checked = s["agent_ai_"+a] !== "false";
   });
   const nc = document.querySelector('[name="notifications"]'); if(nc) nc.checked = s.notifications !== "false";
+  const acs = document.querySelector('[name="auto_cloud_sync"]'); if(acs) acs.checked = s.auto_cloud_sync !== "false";
   const cs = $("#cloudStatus");
   if(cs){ const d = state.dash||{}; if(d.cloud_ready){ cs.className="pill green"; cs.textContent="Cloud-ready (Docker)"; }
     else { cs.className="pill grey"; cs.textContent="Local only — Dockerfile included"; } }
@@ -1173,6 +1180,7 @@ async function saveSettingsForm(form){
   form.querySelectorAll('input[name^="agent_ai_"]').forEach(c=>{ body[c.name] = c.checked ? "true" : "false"; });
   if(form.dataset.group === "AI agents") body.ai_models_pool = JSON.stringify(collectAiPool());
   const nc = form.querySelector('[name="notifications"]'); if(nc) body.notifications = nc.checked ? "true" : "false";
+  const acs = form.querySelector('[name="auto_cloud_sync"]'); if(acs) body.auto_cloud_sync = acs.checked ? "true" : "false";
   const btn = form.querySelector('button[type="submit"]');
   const old = btn ? btn.innerHTML : "";
   if(btn){ btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Saving…'; }

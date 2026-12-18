@@ -3,6 +3,7 @@ import json, os, sys, tempfile
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 os.environ["JOBPILOT_NO_CLOUD_GUARD"] = "1"  # test scans must not obey this machine's real GitHub schedule state
+os.environ["JOBPILOT_NO_GIT_UPDATE"] = "1"   # keep updater tests hermetic (no real git ls-remote/fetch)
 
 # isolate DB in a temp dir by monkeypatching db paths before connect
 from jobpilot import db
@@ -632,7 +633,41 @@ try:
     assert _r["update_available"] and _calls["launch"] == [True], _calls  # silent install launched
 finally:
     _upd.check, _upd.download_installer, _upd.launch_installer = _orig_check, _orig_dl, _orig_launch
-assert db.get_settings()["auto_update_mode"] == "notify"  # safe default
+assert db.get_settings()["auto_update_mode"] == "install"  # automatic self-update on by default
+
+# source-checkout self-update: detect newer main commit, apply cleanly, refuse dirty,
+# 30-minute auto-check interval, and download_installer URL parsing helper.
+assert _upd.AUTO_CHECK_INTERVAL == 30 * 60
+assert hasattr(_upd.urllib, "parse") and _upd.urllib.parse.urlparse("https://x/y.exe").path == "/y.exe"
+_orig_git, _orig_srcroot = _upd._git, _upd.source_checkout_root
+_git_script = {"dirty": "", "head": "a" * 40, "remote": "b" * 40, "ver": "9.9.9"}
+_git_log = []
+def _fake_git(args, cwd, timeout=45):
+    _git_log.append(list(args))
+    if args[:2] == ["rev-parse", "HEAD"]: return 0, _git_script["head"], ""
+    if args[:2] == ["status", "--porcelain"]: return 0, _git_script["dirty"], ""
+    if args[:3] == ["ls-remote", "origin", "refs/heads/main"]: return 0, _git_script["remote"] + "\trefs/heads/main", ""
+    if args[:4] == ["fetch", "-q", "--no-tags", "origin"]: return 0, "", ""
+    if args[:2] == ["show", "FETCH_HEAD:jobpilot/__init__.py"]:
+        return 0, f'__version__ = "{_git_script["ver"]}"', ""
+    if args[:2] == ["pull", "--ff-only"]: return 0, "Fast-forward\n", ""
+    return 1, "", f"unexpected git args: {args}"
+try:
+    _upd._git = _fake_git
+    _upd.source_checkout_root = lambda: tmp
+    os.environ.pop("JOBPILOT_NO_GIT_UPDATE", None)
+    try:
+        _si = _upd._remote_source_version()
+    finally:
+        os.environ["JOBPILOT_NO_GIT_UPDATE"] = "1"
+    assert _si.get("git_update") and _si.get("latest") == "9.9.9" and _si.get("git_sha") == "b" * 12, _si
+    _ok, _detail = _upd.apply_git_update()
+    assert _ok and "updated" in _detail, (_ok, _detail)
+    _git_script["dirty"] = " M jobpilot/api.py"
+    _ok2, _detail2 = _upd.apply_git_update()
+    assert not _ok2 and "uncommitted" in _detail2, (_ok2, _detail2)
+finally:
+    _upd._git, _upd.source_checkout_root = _orig_git, _orig_srcroot
 
 # settings clearing via the API handler: sending "" must clear the clearable
 # host/path/URL fields (what the settings UI sends when an input is emptied),
@@ -1367,5 +1402,212 @@ assert _hub_data["last_action"]["mode"] == "scan" and _hub_data["stats"]["cloud_
 assert _hub_data["recent_applications"] and _hub_data["profile"]["full_name"] == "Jane Doe", _hub_data
 assert "smtp_pass" not in _hub_txt and "ai_api_key" not in _hub_txt
 assert "top-secret-pass" not in _hub_txt and "ocr-secret-key" not in _hub_txt and "keep-me" not in _hub_txt
+
+# --- New Kenyan sources, Cloudflare email decoding and hunt rotation ------
+def _cf_hex(email, key=0x5a):
+    return bytes([key] + [ord(c) ^ key for c in email]).hex()
+
+_cf_addr = "hr@jobwebprobe.co.ke"
+_cf_html = ('<html><body><p>Send your CV to the address below.</p>'
+            f'<a href="/cdn-cgi/l/email-protection" data-cfemail="{_cf_hex(_cf_addr)}">'
+            '[email&#160;protected]</a></body></html>')
+assert _disc.decode_cf_emails(_cf_html) == [_cf_addr], _disc.decode_cf_emails(_cf_html)
+assert _disc.extract_apply_email_from_html(_cf_html) == _cf_addr
+assert _disc.decode_cf_emails("<p>No obfuscated email here.</p>") == []
+
+_cstaff_xml = """<rss><channel>
+<item><title>Assistant Accountant I Job KAFU</title>
+<link>https://www.corporatestaffing.co.ke/assistant-accountant-kafu/</link>
+<pubDate>Thu, 17 Dec 2026 08:00:00 +0000</pubDate>
+<content:encoded><![CDATA[<p>KAFU seeks an Assistant Accountant. Send your CV to exterpost3@kafu.ac.ke. Deadline: 5 January 2027.</p>]]></content:encoded></item>
+<item><title>Accountant Job Probe Co</title>
+<link>https://www.corporatestaffing.co.ke/accountant-probe/</link>
+<pubDate>Fri, 18 Dec 2026 08:00:00 +0000</pubDate>
+<description><![CDATA[<p>Apply via https://portal.example/apply</p>]]></description></item>
+</channel></rss>"""
+_cstaff = _disc.parse_corporate_staffing_feed(_cstaff_xml)
+assert len(_cstaff) == 2, _cstaff
+assert _cstaff[0]["title"] == "Assistant Accountant I" and _cstaff[0]["company"] == "KAFU", _cstaff[0]
+assert _cstaff[0]["apply_email"] == "exterpost3@kafu.ac.ke" and _cstaff[0]["closing_at"] == "2027-01-05", _cstaff[0]
+assert _cstaff[0]["published_at"] == "2026-12-17" and _cstaff[0]["source"] == "Corporate Staffing", _cstaff[0]
+assert _cstaff[1]["apply_email"] == "" and _cstaff[1]["company"] == "Probe Co", _cstaff[1]
+
+_ap_items = [
+    {"id": "1", "title": "Treasury Accountant", "company": "Probe Bank",
+     "category": "Accounting & finance", "location": "Nairobi", "country": "KE",
+     "employmentType": "FULL_TIME", "summary": "",
+     "canonicalUrl": "https://www.ajiraplex.com/jobs/treasury-probe",
+     "publishedAt": "2026-12-17T07:00:00+00:00", "deadline": "2027-01-10T20:59:59+00:00"},
+    {"id": "2", "title": "Sales Executive", "company": "Probe Ltd",
+     "category": "Sales", "location": "Nairobi", "country": "KE",
+     "canonicalUrl": "https://www.ajiraplex.com/jobs/sales-probe",
+     "summary": "Send CV to jobs@salesprobe.co.ke. Deadline: 20 December 2026."},
+]
+_ap = _disc.parse_ajiraplex_json(_ap_items)
+assert len(_ap) == 2 and _ap[0]["title"] == "Treasury Accountant", _ap
+assert _ap[0]["location"] == "Nairobi" and _ap[0]["published_at"] == "2026-12-17", _ap[0]
+assert _ap[0]["closing_at"] == "2027-01-10" and _ap[0]["source"] == "Ajiraplex", _ap[0]
+assert _ap[1]["apply_email"] == "jobs@salesprobe.co.ke" and _ap[1]["closing_at"] == "2026-12-20", _ap[1]
+
+# Ajiraplex fetcher detail-enriches only profile-relevant listings.
+_orig_ajira_json, _orig_ajira_enrich = _disc._fetch_json, _disc._ajiraplex_enrich
+_disc._fetch_json = lambda url, timeout=20, headers=None: {"jobs": list(_ap_items)}
+_disc._ajiraplex_enrich = lambda job, timeout=15: (
+    {**job, "apply_email": "hr@treasuryprobe.co.ke"} if "treasury-probe" in job["url"] else job)
+try:
+    _ap_fetched = _disc.fetch_ajiraplex()
+finally:
+    _disc._fetch_json, _disc._ajiraplex_enrich = _orig_ajira_json, _orig_ajira_enrich
+assert [j["title"] for j in _ap_fetched] == ["Treasury Accountant"], _ap_fetched
+assert _ap_fetched[0]["apply_email"] == "hr@treasuryprobe.co.ke", _ap_fetched
+
+# MyJobMag pulls the fresh XML feed in addition to rotated title pages.
+_mj_xml = """<rss><channel><item><title>Credit Officer at Probe Microfinance</title>
+<link>https://www.myjobmag.co.ke/job/credit-officer-probe</link>
+<pubDate>Thu, 17 Dec 2026 08:00:00 +0000</pubDate>
+<description><![CDATA[<p>Credit analysis role. Send CV to hr@probemicro.co.ke.</p>]]></description>
+</item></channel></rss>"""
+_orig_mj_fetch2 = _disc._fetch_html
+_disc._fetch_html = lambda url, timeout=20: (
+    _mj_xml if url.endswith("jobsxml.xml") else
+    (_mj_html if "jobs-by-title/accountant" in url else (_ for _ in ()).throw(OSError("blocked"))))
+try:
+    _mj_feed_jobs = _disc.fetch_myjobmag()
+finally:
+    _disc._fetch_html = _orig_mj_fetch2
+assert any(j["url"].endswith("credit-officer-probe") and j["apply_email"] == "hr@probemicro.co.ke"
+           for j in _mj_feed_jobs), _mj_feed_jobs
+
+# Profile-driven hunting rotates terms/pages and targets finance clusters.
+_hunt_prof = {"target_titles": "Treasury Accountant, Accounts Assistant"}
+_ht = _disc.hunt_terms(_hunt_prof)
+assert _ht[:2] == ["treasury-accountant", "accounts-assistant"] and "credit-officer" in _ht, _ht
+assert _disc.hunt_terms({"target_titles": "Music Teacher"}) == ["music-teacher"]
+assert _disc.hunt_target(_hunt_prof, {"title": "Credit Officer", "description": "", "category": ""})
+assert not _disc.hunt_target(_hunt_prof, {"title": "Music Teacher", "description": "", "category": ""})
+assert _disc._rotate(["a", "b", "c", "d"], 1, 2) == ["a", "b"]
+assert _disc._rotate(["a", "b", "c", "d"], 2, 2) == ["c", "d"]
+assert _disc._rotate(["a", "b", "c", "d"], 3, 2) == ["a", "b"]
+_tday = _dtmod.date.today()
+assert _disc._job_is_fresh({"published_at": (_tday - _dtmod.timedelta(days=3)).isoformat()})
+assert not _disc._job_is_fresh({"published_at": (_tday - _dtmod.timedelta(days=40)).isoformat()})
+assert _disc._job_is_fresh({"published_at": (_tday - _dtmod.timedelta(days=40)).isoformat(),
+                            "closing_at": (_tday + _dtmod.timedelta(days=5)).isoformat()})
+assert not _disc._job_is_fresh({"published_at": _tday.isoformat(),
+                                "closing_at": (_tday - _dtmod.timedelta(days=1)).isoformat()})
+assert _disc._job_is_fresh({"published_at": ""})  # undated kept; no guessed dates
+
+# Source migration adds the new email-rich local boards to existing installs.
+import sqlite3 as _sqlite3
+_mc = _sqlite3.connect(":memory:")
+_mc.execute("CREATE TABLE settings(k TEXT PRIMARY KEY, v TEXT)")
+_mc.execute("INSERT INTO settings(k,v) VALUES('sources','myjobmag,brightermonday,jobwebkenya,careers')")
+db._migrate_sources(_mc)
+_msrc = _mc.execute("SELECT v FROM settings WHERE k='sources'").fetchone()[0]
+assert all(x in _msrc.split(",") for x in ("careerpoint", "jobsinkenya", "corporate_staffing", "ajiraplex")), _msrc
+assert _mc.execute("SELECT v FROM settings WHERE k='sources_version'").fetchone()[0] == "2"
+_mc.close()
+
+# Stored employer emails survive detail pages that omit/fail the email, and
+# Cloudflare-obfuscated detail emails (JobWebKenya) are decoded.
+_sjid, _ = db.upsert_job({"title": "Treasury Accountant", "company": "StoredEmailProbeCo",
+    "url": "https://probe.example/stored-email-probe", "description": "Treasury accountant role in Nairobi. " * 4,
+    "location": "Nairobi, Kenya", "apply_email": "jobs@storedprobe.co.ke",
+    "source": "ProbeStored", "published_at": ""})
+_orig_browser_se = _disc._fetch_html_browser
+_disc._fetch_html_browser = lambda url, timeout=15: "<html><body><p>Apply via our online portal.</p></body></html>"
+try:
+    _em_s, _cl_s, _q_s = _agent_mod._enrich_job_listing(
+        db.row("SELECT * FROM jobs WHERE id=?", (_sjid,)), force=True)
+finally:
+    _disc._fetch_html_browser = _orig_browser_se
+assert _em_s == "jobs@storedprobe.co.ke", _em_s
+assert db.row("SELECT apply_email FROM jobs WHERE id=?", (_sjid,))["apply_email"] == "jobs@storedprobe.co.ke"
+
+def _browser_down(url, timeout=15):
+    raise OSError("network down")
+_disc._fetch_html_browser = _browser_down
+try:
+    _em_f, _cl_f, _q_f = _agent_mod._enrich_job_listing(
+        db.row("SELECT * FROM jobs WHERE id=?", (_sjid,)), force=True)
+finally:
+    _disc._fetch_html_browser = _orig_browser_se
+assert _em_f == "jobs@storedprobe.co.ke", _em_f
+
+_wjid, _ = db.upsert_job({"title": "Accountant", "company": "CFProbeCo",
+    "url": "https://probe.example/cf-probe", "description": "Accountant role in Nairobi.",
+    "location": "Nairobi, Kenya", "source": "JobWebKenya", "published_at": ""})
+_cf_email = "hr@cfprobe.co.ke"
+_cf_detail = (f'<html><body><main><p>Accountant role at CFProbe.</p>'
+              f'<a data-cfemail="{_cf_hex(_cf_email)}">Apply</a></main></body></html>')
+_disc._fetch_html_browser = lambda url, timeout=15: _cf_detail
+try:
+    _em_c, _cl_c, _q_c = _agent_mod._enrich_job_listing(
+        db.row("SELECT * FROM jobs WHERE id=?", (_wjid,)), force=True)
+finally:
+    _disc._fetch_html_browser = _orig_browser_se
+assert _em_c == _cf_email, _em_c
+assert db.row("SELECT apply_email FROM jobs WHERE id=?", (_wjid,))["apply_email"] == _cf_email
+
+# Manual queue: stored-email handoffs convert with zero network, unattended
+# auto-send still enforces threshold/senior gates, eligible ones queue.
+def _seed_manual_probe(app_id, job_id, url):
+    _now = db.now_iso()
+    db.execute("""INSERT INTO applications(id,job_id,status,method,recipient,subject,body,cover_letter,
+                  attachments,prepared_at,submitted_at,origin,created_at,updated_at)
+                  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               (app_id, job_id, "Manual action required", "manual", "", "", "", "", "[]",
+                _now, "", "cloud", _now, _now))
+    db.execute("""INSERT INTO handoffs(id,job_id,application_id,url,reason,remaining,status,deadline,created_at)
+                  VALUES(?,?,?,?,?,?,?,?,?)""",
+               (app_id + "-h", job_id, app_id, url, "probe handoff", "", "pending", "", _now))
+
+_ms_ok_id, _ = db.upsert_job({"title": "Accountant", "company": "ManualStoredOkCo",
+    "url": "https://probe.example/manual-stored-ok", "description": _cloud_desc,
+    "location": "Nairobi, Kenya", "arrangement": "On-site", "salary": "$6,000",
+    "apply_email": "hr@manualstoredok.co.ke", "source": "ProbeManual", "published_at": ""})
+_seed_manual_probe("manprobe001", _ms_ok_id, "https://probe.example/manual-stored-ok")
+_net_urls = []
+def _net_trace(url, timeout=15):
+    _net_urls.append(url)
+    raise OSError("offline probe")
+_disc._fetch_html_browser = _net_trace
+try:
+    _rc_stored = _agent_mod.AGENT.recheck_manual_queue()
+finally:
+    _disc._fetch_html_browser = _orig_browser_se
+_ms_ok_app = db.row("SELECT * FROM applications WHERE id='manprobe001'")
+assert _ms_ok_app and _ms_ok_app["method"] == "email", _ms_ok_app
+assert _ms_ok_app["recipient"] == "hr@manualstoredok.co.ke" and _ms_ok_app["status"] == "Awaiting approval", _ms_ok_app
+assert _rc_stored["converted"] >= 1 and not any("manual-stored-ok" in u for u in _net_urls), (_rc_stored, _net_urls)
+
+_ms_auto_id, _ = db.upsert_job({"title": "Accountant", "company": "ManualAutoCo",
+    "url": "https://probe.example/manual-auto", "description": _cloud_desc,
+    "location": "Nairobi, Kenya", "arrangement": "On-site", "salary": "$6,000",
+    "apply_email": "hr@manualauto.co.ke", "source": "ProbeManual", "published_at": ""})
+_seed_manual_probe("manprobe002", _ms_auto_id, "https://probe.example/manual-auto")
+_ms_blk_id, _ = db.upsert_job({"title": "Senior Accountant", "company": "ManualSeniorCo",
+    "url": "https://probe.example/manual-senior", "description": _cloud_desc,
+    "location": "Nairobi, Kenya", "arrangement": "On-site", "salary": "$6,000",
+    "apply_email": "hr@manualsenior.co.ke", "source": "ProbeManual", "published_at": ""})
+_seed_manual_probe("manprobe003", _ms_blk_id, "https://probe.example/manual-senior")
+_enq = []
+_orig_enq = _agent_mod.AGENT.enqueue_send
+_agent_mod.AGENT.enqueue_send = lambda app_id: _enq.append(app_id)
+_net_urls = []
+_disc._fetch_html_browser = _net_trace
+try:
+    _rc_auto = _agent_mod.AGENT.recheck_manual_queue(auto_send=True)
+finally:
+    _disc._fetch_html_browser = _orig_browser_se
+    _agent_mod.AGENT.enqueue_send = _orig_enq
+_ms_auto_app = db.row("SELECT * FROM applications WHERE id='manprobe002'")
+assert _ms_auto_app and _ms_auto_app["method"] == "email" and _ms_auto_app["status"] == "Prepared", _ms_auto_app
+assert _ms_auto_app["recipient"] == "hr@manualauto.co.ke" and _ms_auto_app["origin"] == "cloud", _ms_auto_app
+assert "manprobe002" in _enq, (_rc_auto, _enq)
+assert _rc_auto["blocked"] >= 1, _rc_auto
+_ms_blk_app = db.row("SELECT * FROM applications WHERE id='manprobe003'")
+assert _ms_blk_app and _ms_blk_app["method"] == "manual", _ms_blk_app
+assert db.row("SELECT id FROM handoffs WHERE application_id='manprobe003'") is not None
 
 print("ALL CORE TESTS PASSED")

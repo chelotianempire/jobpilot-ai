@@ -6,6 +6,7 @@ company career-page watchlist (including Greenhouse/Lever boards). Emails are
 only taken when an employer explicitly lists one in the posting — never guessed.
 """
 import datetime, html, json, re, time, urllib.parse, urllib.request, urllib.error
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from html.parser import HTMLParser
 
 UA = {"User-Agent": "JobPilotAI/1.0 (local app; +https://example.invalid)"}
@@ -50,7 +51,9 @@ def strip_html(s):
 # the employer's application email.
 BOARD_EMAIL_DOMAINS = ("myjobmag.co.ke", "myjobmag.com", "brightermonday.co.ke",
                        "jobwebkenya.com", "careerpointkenya.co.ke", "jobsinkenya.co.ke",
-                       "kenyanjobs.blogspot.com", "fuzu.com")
+                       "kenyanjobs.blogspot.com", "fuzu.com", "corporatestaffing.co.ke",
+                       "ajiraplex.com", "jobopenings.co.ke", "cazini.co.ke",
+                       "onlinejobs.christech.co.ke", "christech.co.ke")
 _BAD_EMAIL_LOCAL = ("noreply", "no-reply", "no_reply", "donotreply", "do-not-reply",
                     "do_not_reply", "mailer-daemon", "postmaster", "privacy", "dpo",
                     "dataprotection", "data-protection", "abuse", "example",
@@ -227,10 +230,33 @@ def expand_mailto_html(raw_html):
         repl, raw_html or "", flags=re.I | re.S)
 
 
+def decode_cf_emails(raw_html):
+    """Decode Cloudflare email-protection payloads (data-cfemail="hex") back
+    into plain addresses that are already visible on the public page."""
+    out = []
+    for h in re.findall(r'data-cfemail=["\']([0-9a-fA-F]+)["\']', raw_html or ""):
+        try:
+            b = bytes.fromhex(h)
+            if len(b) < 2:
+                continue
+            k = b[0]
+            dec = "".join(chr(x ^ k) for x in b[1:])
+            em = _clean_email(dec)
+            if em and em not in out:
+                out.append(em)
+        except Exception:
+            continue
+    return out
+
+
 def extract_apply_email_from_html(raw_html):
     if not raw_html:
         return ""
-    return find_apply_email(strip_html(expand_mailto_html(raw_html)))
+    em = find_apply_email(strip_html(expand_mailto_html(raw_html)))
+    if em:
+        return em
+    cfs = decode_cf_emails(raw_html)
+    return cfs[0] if cfs else ""
 
 
 # --- Clean posting body extraction from detail pages ----------------------
@@ -248,6 +274,9 @@ _DETAIL_REGIONS = {
                     ("div", "class", "job-details")],
     "careerpoint kenya": [("div", "class", "entry-content"),
                           ("article", None, "")],
+    "corporate staffing": [("div", "class", "entry-content"),
+                           ("article", None, "")],
+    "ajiraplex": [("main", None, ""), ("article", None, "")],
 }
 _GENERIC_REGIONS = [
     ("main", None, ""), ("article", None, ""),
@@ -358,6 +387,8 @@ def _source_region_key(source, url=""):
     if "jobwebkenya." in h: return "jobwebkenya"
     if "jobsinkenya." in h: return "jobs in kenya"
     if "careerpointkenya." in h: return "careerpoint kenya"
+    if "corporatestaffing." in h: return "corporate staffing"
+    if "ajiraplex." in h: return "ajiraplex"
     return ""
 
 
@@ -545,6 +576,230 @@ def _split_title_company(raw, prefer_job_word=False):
     return title, company
 
 
+# --- Intelligent hunting: profile-driven rotation, relevance, health -------
+_HUNT_GENERIC_WORDS = {"junior", "senior", "assistant", "associate", "officer", "manager",
+                       "lead", "principal", "executive", "clerk", "trainee", "head", "chief",
+                       "staff", "team", "global", "international", "general", "deputy",
+                       "the", "and", "of", "internal", "job", "role", "control"}
+_HUNT_FINANCE_HINTS = ("account", "financ", "treasur", "audi", "tax", "credit", "payab",
+                       "receiv", "bookkeep", "cashier", "payment", "reconcil", "loan", "bank")
+_HUNT_CLUSTER_TITLES = [
+    "accountant", "accounts-assistant", "accounts-payable-officer", "accounts-receivable-officer",
+    "assistant-accountant", "junior-accountant", "finance-officer", "finance-assistant",
+    "financial-analyst", "treasury-analyst", "credit-officer", "credit-control-officer",
+    "payments-officer", "reconciliation-officer", "internal-auditor", "audit-assistant",
+    "bookkeeper", "tax-officer", "cashier", "loans-officer",
+]
+
+
+def _hunt_state_get(key, default=None):
+    try:
+        from . import db as _db
+        if getattr(_db, "_conn", None) is None:
+            return default
+        r = _db.row("SELECT v FROM hunt_state WHERE k=?", (key,))
+        if not r:
+            return default
+        return json.loads(r["v"])
+    except Exception:
+        return default
+
+
+def _hunt_state_set(key, value):
+    try:
+        from . import db as _db
+        if getattr(_db, "_conn", None) is None:
+            return
+        _db.execute("INSERT INTO hunt_state(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                    (key, json.dumps(value)))
+    except Exception:
+        pass
+
+
+def _hunt_run_no(source):
+    try:
+        n = int(_hunt_state_get("runs:" + source, 0) or 0) + 1
+        _hunt_state_set("runs:" + source, n)
+        return n
+    except Exception:
+        return 1
+
+
+def record_source_health(name, fetched=0, emails=0, new=0, error=""):
+    """Persist lightweight per-source yield history (inside the encrypted DB,
+    so it travels with cloud bundles) and rotate cleanly run to run."""
+    try:
+        health = _hunt_state_get("health", {}) or {}
+        if not isinstance(health, dict):
+            health = {}
+        row = health.get(name) or {}
+        row["runs"] = int(row.get("runs") or 0) + 1
+        row["last_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+        row["last_fetched"] = int(fetched or 0)
+        row["last_with_email"] = int(emails or 0)
+        row["last_new"] = int(new or 0)
+        if error:
+            row["last_error"] = str(error)[:200]
+            row["failures"] = int(row.get("failures") or 0) + 1
+        else:
+            row["last_error"] = ""
+            row["failures"] = 0
+        health[name] = row
+        if len(health) > 30:
+            keep = sorted(health, key=lambda k: health[k].get("last_at", ""))[-30:]
+            health = {k: health[k] for k in keep}
+        _hunt_state_set("health", health)
+    except Exception:
+        pass
+
+
+def _slug_term(s):
+    return re.sub(r"[^a-z0-9]+", "-", (s or "").lower().replace("&", " and ")).strip("-")
+
+
+def _profile_hunt_raw():
+    try:
+        from . import db as _db
+        if getattr(_db, "_conn", None) is None:
+            return ""
+        p = _db.get_profile() or {}
+        return p.get("target_titles") or ""
+    except Exception:
+        return ""
+
+
+def hunt_terms(profile=None):
+    """Profile-driven query terms: the candidate's own target titles first,
+    expanded with accounting/finance/credit title clusters when the profile
+    is finance-focused. Callers rotate through them across runs."""
+    if isinstance(profile, dict):
+        raw = profile.get("target_titles", "") or ""
+    else:
+        raw = _profile_hunt_raw()
+    terms = []
+    for s in re.split(r"[,;\n]", raw):
+        sl = _slug_term(s)
+        if sl and sl not in terms:
+            terms.append(sl)
+    low = " ".join(terms)
+    finance_focus = (not terms) or any(h in low for h in _HUNT_FINANCE_HINTS)
+    if finance_focus:
+        for extra in _HUNT_CLUSTER_TITLES:
+            if extra not in terms:
+                terms.append(extra)
+    if not terms:
+        terms = ["accountant", "finance-officer"]
+    return terms
+
+
+def hunt_roots(profile=None):
+    roots = []
+    for term in hunt_terms(profile):
+        for w in term.split("-"):
+            if len(w) < 3 or w in _HUNT_GENERIC_WORDS:
+                continue
+            root = w[:5] if len(w) >= 5 else w
+            if root not in roots:
+                roots.append(root)
+    return roots
+
+
+def hunt_title_match(profile, job):
+    if not isinstance(job, dict):
+        return False
+    title = (job.get("title") or "").lower()
+    for term in hunt_terms(profile):
+        phrase = term.replace("-", " ")
+        if phrase in title:
+            return True
+    for root in hunt_roots(profile):
+        if root in title:
+            return True
+    return False
+
+
+def hunt_target(profile, job):
+    """Whether a listing deserves a detail-page fetch (target title match, a
+    target phrase in the visible excerpt/category, or two distinct target
+    keyword stems there). Keeps cloud enrichment focused on real candidates."""
+    if hunt_title_match(profile, job):
+        return True
+    if not isinstance(job, dict):
+        return False
+    text = " ".join([(job.get("description") or "").lower(),
+                     (job.get("category") or "").lower()])
+    if not text.strip():
+        return False
+    for term in hunt_terms(profile):
+        if term.replace("-", " ") in text:
+            return True
+    hits = sum(1 for root in hunt_roots(profile) if root in text)
+    return hits >= 2
+
+
+def hunt_relevance(profile, job):
+    """Cheap pre-score relevance for prioritizing detail-page fetches: target
+    title phrase matches weigh most, then profile keyword-stem overlap."""
+    if not isinstance(job, dict):
+        return 0
+    title = (job.get("title") or "").lower()
+    text = " ".join([title, (job.get("description") or "").lower(),
+                     (job.get("category") or "").lower()])
+    score = 0
+    for term in hunt_terms(profile):
+        phrase = term.replace("-", " ")
+        if phrase in title:
+            score += 10
+        elif phrase in text:
+            score += 3
+    for root in hunt_roots(profile):
+        if root in title:
+            score += 3
+        elif root in text:
+            score += 1
+    return score
+
+
+def _rotate(seq, run_no, limit):
+    if not seq:
+        return []
+    n = min(int(limit or 0), len(seq)) if limit else len(seq)
+    if n <= 0:
+        return []
+    start = ((max(1, int(run_no)) - 1) * n) % len(seq)
+    return [seq[(start + i) % len(seq)] for i in range(n)]
+
+
+def _uniq_keep(seq):
+    out, seen = [], set()
+    for x in seq:
+        if x not in seen:
+            seen.add(x)
+            out.append(x)
+    return out
+
+
+def _job_is_fresh(job, max_age_days=14):
+    """Recency filter: keep recent postings (or ones with a still-open stated
+    deadline). Listings with no date at all are kept — we can't date them."""
+    today = datetime.date.today()
+    closing = (job.get("closing_at") or "")[:10]
+    if re.fullmatch(r"20\d\d-\d\d-\d\d", closing or ""):
+        try:
+            # A stated deadline wins: a still-open deadline keeps an older
+            # posting; a passed deadline drops it even if it was posted today.
+            return datetime.date.fromisoformat(closing) >= today
+        except Exception:
+            pass
+    pub = (job.get("published_at") or "")[:10]
+    if not re.fullmatch(r"20\d\d-\d\d-\d\d", pub or ""):
+        return True
+    try:
+        return datetime.date.fromisoformat(pub) >= today - datetime.timedelta(days=int(max_age_days))
+    except Exception:
+        return True
+
+
 def parse_feed_jobs(xml_text, source, prefer_job_word=False, default_location="Kenya"):
     items = re.findall(r"<item\b[^>]*>(.*?)</item>", xml_text or "", re.S | re.I)
     if not items:
@@ -568,7 +823,7 @@ def parse_feed_jobs(xml_text, source, prefer_job_word=False, default_location="K
         out.append({"title": title, "company": company, "description": desc[:12000],
                     "requirements": "", "location": loc, "arrangement": "", "salary": "",
                     "url": link, "apply_email": email, "source": source,
-                    "published_at": pub})
+                    "published_at": pub, "closing_at": find_deadline(desc)})
     return out
 
 
@@ -632,6 +887,8 @@ def fetch_arbeitnow():
 # /page/2 style, no query strings). Cards carry title/company, a description
 # excerpt, town location and day+month date — enough to score locally.
 MYJOBMAG_BASE = "https://www.myjobmag.co.ke"
+MYJOBMAG_FEED = MYJOBMAG_BASE + "/jobsxml.xml"
+MYJOBMAG_FIELDS = ["/jobs-by-field/accounting-audit", "/jobs-by-field/banking"]
 MYJOBMAG_PATHS = [
     "/jobs",
     "/jobs-by-title/accountant", "/jobs-by-title/accountant/2", "/jobs-by-title/accountant/3",
@@ -709,8 +966,24 @@ def _fetch_html_browser(url, timeout=25):
 
 
 def fetch_myjobmag():
+    """Fresh hunt per run: the public XML feed (latest 100 postings, all
+    fields) plus a profile-rotated batch of title and page-2 listing paths.
+    Never repeats the same hand-picked page list every scan."""
     seen, last_err = {}, None
-    for path in MYJOBMAG_PATHS:
+    try:
+        feed_xml = _fetch_html(MYJOBMAG_FEED)
+        for j in parse_feed_jobs(feed_xml, "MyJobMag", default_location="Kenya"):
+            if j.get("title") and j.get("url"):
+                seen[j["url"]] = j
+    except Exception as e:
+        last_err = e
+    run_no = _hunt_run_no("myjobmag")
+    terms = hunt_terms()
+    bases = [f"/jobs-by-title/{t}" for t in terms]
+    pages2 = [b + "/2" for b in bases]
+    paths = _uniq_keep(_rotate(bases, run_no, 4) + _rotate(pages2, run_no, 2) +
+                       _rotate(MYJOBMAG_FIELDS, run_no, 1))
+    for path in paths:
         try:
             for j in parse_myjobmag(_fetch_html(MYJOBMAG_BASE + path)):
                 if j.get("title"):
@@ -725,12 +998,18 @@ def fetch_myjobmag():
 # --- BrighterMonday Kenya --------------------------------------------------
 # Server-rendered listing cards; robots.txt allows /jobs category pages and
 # pagination via ?page=2..10. Fetch relevant categories, not just finance.
+BRIGHTERMONDAY_BASE = "https://www.brightermonday.co.ke"
 BRIGHTERMONDAY_PATHS = [
     "/jobs/accounting-auditing-finance", "/jobs/accounting-auditing-finance?page=2",
     "/jobs/banking-finance-insurance", "/jobs/banking-finance-insurance?page=2",
     "/jobs/admin-office", "/jobs/customer-service-support", "/jobs/sales",
     "/jobs/supply-chain-procurement", "/jobs/management-business-development",
     "/jobs/ngo-npo-charity", "/jobs/human-resources", "/jobs",
+]
+_BM_SECONDARY_PATHS = [
+    "/jobs/banking-finance-insurance", "/jobs/admin-office", "/jobs/customer-service-support",
+    "/jobs/sales", "/jobs/supply-chain-procurement", "/jobs/management-business-development",
+    "/jobs/ngo-npo-charity", "/jobs/human-resources",
 ]
 _BM_TOWNS = _KENYA_TOWNS
 
@@ -801,10 +1080,18 @@ def parse_brightermonday(html_text):
 
 
 def fetch_brightermonday():
+    """Fresh hunt per run: newest finance page every scan, plus rotated
+    deeper finance pages (3–10) and rotated secondary categories."""
+    run_no = _hunt_run_no("brightermonday")
+    deep = [f"/jobs/accounting-auditing-finance?page={p}" for p in range(3, 11)]
+    paths = _uniq_keep(["/jobs/accounting-auditing-finance",
+                        "/jobs/accounting-auditing-finance?page=2"] +
+                       _rotate(deep, run_no, 2) + _rotate(_BM_SECONDARY_PATHS, run_no, 2) +
+                       _rotate(BRIGHTERMONDAY_PATHS, run_no, 1))
     seen, last_err = {}, None
-    for path in BRIGHTERMONDAY_PATHS:
+    for path in paths:
         try:
-            for j in parse_brightermonday(_fetch_html_browser("https://www.brightermonday.co.ke" + path)):
+            for j in parse_brightermonday(_fetch_html_browser(BRIGHTERMONDAY_BASE + path)):
                 if j.get("title"):
                     seen[j["url"]] = j
         except Exception as e:
@@ -933,6 +1220,124 @@ def fetch_jobwebkenya():
     except Exception:
         pass
     return parse_jobwebkenya(_fetch_html_browser(JOBWEBKENYA_CATEGORY_URL, timeout=20))
+
+
+# --- Corporate Staffing Services (WordPress tag feed) --------------------
+# Public tag feed for finance/accounting jobs carries full post content and
+# often the employer's listed application email. The board's own service
+# address is filtered by BOARD_EMAIL_DOMAINS.
+CORPORATE_STAFFING_FEED = ("https://www.corporatestaffing.co.ke/"
+                           "tag/finance-and-accounting-jobs-in-kenya/feed/")
+
+
+def parse_corporate_staffing_feed(xml_text):
+    return [j for j in parse_feed_jobs(xml_text, "Corporate Staffing",
+                                       prefer_job_word=True, default_location="Kenya")
+            if j.get("title")]
+
+
+def fetch_corporate_staffing():
+    return parse_corporate_staffing_feed(_fetch_html_browser(CORPORATE_STAFFING_FEED, timeout=20))
+
+
+# --- Ajiraplex (public partner JSON feed, Kenya) ---------------------------
+# Public JSON feed listing Kenyan vacancies (including accounting/finance
+# roles with listed employer emails on their detail pages). The feed summary
+# is usually empty, so profile-relevant jobs are detail-enriched here (bounded
+# concurrency + reuse of already-stored job rows) before scoring.
+AJIRAPLEX_FEED = "https://www.ajiraplex.com/partners/jobs/feed.json?country=KE&limit=50&page=1"
+
+
+def parse_ajiraplex_json(items):
+    out = []
+    for j in items or []:
+        if not isinstance(j, dict):
+            continue
+        title = strip_html(j.get("title") or "")
+        url = j.get("canonicalUrl") or j.get("url") or ""
+        if not title or not url:
+            continue
+        summary = strip_html(j.get("summary") or "")
+        out.append({
+            "title": title,
+            "company": strip_html(j.get("company") or ""),
+            "description": summary,
+            "requirements": "", "category": j.get("category") or "",
+            "location": j.get("locationLabel") or j.get("location") or "",
+            "arrangement": strip_html(j.get("employmentType") or "") or
+                           ("Remote" if str(j.get("remote")).lower() == "true" else ""),
+            "salary": "", "url": url,
+            "apply_email": find_apply_email(summary), "source": "Ajiraplex",
+            "published_at": (j.get("publishedAt") or "")[:10],
+            "closing_at": ((j.get("deadline") or "")[:10] or find_deadline(summary)),
+        })
+    return out
+
+
+def _ajiraplex_enrich(job, timeout=15):
+    try:
+        from . import db as _db
+        if getattr(_db, "_conn", None) is not None:
+            row = _db.row("SELECT apply_email, description, closing_at FROM jobs WHERE dedupe_key=?",
+                          (_db.dedupe_key(job),))
+            em = (row or {}).get("apply_email") or ""
+            if em and _clean_email(em) == em and len((row or {}).get("description") or "") >= 250:
+                job["apply_email"] = em
+                job["description"] = row["description"][:12000]
+                if row.get("closing_at"):
+                    job["closing_at"] = row["closing_at"][:10]
+                return job
+    except Exception:
+        pass
+    try:
+        html_text = _fetch_html_browser(job.get("url", ""), timeout=timeout)
+        text = extract_detail_text(html_text, "Ajiraplex", job.get("url", ""))
+        if len(text) >= 80:
+            job["description"] = text[:12000]
+        em = find_apply_email(text) or extract_apply_email_from_html(html_text)
+        if em:
+            job["apply_email"] = em
+        closing = find_deadline(text) or find_deadline(strip_html(html_text))
+        if closing:
+            job["closing_at"] = closing
+    except Exception:
+        pass
+    return job
+
+
+def fetch_ajiraplex():
+    data = _fetch_json(AJIRAPLEX_FEED, timeout=20)
+    raw = data.get("jobs", []) if isinstance(data, dict) else (data or [])
+    items = parse_ajiraplex_json(raw)
+    try:
+        from . import db as _db
+        profile = _db.get_profile() if getattr(_db, "_conn", None) is not None else {}
+    except Exception:
+        profile = {}
+    ranked = [(hunt_relevance(profile, j), j) for j in items]
+    ranked = [pair for pair in ranked if pair[0] > 0]
+    ranked.sort(key=lambda pair: pair[1].get("published_at") or "", reverse=True)
+    ranked.sort(key=lambda pair: -pair[0])
+    selected = [j for _rel, j in ranked[:14]]
+    if not selected:
+        return items[:10]
+    results = {}
+    pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="ajiraplex")
+    try:
+        futs = {pool.submit(_ajiraplex_enrich, dict(j)): j for j in selected}
+        try:
+            for fut in as_completed(futs, timeout=45):
+                try:
+                    got = fut.result()
+                    if got.get("url"):
+                        results[got["url"]] = got
+                except Exception:
+                    continue
+        except Exception:
+            pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    return [results.get(j["url"]) or j for j in selected]
 
 
 # --- Direct company career pages (user watchlist) -----------------------------
@@ -1184,6 +1589,7 @@ FETCHERS = {
     "myjobmag": fetch_myjobmag, "brightermonday": fetch_brightermonday,
     "jobwebkenya": fetch_jobwebkenya, "careerpoint": fetch_careerpoint,
     "jobsinkenya": fetch_jobsinkenya, "careers": fetch_career_pages,
+    "corporate_staffing": fetch_corporate_staffing, "ajiraplex": fetch_ajiraplex,
 }
 
 

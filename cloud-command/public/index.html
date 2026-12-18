@@ -117,7 +117,7 @@
       <button id="refresh" class="ghost" type="button">Refresh</button>
       <label style="display:flex;gap:6px;align-items:center;margin:0"><input type="checkbox" id="autor" checked> auto-refresh</label>
     </div>
-    <p class="hint" style="margin:10px 0 0">“Run scan now” dispatches one cloud scan. “Generate report now” builds and emails the cloud report immediately. “Repair &amp; resend” rechecks previously delivered emails and resends corrected ones once. Pausing disables the scheduled workflow on GitHub; cloud data is untouched.</p>
+    <p class="hint" style="margin:10px 0 0">“Run scan now” dispatches one cloud scan. “Generate report now” builds and emails the cloud report immediately. “Repair &amp; resend” rechecks previously delivered emails and resends corrected ones once. Pausing disables the scheduled workflow on GitHub; cloud data is untouched. Strict mutual exclusion: a cloud run skips while the local desktop lease is active (it expires automatically after ~4 minutes without a heartbeat), and local scans refuse while a cloud run is queued/running.</p>
   </section>
 
   <section class="card">
@@ -182,7 +182,7 @@
       </div>
       <div><label>&nbsp;</label><button id="saveCron">Publish schedule</button></div>
     </div>
-    <p class="hint" style="margin-top:9px">Current cron: <code id="cronNow">—</code>. Publishing commits the change to <code>.github/workflows/jobpilot-agent.yml</code> on <code>main</code> (GitHub takes a few minutes to re-register schedules). Profile, SMTP and daily-report time are changed in the JobPilot app, then published with <b>Seed Cloud Data.bat</b>.</p>
+    <p class="hint" style="margin-top:9px">Current cron: <code id="cronNow">—</code>. Publishing commits the change to <code>.github/workflows/jobpilot-agent.yml</code> on <code>main</code> (GitHub takes a few minutes to re-register schedules). Profile, SMTP and daily-report time are changed in the JobPilot app; while the schedule is active the desktop app auto-syncs the encrypted bundle both ways (and self-updates), so manual <b>Seed Cloud Data.bat</b> is only a fallback. Scheduled runs automatically skip while the local executor lease is active.</p>
     <p class="hint err" id="cronErr"></p>
   </section>
 

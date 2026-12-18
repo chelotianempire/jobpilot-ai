@@ -1,4 +1,4 @@
-JobPilot AI v1.1.15 — quick start
+JobPilot AI v1.1.16 — quick start
 ================================
 
 1. Double-click JobPilotAI.exe
@@ -40,3 +40,12 @@ v1.1.1 adds in-app upgrades (Settings -> App updates): check, download
 and install newer versions from the app, with an "Upgrade successful"
 message afterwards (your data is kept). Run this Setup.exe once over any
 older install to upgrade in place.
+
+v1.1.16 adds automatic encrypted local <-> cloud sync while the GitHub
+cloud schedule is active (backup first, local edits publish automatically,
+conflicts pause safely), automatic self-update by default (installed app
+or clean source checkout), strict local/cloud mutual exclusion, and a
+fresher profile-driven job hunt: Corporate Staffing + Ajiraplex sources,
+MyJobMag XML feed + rotated title pages, BrighterMonday deeper pages,
+Cloudflare-obfuscated email decoding, 14-day freshness, and stored-email
+handoff conversion with unattended gate enforcement.

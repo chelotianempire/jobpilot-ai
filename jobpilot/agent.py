@@ -8,7 +8,8 @@ from pathlib import Path
 
 _PREPARE_LOCK = threading.RLock()  # serialize draft creation (idempotency under concurrency)
 _DETAIL_SEM = threading.BoundedSemaphore(8)  # global cap on detail-page fetches across sources
-_LOCAL_BOARDS = {"myjobmag", "brightermonday", "jobwebkenya", "careerpoint", "jobsinkenya", "careers"}
+_LOCAL_BOARDS = {"myjobmag", "brightermonday", "jobwebkenya", "careerpoint", "jobsinkenya",
+                 "careers", "corporate_staffing", "ajiraplex"}
 _DETAIL_CACHE_TTL = timedelta(hours=24)
 # Page-chrome signatures from older full-page detail enrichment; fresh clean
 # descriptions may replace these even when shorter.
@@ -143,7 +144,7 @@ class Agent:
                 "applications_created": 0, "auto_approved": 0, "sent": 0, "send_failed": 0,
                 "handoffs": 0, "duplicates_skipped": 0, "in_bucket": 0, "sending_now": 0,
                 "cloud_skipped_no_email": 0, "cloud_skipped_below": 0, "cloud_skipped_expired": 0,
-                "cloud_skipped_requirements": 0,
+                "cloud_skipped_requirements": 0, "stale_skipped": 0,
                 "errors": []}
 
     def _pipe_inc(self, key, by=1):
@@ -202,7 +203,33 @@ class Agent:
     def request_stop(self):
         self._stop.set()
 
+    def _publish_local_executor(self, scanning=None):
+        """Publish/refresh the desktop lease the cloud workflow checks.
+        Best-effort: offline/auth failures never break local scanning."""
+        try:
+            if _cloud_mode(): return
+            from . import account as _acct
+            from . import cloudsync as _cs
+            if _acct.server_exposed() or not _cs.guard_enabled(): return
+            _cs.publish_local_executor_state(
+                bool(self.enabled()),
+                bool(self.scanning if scanning is None else scanning), force=True)
+        except Exception:
+            pass
+
     def set_enabled(self, on):
+        if on:
+            # Mutual exclusion (desktop only): check GitHub FIRST. Refuse to
+            # start when a cloud run is queued/running; otherwise pause the
+            # cloud schedule and verify it is off before local scanning starts.
+            try:
+                from . import cloudsync as _cs
+                _cs.prepare_local_agent_start()  # raises RuntimeError when blocked
+            except RuntimeError as _e:
+                db.log_activity("agent", "Local agent start blocked", str(_e)[:300])
+                raise
+            except Exception:
+                pass
         if not on: self.next_scan_at = ""
         patch = {"agent_enabled": "true" if on else "false"}
         if on: patch["run_started_at"] = db.now_iso()
@@ -210,23 +237,10 @@ class Agent:
         db.log_activity("agent", "Agent started" if on else "Agent paused",
                         "Background discovery is ON" if on else "Background discovery is paused")
         if on:
-            # Mutual exclusion (desktop runs only): starting the local agent
-            # pauses the GitHub cloud schedule, so the two executors can
-            # never send duplicate applications from diverged data copies.
-            try:
-                from . import account as _acct
-                from . import cloudsync as _cs
-                if not _acct.server_exposed() and not _cloud_mode() and _cs.guard_enabled():
-                    try:
-                        _cs.set_schedule_enabled(False)
-                        db.log_activity("cloud", "Cloud schedule auto-paused (local agent started)",
-                                        "GitHub Actions runs paused so only this PC sends — resume them from Cloud Hub.")
-                    except Exception as _e:
-                        db.log_activity("cloud", "Cloud schedule could NOT be auto-paused",
-                                        f"{type(_e).__name__}: {_e} — if the GitHub schedule is active, pause it in Cloud Hub to avoid duplicate sends.")
-            except Exception:
-                pass
+            self._publish_local_executor(scanning=False)
             self.scan_async("agent started")
+        else:
+            self._publish_local_executor()
 
     def _run_limit_exceeded(self, settings):
         try: limit = int(settings.get("run_limit_minutes") or 0)
@@ -294,16 +308,44 @@ class Agent:
         account become real cloud sends instead of blocking forever."""
         settings = db.get_settings(); profile = db.get_profile()
         converted = expired = still = blocked = queued = 0
+        threshold = int(settings.get("match_threshold") or profile.get("match_threshold") or 70)
         apps = db.rows("SELECT id, job_id FROM applications WHERE method='manual' AND COALESCE(submitted_at,'')=''")
-        _t0 = time.time()
+        queue = []
         for a in apps:
             job = db.row("SELECT * FROM jobs WHERE id=?", (a["job_id"],))
             if not job: continue
-            if auto_send and time.time() - _t0 > 240:
-                still += 1; continue  # enrichment budget: next run picks up the rest
-            email, closing, quote = _enrich_job_listing(job, force=True)
-            _fresh_job = db.row("SELECT * FROM jobs WHERE id=?", (a["job_id"],))
-            if _fresh_job: job = _fresh_job
+            stored = _usable_board_email((job.get("apply_email") or "").strip())
+            queue.append((a, job, stored))
+        # Stored-email handoffs convert with zero network calls; only retry
+        # missing detail enrichments that are older than 24h (or never tried).
+        queue.sort(key=lambda t: (0 if t[2] else 1, 0 if not t[1].get("enriched_at") else 1))
+        _t0 = time.time()
+        for a, job, stored in queue:
+            email = stored
+            closing = (job.get("closing_at") or "")[:10]
+            quote = discovery.find_subject_quote(job.get("description") or "")
+            if not email:
+                _enr = job.get("enriched_at") or ""
+                _age_ok = False
+                if _enr:
+                    try:
+                        _ts = datetime.fromisoformat(_enr.replace("Z", "+00:00"))
+                        if _ts.tzinfo is None:
+                            _ts = _ts.replace(tzinfo=timezone.utc)
+                        _age_ok = (datetime.now(timezone.utc) - _ts).total_seconds() < 86400
+                    except Exception:
+                        _age_ok = False
+                if _age_ok:
+                    still += 1; continue
+                if time.time() - _t0 > 240:
+                    still += 1; continue  # enrichment budget: next run picks up the rest
+                email, _closing, _quote = _enrich_job_listing(job, force=True)
+                _fresh_job = db.row("SELECT * FROM jobs WHERE id=?", (a["job_id"],))
+                if _fresh_job: job = _fresh_job
+                if _closing: closing = _closing
+                if _quote: quote = _quote
+                email = (_usable_board_email((email or "").strip()) or
+                         _usable_board_email((job.get("apply_email") or "").strip()))
             if closing and closing < datetime.now(timezone.utc).date().isoformat():
                 db.execute("UPDATE jobs SET status='expired', closing_at=? WHERE id=?", (closing, job["id"]))
                 db.execute("DELETE FROM handoffs WHERE application_id=?", (a["id"],))
@@ -316,8 +358,12 @@ class Agent:
             job = {**job, "apply_email": email}
             if auto_send:
                 # Unattended send: same strict gate as freshly discovered jobs
-                # (senior titles, experience, skills, title match, education).
-                _met, _why = _cloud_requirements_met(job, score_job(profile, job), profile)
+                # (threshold + recommendation + senior/experience/skills/title/education).
+                _res = score_job(profile, job)
+                if (_res.get("recommendation") not in ("eligible", "review")
+                        or int(_res.get("score") or 0) < threshold):
+                    blocked += 1; continue
+                _met, _why = _cloud_requirements_met(job, _res, profile)
                 if not _met:
                     blocked += 1; continue
             _att_bytes, att_names = _cv_attachments()
@@ -499,22 +545,21 @@ class Agent:
         if not self._scan_lock.acquire(blocking=False):
             return {"ok": False, "detail": "scan already running"}
         # Mutual exclusion: on a desktop (non-server) run, never scan locally
-        # while the GitHub cloud schedule is active — the cloud copy is the
-        # live executor and local sends would duplicate its applications.
+        # while the GitHub cloud executor is active. Uses a FRESH GitHub read
+        # (schedule + recent workflow runs), not the short cache, so a run that
+        # was just queued cannot slip through.
         if not _cloud_mode():
             try:
-                from . import account as _acct
                 from . import cloudsync as _cs
-                if not _acct.server_exposed() and _cs.guard_enabled():
-                    if _cs.schedule_state_cached() == "active":
-                        _detail = ("Cloud schedule is ACTIVE on GitHub — local scan skipped to prevent "
-                                   "duplicate applications. Pause the cloud schedule in Cloud Hub to run locally.")
-                        self.last_result = _detail
-                        self._scan_lock.release()
-                        return {"ok": False, "detail": _detail, "blocked_by_cloud": True}
+                _detail = _cs.local_scan_block_reason()
+                if _detail:
+                    self.last_result = _detail
+                    self._scan_lock.release()
+                    return {"ok": False, "detail": _detail, "blocked_by_cloud": True}
             except Exception:
                 pass  # state unknown (offline/no auth): don't block local work
         self.scanning = True
+        self._publish_local_executor(scanning=True)
         with self._pipe_lock:
             self.pipeline = self._fresh_pipeline(); self.pipeline["active"] = True
         run_id = db.new_id(); started = db.now_iso()
@@ -575,19 +620,31 @@ class Agent:
             for w in workers: w.start()
             # --- producers: one fetch thread per source, streaming into the bucket ---
             def produce(name):
+                _key = name.strip().lower()
+                _fetched = _emails = _new = 0
                 try:
-                    fn = discovery.FETCHERS.get(name.strip().lower())
+                    fn = discovery.FETCHERS.get(_key)
                     if not fn: return
-                    _limit = 180 if name.strip().lower() in _LOCAL_BOARDS else 120
+                    _limit = 180 if _key in _LOCAL_BOARDS else 120
                     batch = [j for j in fn()[:_limit] if (j.get("title") or "").strip()]
+                    # Freshness: drop stale postings unless a stated deadline
+                    # is still open (undated listings are kept).
+                    _fresh = []
+                    for j in batch:
+                        if discovery._job_is_fresh(j, 14):
+                            _fresh.append(j)
+                        else:
+                            self._pipe_inc("stale_skipped")
+                    batch = _fresh
+                    _fetched = len(batch)
                     if _cloud_mode() and batch:
                         # Cloud runs exist to SEND applications: pull ONLY
                         # listings with a usable LISTED application email.
                         # Search order: the listing itself, a previously
                         # stored employer email, then the posting's detail
-                        # page. Missing-email details are fetched concurrently
-                        # (bounded globally) and cached so the next 30-minute
-                        # scan doesn't hammer the same portal-only listings.
+                        # page. Only profile-relevant listings are detail-
+                        # enriched, most relevant first, within a bounded time
+                        # budget; results are cached 24h so later scans are cheap.
                         _need = []
                         for idx, j in enumerate(batch):
                             _em = _usable_board_email((j.get("apply_email") or "").strip())
@@ -599,20 +656,24 @@ class Agent:
                             if _em:
                                 j["apply_email"] = _em
                                 continue
-                            _need.append(idx)
+                            if discovery.hunt_target(profile, j):
+                                _need.append(idx)
                         if _need:
+                            _need.sort(key=lambda i: (-discovery.hunt_relevance(profile, batch[i]),
+                                                      -(1 if batch[i].get("published_at") else 0)))
                             def _one(idx):
                                 j = batch[idx]
                                 return idx, _detail_enrich({"id": "", "url": j.get("url", ""),
                                                             "source": j.get("source", ""),
-                                                            "description": j.get("description", "")})
-                            _pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="detail")
+                                                            "description": j.get("description", ""),
+                                                            "apply_email": j.get("apply_email", "")})
+                            _pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="detail")
                             try:
                                 _futs = {_pool.submit(_one, i): i for i in _need}
                                 try:
-                                    for _fut in as_completed(_futs, timeout=120):
+                                    for _fut in as_completed(_futs, timeout=150):
                                         try:
-                                            idx, (_em2, _cl, _q, _txt, _fetched) = _fut.result()
+                                            idx, (_em2, _cl, _q, _txt, _fetched_d) = _fut.result()
                                         except Exception:
                                             continue
                                         if idx < 0 or idx >= len(batch):
@@ -637,9 +698,15 @@ class Agent:
                                 self._pipe_inc("cloud_skipped_no_email")
                                 continue
                             j = {**j, "apply_email": _em}
+                            _emails += 1
+                        elif _usable_board_email((j.get("apply_email") or "").strip()):
+                            _emails += 1
                         _closing = j.pop("_closing", "")
                         j.pop("_subject_quote", None)
+                        if _closing and not j.get("closing_at"):
+                            j["closing_at"] = _closing
                         jid, is_new = db.upsert_job(j)
+                        if is_new: _new += 1
                         if _closing:
                             db.execute("UPDATE jobs SET closing_at=CASE WHEN ?<>'' THEN ? ELSE closing_at END WHERE id=?",
                                        (_closing, _closing, jid))
@@ -649,7 +716,10 @@ class Agent:
                             pass
                         with self._pipe_lock: self.pipeline["in_bucket"] += 1
                         job_q.put((jid, is_new))
+                    discovery.record_source_health(_key, fetched=_fetched, emails=_emails, new=_new)
                 except Exception as e:
+                    discovery.record_source_health(_key, fetched=_fetched, emails=_emails, new=_new,
+                                                   error=f"{type(e).__name__}: {e}")
                     with self._pipe_lock: self.pipeline["errors"].append(f"{name}: {type(e).__name__}: {e}")
             producers = [threading.Thread(target=produce, args=(n,), daemon=True, name=f"fetch-{n}") for n in names]
             for t in producers: t.start()
@@ -692,6 +762,7 @@ class Agent:
                       f"({snap['auto_approved']} auto-approved, {snap['sent']} sent, {snap['send_failed']} send-failed), "
                       f"{snap['handoffs']} handoffs, {snap['duplicates_skipped']} duplicates skipped"
                       + (f"; errors: {'; '.join(snap['errors'][:3])}" if snap["errors"] else "") + _skip_note
+                      + (f"; {snap.get('stale_skipped', 0)} stale skipped" if snap.get("stale_skipped") else "")
                       + (f"; cloud email-only: skipped {snap.get('cloud_skipped_no_email', 0)} no-email, {snap.get('cloud_skipped_below', 0)} below-threshold, {snap.get('cloud_skipped_expired', 0)} expired, {snap.get('cloud_skipped_requirements', 0)} unmet-requirements" if _cloud_mode() else "")
                       + (f"; corrected resends: {_rs.get('resent', 0)} sent, {_rs.get('failed', 0)} failed, {_rs.get('blocked', 0)} blocked" if _rs and (_rs.get('resent') or _rs.get('failed') or _rs.get('blocked')) else "")
                       + (f"; handoff queue: {_ho.get('converted', 0)} converted ({_ho.get('queued', 0)} queued to send), {_ho.get('blocked', 0)} gate-blocked, {_ho.get('still_manual', 0)} still manual" if _ho else "")
@@ -719,6 +790,7 @@ class Agent:
         finally:
             with self._pipe_lock: self.pipeline["active"] = False
             self.scanning = False
+            self._publish_local_executor(scanning=False)
             self._scan_lock.release()
 
     # -- matching + policy ------------------------------------------------------
@@ -1247,41 +1319,54 @@ def _detail_enrich(job, force=False):
     """Fetch/read the posting detail once for application email, deadline,
     quoted subject and fuller description. Returns (email, closing, quote,
     text, fetched). Results are cached on the job row (enriched_at) and, for
-    not-yet-saved cloud listings, in detail_cache for 24h."""
+    not-yet-saved cloud listings, in detail_cache for 24h. An already-stored
+    valid employer email is never erased when the detail page omits it."""
     url = (job.get("url") or "").strip()
     desc = job.get("description") or ""
     jid = job.get("id") or ""
+    stored_email = _usable_board_email((job.get("apply_email") or "").strip())
+    cached = None
     if jid:
         try:
             cached = db.row("SELECT enriched_at, description, apply_email, closing_at FROM jobs WHERE id=?", (jid,))
         except Exception:
             cached = None
+        if cached and not stored_email:
+            stored_email = _usable_board_email((cached.get("apply_email") or "").strip())
         if cached and cached.get("enriched_at") and not force:
             d = cached.get("description") or desc
-            em = (_usable_board_email(cached.get("apply_email") or "") or _apply_section_email(d) or
+            em = (stored_email or _apply_section_email(d) or
                   _usable_board_email(discovery.find_apply_email(d)))
             return em, (cached.get("closing_at") or "")[:10], discovery.find_subject_quote(d), d, False
+    stored_closing = ((cached or {}).get("closing_at") or job.get("closing_at") or "")[:10]
     if not url:
-        return "", "", "", desc, False
+        return stored_email, stored_closing, discovery.find_subject_quote(desc), desc, False
     src = (job.get("source") or "").strip()
     if src in ("Remotive", "RemoteOK", "Arbeitnow", "CareerPoint Kenya"):
         # Public API/feed sources already deliver the full posting body; a
         # detail-page fetch would only add page chrome and false emails.
-        return "", discovery.find_deadline(desc), discovery.find_subject_quote(desc), desc, False
+        return (stored_email, discovery.find_deadline(desc) or stored_closing,
+                discovery.find_subject_quote(desc), desc, False)
     if not jid and not force:
         c = _detail_cache_get(url)
         if c is not None:
-            em = _usable_board_email(c.get("apply_email") or "")
+            em = _usable_board_email(c.get("apply_email") or "") or stored_email
             return em, (c.get("closing_at") or "")[:10], c.get("quote") or "", "", False
     try:
         with _DETAIL_SEM:
             raw = discovery._fetch_html_browser(url, timeout=15)
     except Exception:
-        return "", "", "", "", False
+        return stored_email, stored_closing, discovery.find_subject_quote(desc), desc, False
     text = discovery.extract_detail_text(raw, src, url)
     full_text = discovery.strip_html(raw) if text != discovery.strip_html(raw) else text
     email = _usable_board_email(_apply_section_email(text) or discovery.find_apply_email(text))
-    closing = discovery.find_deadline(text) or discovery.find_deadline(full_text)
+    if not email:
+        for _cf in discovery.decode_cf_emails(raw):
+            email = _usable_board_email(_cf)
+            if email:
+                break
+    email = email or stored_email
+    closing = discovery.find_deadline(text) or discovery.find_deadline(full_text) or stored_closing
     quote = discovery.find_subject_quote(text) or discovery.find_subject_quote(full_text)
     fuller = text[:12000]
     if jid:

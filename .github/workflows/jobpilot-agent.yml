@@ -10,10 +10,10 @@ name: JobPilot Agent (scheduled cloud run)
 #
 # DATA: your real data/ travels as ONE encrypted bundle (data.enc, Fernet)
 # on the dedicated `cloud-data` branch — ciphertext only, even on a public
-# repo. The key lives in the JOBPILOT_DATA_KEY secret. Seed it (and re-seed
-# after changing profile/email settings locally) by double-clicking
-# "Seed Cloud Data.bat" on your PC, then the scheduled runs below pick it up
-# automatically and save their updated data back to the same branch.
+# repo. The key lives in the JOBPILOT_DATA_KEY secret. Seed it once by
+# double-clicking "Seed Cloud Data.bat" on your PC. While this schedule is
+# active the desktop app auto-syncs local profile/settings edits (encrypted,
+# backup first, conflict-safe); scheduled runs below update the branch too.
 # Without the secret/branch the run starts with an empty database and only
 # warns (the previous empty-cache behaviour made every scan find 0 matches).
 #
@@ -49,8 +49,58 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  scan:
+  # Strict mutual exclusion: the desktop app publishes a short-lived lease
+  # (active/expires_at) on the `jobpilot-state` branch while its local agent/
+  # scan is active. This guard skips the cloud executor whenever that lease is
+  # live so both sides can never send duplicate applications. A crashed PC's
+  # lease expires on its own (TTL ~4 min), so it cannot block the cloud forever.
+  guard:
     if: ${{ vars.JOBPILOT_ACTIONS_SCHEDULE != 'false' }}
+    runs-on: ubuntu-latest
+    outputs:
+      run_cloud: ${{ steps.local.outputs.run_cloud }}
+    steps:
+      - name: Check local PC executor lease
+        id: local
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          code=$(curl -sS -o local.json -w "%{http_code}" \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github.raw" \
+            "https://api.github.com/repos/${REPO}/contents/local.json?ref=jobpilot-state" || echo "000")
+          run_cloud="true"
+          if [ "$code" = "200" ] && [ -s local.json ]; then
+            run_cloud=$(python3 - <<'PY'
+          import datetime, json
+          try:
+              st = json.load(open("local.json", encoding="utf-8"))
+          except Exception:
+              print("true"); raise SystemExit
+          if not isinstance(st, dict) or not st.get("active"):
+              print("true"); raise SystemExit
+          exp = str(st.get("expires_at") or "")
+          if exp:
+              try:
+                  dt = datetime.datetime.fromisoformat(exp.replace("Z", "+00:00"))
+                  if dt.tzinfo is None:
+                      dt = dt.replace(tzinfo=datetime.timezone.utc)
+                  if dt <= datetime.datetime.now(datetime.timezone.utc):
+                      print("true"); raise SystemExit
+              except ValueError:
+                  pass
+          print("false")
+          PY
+            )
+          fi
+          echo "run_cloud=$run_cloud" >> "$GITHUB_OUTPUT"
+          echo "Local PC executor lease live? run_cloud=$run_cloud"
+
+  scan:
+    needs: guard
+    if: ${{ needs.guard.outputs.run_cloud == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:

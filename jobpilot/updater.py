@@ -14,7 +14,7 @@ relaunches the app afterwards (Inno [Run] postinstall), and on startup
 ``note_version_change`` records/logs/notifies the successful upgrade
 (old → new version) the first time the new version runs.
 """
-import json, re, shutil, subprocess, sys, threading, time, urllib.request
+import json, os, re, shutil, subprocess, sys, threading, time, urllib.parse, urllib.request
 from pathlib import Path
 
 from . import __version__ as _VERSION
@@ -126,6 +126,96 @@ def _fetch_manifest(url):
             "notes": str(data.get("notes") or "")[:600]}
 
 
+def _git(args, cwd, timeout=45):
+    """Best-effort git helper for the source-checkout self-updater."""
+    try:
+        r = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True,
+                           text=True, timeout=timeout)
+        return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
+    except Exception as e:
+        return 1, "", f"{type(e).__name__}: {e}"
+
+
+def source_checkout_root():
+    """Project checkout root when running from source (not a frozen exe)."""
+    if getattr(sys, "frozen", False):
+        return None
+    root = Path(__file__).resolve().parent.parent
+    return root if (root / ".git").exists() and (root / "main.py").is_file() else None
+
+
+def _remote_source_version(timeout=45):
+    """Info about a newer commit on origin/main for source-checkout runs.
+    Never raises. Empty dict when not a source checkout / no git."""
+    root = source_checkout_root()
+    if not root or os.environ.get("JOBPILOT_NO_GIT_UPDATE", "").strip() in ("1", "true", "yes"):
+        return {}
+    info = {"root": str(root), "git_update": False, "git_sha": "", "git_dirty": False}
+    try:
+        rc, head, _ = _git(["rev-parse", "HEAD"], root, 20)
+        if rc != 0 or not head:
+            return info
+        rc, status, _ = _git(["status", "--porcelain"], root, 20)
+        info["git_dirty"] = rc == 0 and bool(status)
+        # Read-only check of the published main branch; doesn't touch the worktree.
+        rc, remote_line, _ = _git(["ls-remote", "origin", "refs/heads/main"], root, timeout)
+        if rc != 0 or not remote_line:
+            return info
+        remote_sha = remote_line.split()[0]
+        if not remote_sha or remote_sha == head:
+            return info
+        rc, raw, _ = _git(["fetch", "-q", "--no-tags", "origin", "main"], root, timeout)
+        if rc != 0:
+            return info
+        rc, src, _ = _git(["show", "FETCH_HEAD:jobpilot/__init__.py"], root, 20)
+        ver = ""
+        if rc == 0:
+            m = re.search(r'__version__\s*=\s*["\']([\d.]+)["\']', src or "")
+            if m:
+                ver = _ver_str(parse_version(m.group(1)))
+        if not ver:
+            ver = current_version()
+        if parse_version(ver) < parse_version(current_version()):
+            return info
+        info.update({"git_update": True, "latest": ver, "git_sha": remote_sha[:12]})
+    except Exception:
+        pass
+    return info
+
+
+def apply_git_update():
+    """Fast-forward a clean source checkout to origin/main. Returns (ok, detail)."""
+    root = source_checkout_root()
+    if not root:
+        return False, "not a source checkout"
+    rc, status, _ = _git(["status", "--porcelain"], root, 20)
+    if rc != 0 or status:
+        return False, "source checkout has uncommitted changes - commit or stash them first"
+    rc, out, err = _git(["pull", "--ff-only", "origin", "main"], root, 120)
+    if rc != 0:
+        return False, f"git pull failed: {(err or out or 'unknown error')[:300]}"
+    tail = (out.splitlines()[-1] if out else "latest").strip()
+    return True, f"source checkout updated ({tail}) - restarting JobPilot"
+
+
+def spawn_source_restart(root=None):
+    """Launch a fresh JobPilot process after a source self-update."""
+    root = Path(root) if root else source_checkout_root()
+    if not root:
+        return False
+    main_py = root / "main.py"
+    if not main_py.is_file():
+        return False
+    try:
+        kwargs = {"cwd": str(root), "close_fds": True}
+        if _is_windows():
+            kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+        subprocess.Popen([sys.executable, str(main_py)], **kwargs)
+        return True
+    except Exception:
+        return False
+
+
 def check(settings=None):
     """Latest-version check. Returns a JSON-safe dict; never raises."""
     from . import db
@@ -133,6 +223,7 @@ def check(settings=None):
     cur = current_version()
     res = {"current": cur, "latest": "", "notes": "", "installer_url": "",
            "local_installer": "", "update_available": False, "error": "",
+           "git_update": False, "git_sha": "", "git_dirty": False,
            "installer_supported": installer_supported(), "server_mode": not installer_supported()}
     if not res["installer_supported"]:
         res["detail"] = SERVER_UPDATE_HINT
@@ -159,6 +250,23 @@ def check(settings=None):
                 res["latest"] = man["version"]
         except Exception as e:
             res["error"] = f"online update check failed: {type(e).__name__}: {e}"[:300]
+    # Source-checkout self-update: detect a newer commit/version on origin/main
+    # so the recommended python launcher gets real self-updates (not a
+    # repeated installer prompt).
+    try:
+        src = _remote_source_version()
+        if src:
+            res["git_dirty"] = bool(src.get("git_dirty"))
+            if src.get("git_update"):
+                res["git_update"] = True
+                res["git_sha"] = src.get("git_sha") or ""
+                if not res["latest"] or parse_version(src.get("latest")) >= parse_version(res["latest"]):
+                    res["latest"] = src.get("latest") or res["latest"]
+                res["update_available"] = True
+                if not res.get("notes"):
+                    res["notes"] = f"Source checkout update ({res['git_sha']}) available on main."
+    except Exception:
+        pass
     return res
 
 
@@ -242,6 +350,33 @@ def auto_check_once(settings=None, shutdown_fn=None):
     except Exception:
         pass
     if mode in ("download", "install"):
+        # Source checkout: self-update by fast-forwarding main and restarting
+        # the python process (never the Windows installer - that would leave
+        # the source launcher stale and prompt again next start).
+        if res.get("git_update") and source_checkout_root():
+            if res.get("git_dirty"):
+                db.log_activity("update", f"Update v{latest} waiting (uncommitted local changes)",
+                                "Commit or stash local changes so JobPilot can fast-forward main automatically.")
+                try:
+                    notify.push("update", f"Update v{latest} waiting on local changes",
+                                "Commit/stash your local changes to let the source checkout self-update.",
+                                "settings")
+                except Exception:
+                    pass
+                return res
+            if mode == "install":
+                ok, detail = apply_git_update()
+                db.log_activity("update", f"Automatic upgrade to v{latest}", detail)
+                if ok and shutdown_fn:
+                    def _restart_source():
+                        time.sleep(4)
+                        try: shutdown_fn()
+                        except Exception: pass
+                        time.sleep(2)
+                        spawn_source_restart()
+                    threading.Thread(target=_restart_source, daemon=True,
+                                     name="jobpilot-source-update-restart").start()
+            return res
         installer = res.get("local_installer") or ""
         try:
             if not installer and res.get("installer_url"):
@@ -261,8 +396,11 @@ def auto_check_once(settings=None, shutdown_fn=None):
     return res
 
 
+AUTO_CHECK_INTERVAL = 30 * 60  # seconds between background update checks
+
+
 def start_auto_checks(shutdown_fn=None):
-    """Background thread: check shortly after startup, then daily."""
+    """Background thread: check shortly after startup, then every 30 minutes."""
     global _auto_thread
     if _auto_thread and _auto_thread.is_alive():
         return _auto_thread
@@ -275,7 +413,7 @@ def start_auto_checks(shutdown_fn=None):
                 auto_check_once(shutdown_fn=shutdown_fn)
             except Exception:
                 pass
-            if _auto_stop.wait(24 * 3600):
+            if _auto_stop.wait(AUTO_CHECK_INTERVAL):
                 break
     _auto_thread = threading.Thread(target=_loop, daemon=True, name="jobpilot-auto-updates")
     _auto_thread.start()

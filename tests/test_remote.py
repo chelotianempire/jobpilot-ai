@@ -154,12 +154,26 @@ try:
     # --- mutual exclusion: local ⇄ cloud (no duplicate sends) ---------------------
     _set_host("127.0.0.1")
     _orig_gh2 = cloudsync._gh_request
+    _gh_state = {"schedule": "active", "runs": []}
     _calls = {"n": 0}
     def _fake_gh(method, path, body=None, timeout=60):
         _calls["n"] += 1
-        return {"state": "active"}
+        if path.endswith("/runs?per_page=10"):
+            return {"workflow_runs": list(_gh_state["runs"])}
+        if path.endswith("/runs?per_page=1"):
+            return {"workflow_runs": list(_gh_state["runs"][:1])}
+        if path.endswith("/disable"):
+            _gh_state["schedule"] = "disabled"; return {}
+        if path.endswith("/enable"):
+            _gh_state["schedule"] = "active"; return {}
+        if path.endswith("/dispatches"):
+            return {}
+        if "/actions/workflows/" in path and method == "GET" and path.endswith(".yml"):
+            return {"state": _gh_state["schedule"]}
+        return {}
     cloudsync._gh_request = _fake_gh
     cloudsync._sched_cache.update(at=0.0, state="unknown")
+    _AG_scan_async_orig = _AG.scan_async
     try:
         assert cloudsync.schedule_state_cached() == "active"
         assert cloudsync.schedule_state_cached() == "active"
@@ -169,31 +183,135 @@ try:
         # dashboard surfaces the (cached) cloud state for the top-bar pill
         import jobpilot.api as _api
         assert _api.dashboard().get("cloud_schedule_state") == "disabled"
-        # scan_once refuses while cloud is active (and creates no run row)
-        _orig_cached = cloudsync.schedule_state_cached
-        cloudsync.schedule_state_cached = lambda ttl=300: "active"
+
+        # fresh read: a queued/in-progress run blocks local scans even when
+        # the schedule itself is disabled (run already queued on GitHub)
+        _gh_state["schedule"] = "disabled"
+        _gh_state["runs"] = [{"run_number": 7, "status": "in_progress", "conclusion": None, "html_url": "x"}]
+        _wf = cloudsync.workflow_run_state()
+        assert _wf["running"] and _wf["active"] and "run #7" in _wf.get("reason", ""), _wf
+        assert "run #7" in cloudsync.local_scan_block_reason()
+        # scan_once refuses while cloud is active (fresh read, not stale cache)
+        _before = db.row("SELECT COUNT(*) c FROM agent_runs")["c"]
+        _res = _AG.scan_once("test-guard")
+        assert _res.get("ok") is False and _res.get("blocked_by_cloud") is True, _res
+        assert db.row("SELECT COUNT(*) c FROM agent_runs")["c"] == _before
+        # active schedule with no running run also blocks
+        _gh_state["runs"] = []
+        _gh_state["schedule"] = "active"
+        assert cloudsync.local_scan_block_reason()
+
+        # starting the local agent refuses while a cloud run is queued/running
+        _gh_state["runs"] = [{"run_number": 8, "status": "queued", "conclusion": None, "html_url": "x"}]
         try:
-            _before = db.row("SELECT COUNT(*) c FROM agent_runs")["c"]
-            _res = _AG.scan_once("test-guard")
-            assert _res.get("ok") is False and _res.get("blocked_by_cloud") is True, _res
-            assert db.row("SELECT COUNT(*) c FROM agent_runs")["c"] == _before
-        finally:
-            cloudsync.schedule_state_cached = _orig_cached
-        # starting the local agent pauses the GitHub schedule
-        _paused = []
-        _orig_pause = cloudsync.set_schedule_enabled
-        cloudsync.set_schedule_enabled = lambda enabled: _paused.append(bool(enabled)) or {"enabled": bool(enabled)}
+            _AG.set_enabled(True); raise AssertionError("must refuse while a cloud run is queued")
+        except RuntimeError as e:
+            assert "run #8" in str(e), e
+        assert not _AG.enabled()
+        # ...but pauses an idle active schedule, verifies it off, then starts
+        _gh_state["runs"] = []
+        _gh_state["schedule"] = "active"
         _AG.scan_async = lambda why="manual": None
         try:
             _AG.set_enabled(True)
-            assert _paused == [False], _paused
+            assert _gh_state["schedule"] == "disabled", _gh_state
+            assert _AG.enabled()
         finally:
-            cloudsync.set_schedule_enabled = _orig_pause
-            del _AG.__dict__["scan_async"]
+            _AG.scan_async = _AG_scan_async_orig
+
+        # opposite direction: cloud dispatch/start refuses while a local scan
+        # is in flight, and pauses the local agent before dispatching otherwise
+        _AG.set_enabled(False)
+        _AG.scanning = True
+        try:
+            cloudsync.dispatch_run(); raise AssertionError("dispatch must refuse while local scan runs")
+        except RuntimeError as e:
+            assert "local scan is currently running" in str(e), e
+        finally:
+            _AG.scanning = False
+        _AG.scan_async = lambda why="manual": None
+        try:
+            _AG.set_enabled(True)  # schedule is disabled, no runs -> allowed
+            assert _AG.enabled()
+            _r = cloudsync.dispatch_run()
+            assert _r.get("dispatched") and _r.get("local_paused") is True, _r
+            assert not _AG.enabled(), "cloud dispatch must pause the local agent"
+            _r2 = cloudsync.set_schedule_enabled(True)
+            assert _r2.get("enabled") is True and _gh_state["schedule"] == "active", _r2
+        finally:
+            _AG.scan_async = _AG_scan_async_orig
             _AG.set_enabled(False)
+            cloudsync._sched_cache.update(at=0.0, state="unknown")
+
+        # --- automatic cloud sync: dirty marking, debounce, push, conflict ---
+        import time as _time
+        assert cloudsync.auto_sync_enabled({}) is True
+        assert cloudsync.auto_sync_enabled({"auto_cloud_sync": "false"}) is False
+        _sync_calls = []
+        _orig_meta, _orig_wfrun = cloudsync.remote_bundle_meta, cloudsync._workflow_running
+        _orig_up, _orig_down = cloudsync.sync_up, cloudsync.sync_down
+        _remote = {"updated_at": "2026-06-01T10:00:00+00:00"}
+        _AG.scanning = False
+        def _fake_up(source="manual"):
+            _sync_calls.append("up")
+            _st = cloudsync.load_sync_state()
+            _st.update({"dirty": False, "conflict": False, "last_cloud_updated_at": _remote["updated_at"]})
+            cloudsync._save_sync_state(_st)
+            return {"files": 3}
+        def _fake_down(source="manual"):
+            _sync_calls.append("down")
+            _st = cloudsync.load_sync_state()
+            _st.update({"dirty": False, "conflict": False, "last_cloud_updated_at": _remote["updated_at"]})
+            cloudsync._save_sync_state(_st)
+            return {"jobs": 1, "applications": 2, "backup": "b"}
+        try:
+            cloudsync.remote_bundle_meta = lambda timeout=15: dict(_remote)
+            cloudsync._workflow_running = lambda: False
+            cloudsync.sync_up, cloudsync.sync_down = _fake_up, _fake_down
+            cloudsync.note_schedule_state("active")
+            # clean local + newer cloud bundle -> automatic pull
+            cloudsync._save_sync_state({"last_cloud_updated_at": "2026-06-01T09:00:00+00:00",
+                                        "dirty": False, "conflict": False})
+            _tick = cloudsync.auto_sync_tick({})
+            assert _tick.get("action") == "pulled" and _sync_calls == ["down"], (_tick, _sync_calls)
+            # local edit -> debounced push once settled
+            cloudsync.mark_local_dirty("PUT /api/profile")
+            assert cloudsync.load_sync_state().get("dirty") is True
+            assert cloudsync.auto_sync_tick({}).get("action") == "deferred"
+            _st = cloudsync.load_sync_state(); _st["dirty_since"] = "2020-01-01T00:00:00+00:00"
+            cloudsync._save_sync_state(_st)
+            _tick2 = cloudsync.auto_sync_tick({})
+            assert _tick2.get("action") == "pushed" and _sync_calls[-1] == "up", (_tick2, _sync_calls)
+            # conflict: dirty local + cloud moved since baseline -> pause, no push
+            cloudsync._save_sync_state({"last_cloud_updated_at": "2026-06-01T09:00:00+00:00",
+                                        "dirty": True, "conflict": False,
+                                        "dirty_since": "2020-01-01T00:00:00+00:00"})
+            _tick3 = cloudsync.auto_sync_tick({})
+            assert _tick3.get("action") == "conflict", _tick3
+            assert cloudsync.load_sync_state().get("conflict") is True
+            assert _sync_calls == ["down", "up"], _sync_calls
+            assert cloudsync.auto_sync_tick({}).get("action") == "conflict"
+            # disabled setting is a no-op
+            assert cloudsync.auto_sync_tick({"auto_cloud_sync": "false"}) == {"action": "disabled"}
+        finally:
+            cloudsync.remote_bundle_meta, cloudsync._workflow_running = _orig_meta, _orig_wfrun
+            cloudsync.sync_up, cloudsync.sync_down = _orig_up, _orig_down
+            cloudsync._save_sync_state({})
+
+        # local lease publishing (read back by the cloud workflow guard)
+        assert cloudsync.publish_local_executor_state(False, False, force=True) is True
+        _ls = cloudsync.local_executor_state()
+        assert _ls["active"] is False and _ls["branch"] == "jobpilot-state", _ls
+        assert cloudsync.publish_local_executor_state(True, False, force=True) is True
+        assert cloudsync.local_executor_state()["active"] is True
+        cloudsync.publish_local_executor_state(False, False, force=True)
+        # the workflow checks that lease before running
+        _wf_txt = (Path(__file__).resolve().parent.parent / ".github" / "workflows" / "jobpilot-agent.yml").read_text(encoding="utf-8")
+        assert "jobpilot-state" in _wf_txt and "needs: guard" in _wf_txt and "run_cloud" in _wf_txt
     finally:
         cloudsync._gh_request = _orig_gh2
         cloudsync._sched_cache.update(at=0.0, state="unknown")
+        _AG.scan_async = _AG_scan_async_orig
 
     # --- cloud review band (55-69) sends at threshold 55; locally only drafts ----
     from jobpilot import agent as agent_mod

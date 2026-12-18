@@ -1,5 +1,34 @@
 # Changelog
 
+## v1.1.16 — Fresh profile-driven hunting, auto cloud sync & self-update
+
+### Highlights
+- **Intelligent fresh hunting:** each run rotates profile-driven title
+  searches/pages instead of repeating one fixed list. MyJobMag now also reads
+  its public XML feed; BrighterMonday rotates deeper finance/secondary pages;
+  postings older than 14 days are dropped unless their deadline is still open.
+- **New email-rich Kenyan sources:** Corporate Staffing Services (public
+  WordPress tag RSS feed) and Ajiraplex (public Kenya partner JSON feed with
+  bounded detail enrichment). Cloudflare `data-cfemail` obfuscation is decoded
+  for JobWebKenya detail pages. Board service addresses stay excluded.
+- **More conversions from existing handoffs:** detail enrichment never erases
+  a stored employer email when the detail page omits it or fails; the manual
+  queue conversion uses stored emails with zero network calls and enforces the
+  same threshold/recommendation/requirements gate for unattended auto-send.
+- **Automatic encrypted local ↔ cloud sync:** while the GitHub cloud schedule
+  is ACTIVE the desktop app pulls newer bundles (backup first), publishes
+  local edits after debounce, and pauses safely on conflict. Cloud Hub and
+  Settings show/control it.
+- **Automatic self-update by default:** installer mode is `install` (30-min
+  background checks); clean source checkouts fast-forward `origin/main` and
+  restart, dirty trees are left untouched.
+- **Strict mutual exclusion:** desktop lease published to `jobpilot-state`
+  (240s TTL); workflow `guard` skips cloud runs while the local executor is
+  active. Local scans/dispatch refuse while a cloud run is scheduled/running.
+- Regression tests added for new parsers/fetchers, rotation/freshness,
+  Cloudflare decoding, stored-email preservation, threshold-gated manual
+  conversion and auto-sync/self-update/lease behavior.
+
 ## v1.1.15 — Cloud Hub GitHub-Actions controls + remote-migration completion
 
 ### Highlights

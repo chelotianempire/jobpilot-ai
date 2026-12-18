@@ -19,13 +19,34 @@ Two families, both used by the Cloud Hub page:
    setting when set, otherwise the signed-in `gh` CLI on this PC.
 """
 import base64, json, os, re, shutil, subprocess, tempfile, threading, time, urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import clouddata, db
 
 WORKFLOW = "jobpilot-agent.yml"
 _SYNC_LOCK = threading.Lock()
+_SYNC_STATE_FILE = "cloud-sync-state.json"
+_AUTO_STOP = threading.Event()
+_AUTO_THREAD = None
+# The local desktop app publishes a tiny plaintext lease on its own branch so
+# the GitHub workflow can refuse to run while this PC is the active executor.
+# It contains no personal data or credentials - only booleans/timestamps.
+LOCAL_LOCK_BRANCH = "jobpilot-state"
+LOCAL_LOCK_PATH = "local.json"
+LOCAL_LOCK_TTL = 240  # seconds; a crashed PC's lease expires safely
+_LOCAL_LOCK_WRITE_LOCK = threading.Lock()
+_LOCAL_LOCK_BRANCH_READY = False
+_LOCAL_STATE = {"active": False, "agent_enabled": False, "scanning": False,
+                "last_write_at": 0.0, "last_error": "", "payload": {}}
+_HEARTBEAT_STOP = threading.Event()
+_HEARTBEAT_THREAD = None
+
+
+def _cloud_mode():
+    return os.environ.get("JOBPILOT_CLOUD", "").strip().lower() in ("1", "true", "yes")
+
+
 _CRON_RE = re.compile(r"^[\d\*\/,\-]{1,6} [\d\*\/,\-]{1,6} [\d\*\/,\-]{1,6} [\d\*\/,\-]{1,6} [\d\*\/,\-]{1,6}$")
 _SLUG_RE = re.compile(r"^[\w.-]+/[\w.-]+$")
 
@@ -89,15 +110,17 @@ def gh_cli_available():
 
 
 def dispatch_run():
+    prep = prepare_for_cloud()
     _gh_request("POST", f"/repos/{repo_slug()}/actions/workflows/{WORKFLOW}/dispatches", {"ref": "main"})
-    return {"dispatched": True, "repo": repo_slug(), "workflow": WORKFLOW}
+    return {"dispatched": True, "repo": repo_slug(), "workflow": WORKFLOW, **prep}
 
 
 def set_schedule_enabled(enabled):
+    prep = prepare_for_cloud() if enabled else {}
     verb = "enable" if enabled else "disable"
     _gh_request("POST", f"/repos/{repo_slug()}/actions/workflows/{WORKFLOW}/{verb}")
     _sched_cache.update(at=time.time(), state="active" if enabled else "disabled")
-    return {"enabled": bool(enabled)}
+    return {"enabled": bool(enabled), **prep}
 
 
 def _workflow_path():
@@ -146,6 +169,143 @@ def last_runs(limit=3):
                 for r in (data.get("workflow_runs") or [])]
     except Exception:
         return []
+
+
+def _run_summary(r):
+    return {"number": r.get("run_number"), "status": r.get("status") or "",
+            "conclusion": r.get("conclusion") or "", "event": r.get("event") or "",
+            "created_at": r.get("created_at") or "", "html_url": r.get("html_url") or ""}
+
+
+def workflow_run_state(timeout=15):
+    """Fresh GitHub view of the cloud executor. Never raises.
+
+    ``active`` means the workflow schedule is enabled OR a run is queued /
+    in progress. Local starts/scans must refuse while this is true (when the
+    state is reachable); the cloud workflow has the mirror-image local lease
+    check before it runs."""
+    out = {"reachable": False, "schedule": "unknown", "runs": [], "active_runs": [],
+           "running": False, "active": False, "reason": ""}
+    try:
+        st = schedule_state(timeout=timeout) or "unknown"
+    except Exception:
+        st = "unknown"
+    out["schedule"] = st
+    if st != "unknown":
+        out["reachable"] = True
+        note_schedule_state(st)
+    try:
+        data = _gh_request("GET", f"{_workflow_path()}/runs?per_page=10", timeout=timeout) or {}
+        runs = list(data.get("workflow_runs") or [])
+        out["reachable"] = True
+        out["runs"] = [_run_summary(r) for r in runs[:10]]
+        out["active_runs"] = [_run_summary(r) for r in runs
+                              if str(r.get("status") or "").lower() != "completed"]
+        out["running"] = bool(out["active_runs"])
+    except Exception:
+        pass
+    out["active"] = bool(out["running"] or out["schedule"] == "active")
+    if out["running"]:
+        r = out["active_runs"][0]
+        out["reason"] = (f"Cloud workflow run #{r.get('number')} is {r.get('status') or 'queued/running'} "
+                         "on GitHub - wait for it to finish before running on this PC.")
+    elif out["schedule"] == "active":
+        out["reason"] = ("The GitHub cloud schedule is ACTIVE - pause it in Cloud Hub before running "
+                         "on this PC, so the same jobs cannot be applied to twice.")
+    return out
+
+
+def local_scan_block_reason(timeout=12):
+    """Reason a local desktop scan must not start, or '' when it is safe.
+
+    Uses a fresh GitHub read (schedule + recent runs) rather than the short
+    cache so a just-dispatched run cannot slip through. Unknown/offline
+    GitHub state does not block local work (the local lease still protects
+    the cloud side once the app can reach GitHub)."""
+    if _cloud_mode() or not guard_enabled():
+        return ""
+    try:
+        from . import account as _acct
+        if _acct.server_exposed():
+            return ""
+    except Exception:
+        pass
+    st = workflow_run_state(timeout=timeout)
+    return st.get("reason") or "" if st.get("reachable") and st.get("active") else ""
+
+
+def prepare_local_agent_start(timeout=20):
+    """Desktop guard: check the cloud first, pause its schedule when it is
+    idle, then let the caller enable the local agent.
+
+    Raises RuntimeError (and leaves the local agent disabled) when a cloud
+    run is queued/in progress or when the schedule cannot be verified off."""
+    if _cloud_mode() or not guard_enabled():
+        return {"ok": True, "guarded": False, "paused_cloud": False}
+    try:
+        from . import account as _acct
+        if _acct.server_exposed():
+            return {"ok": True, "guarded": False, "paused_cloud": False}
+    except Exception:
+        pass
+    st = workflow_run_state(timeout=timeout)
+    if st.get("running"):
+        raise RuntimeError(st.get("reason") or
+                           "A cloud workflow run is queued/running on GitHub - local agent not started.")
+    paused = False
+    if st.get("schedule") == "active":
+        try:
+            set_schedule_enabled(False)
+            paused = True
+        except Exception as e:
+            raise RuntimeError(
+                "The GitHub cloud schedule is ACTIVE and could not be paused "
+                f"({type(e).__name__}: {e}). Local agent not started to prevent duplicate applications."
+            ) from e
+        # Verify the pause took effect and that no run raced in while we did it.
+        verify = None
+        for _ in range(3):
+            verify = workflow_run_state(timeout=timeout)
+            if verify.get("schedule") != "active":
+                break
+            time.sleep(1)
+        if verify and verify.get("running"):
+            raise RuntimeError("A cloud run started while pausing the schedule - local agent not started "
+                               "to prevent duplicate applications.")
+        if verify and verify.get("schedule") == "active":
+            raise RuntimeError("The GitHub cloud schedule is still active after pausing - local agent not started.")
+        if verify and verify.get("schedule") == "unknown":
+            raise RuntimeError("Could not verify that the GitHub cloud schedule was paused - local agent not started.")
+        db.log_activity("cloud", "Cloud schedule auto-paused (local agent started)",
+                        "GitHub Actions runs paused so only this PC sends - resume them from Cloud Hub.")
+    return {"ok": True, "guarded": True, "paused_cloud": paused,
+            "cloud_schedule": st.get("schedule") or "unknown", "reachable": st.get("reachable", False)}
+
+
+def prepare_for_cloud(timeout=20):
+    """Desktop guard for the opposite direction: before dispatching a cloud
+    run or re-enabling its schedule, stop the local agent and verify no local
+    scan is in flight. Raises RuntimeError instead of racing the cloud."""
+    if _cloud_mode() or not guard_enabled():
+        return {"local_paused": False}
+    try:
+        from . import account as _acct
+        if _acct.server_exposed():
+            return {"local_paused": False}
+    except Exception:
+        pass
+    from .agent import AGENT
+    if AGENT.scanning:
+        raise RuntimeError("A local scan is currently running on this PC - wait for it to finish "
+                           "before starting a cloud run.")
+    paused = False
+    if AGENT.enabled():
+        AGENT.set_enabled(False)
+        paused = True
+    if AGENT.scanning:  # a scheduled local scan may have started during the pause
+        raise RuntimeError("A local scan started on this PC - wait for it to finish before starting a cloud run.")
+    publish_local_executor_state(False, False, force=True, timeout=timeout)
+    return {"local_paused": paused}
 
 
 def _contents(path, ref=None):
@@ -215,14 +375,187 @@ def _remote_url():
     return base.replace("https://", f"https://x-access-token:{tok}@", 1) if tok else base
 
 
-def sync_up():
+# --------------------------------------------------------------------------
+# Local executor lease (read by the GitHub workflow before every cloud run)
+# --------------------------------------------------------------------------
+
+def _ensure_local_lock_branch(timeout=15):
+    global _LOCAL_LOCK_BRANCH_READY
+    if _LOCAL_LOCK_BRANCH_READY:
+        return
+    slug = repo_slug()
+    try:
+        _gh_request("GET", f"/repos/{slug}/git/ref/heads/{LOCAL_LOCK_BRANCH}", timeout=timeout)
+        _LOCAL_LOCK_BRANCH_READY = True
+        return
+    except Exception:
+        pass
+    main = _gh_request("GET", f"/repos/{slug}/git/ref/heads/main", timeout=timeout) or {}
+    sha = (main.get("object") or {}).get("sha") or ""
+    if not sha:
+        raise RuntimeError("main branch ref not found - cannot create the local-executor lease branch")
+    try:
+        _gh_request("POST", f"/repos/{slug}/git/refs",
+                    {"ref": f"refs/heads/{LOCAL_LOCK_BRANCH}", "sha": sha}, timeout=timeout)
+    except Exception:
+        # Another writer may have created it between our GET and POST.
+        _gh_request("GET", f"/repos/{slug}/git/ref/heads/{LOCAL_LOCK_BRANCH}", timeout=timeout)
+    _LOCAL_LOCK_BRANCH_READY = True
+
+
+def _put_local_lock(payload, timeout=12):
+    global _LOCAL_LOCK_BRANCH_READY
+    slug = repo_slug()
+    _ensure_local_lock_branch(timeout=timeout)
+    sha = ""
+    try:
+        cur = _gh_request("GET", f"/repos/{slug}/contents/{LOCAL_LOCK_PATH}?ref={LOCAL_LOCK_BRANCH}",
+                          timeout=timeout) or {}
+        sha = str(cur.get("sha") or "")
+    except Exception:
+        sha = ""
+    body = {"message": "JobPilot: local executor lease",
+            "content": base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii"),
+            "branch": LOCAL_LOCK_BRANCH}
+    if sha:
+        body["sha"] = sha
+    try:
+        return _gh_request("PUT", f"/repos/{slug}/contents/{LOCAL_LOCK_PATH}", body, timeout=timeout)
+    except Exception:
+        # The branch may have been deleted or our cached "ready" flag stale.
+        _LOCAL_LOCK_BRANCH_READY = False
+        _ensure_local_lock_branch(timeout=timeout)
+        try:
+            cur = _gh_request("GET", f"/repos/{slug}/contents/{LOCAL_LOCK_PATH}?ref={LOCAL_LOCK_BRANCH}",
+                              timeout=timeout) or {}
+            if cur.get("sha"):
+                body["sha"] = str(cur.get("sha"))
+            else:
+                body.pop("sha", None)
+        except Exception:
+            body.pop("sha", None)
+        return _gh_request("PUT", f"/repos/{slug}/contents/{LOCAL_LOCK_PATH}", body, timeout=timeout)
+
+
+def publish_local_executor_state(agent_enabled=False, scanning=False, force=False, timeout=12):
+    """Publish/refresh the local desktop lease. Best-effort; never raises."""
+    active = bool(agent_enabled or scanning)
+    now = datetime.now(timezone.utc)
+    payload = {"active": active, "agent_enabled": bool(agent_enabled), "scanning": bool(scanning),
+               "updated_at": now.isoformat(timespec="seconds"),
+               "expires_at": (now + timedelta(seconds=LOCAL_LOCK_TTL)).isoformat(timespec="seconds"),
+               "source": "jobpilot-desktop"}
+    with _LOCAL_LOCK_WRITE_LOCK:
+        last = _LOCAL_STATE.get("payload") or {}
+        same = (bool(last.get("active")) == active
+                and bool(last.get("agent_enabled")) == bool(agent_enabled)
+                and bool(last.get("scanning")) == bool(scanning))
+        if not force and same and (time.time() - float(_LOCAL_STATE.get("last_write_at") or 0)) < 45:
+            return True
+        try:
+            _put_local_lock(payload, timeout=timeout)
+            _LOCAL_STATE.update({"active": active, "agent_enabled": bool(agent_enabled),
+                                 "scanning": bool(scanning), "last_write_at": time.time(),
+                                 "last_error": "", "payload": payload})
+            return True
+        except Exception as e:
+            _LOCAL_STATE["last_error"] = f"{type(e).__name__}: {e}"[:300]
+            return False
+
+
+def local_executor_state():
+    return {"active": bool(_LOCAL_STATE.get("active")),
+            "agent_enabled": bool(_LOCAL_STATE.get("agent_enabled")),
+            "scanning": bool(_LOCAL_STATE.get("scanning")),
+            "last_write_at": (datetime.fromtimestamp(float(_LOCAL_STATE.get("last_write_at") or 0),
+                                                     timezone.utc).isoformat(timespec="seconds")
+                              if _LOCAL_STATE.get("last_write_at") else ""),
+            "last_error": _LOCAL_STATE.get("last_error") or "",
+            "branch": LOCAL_LOCK_BRANCH, "path": LOCAL_LOCK_PATH, "ttl_sec": LOCAL_LOCK_TTL}
+
+
+def remote_local_lock_state(timeout=12):
+    """Read the desktop lease from GitHub. Used by headless cloud runs too."""
+    slug = repo_slug()
+    tok = ((db.get_settings().get("github_token") or "").strip()
+           or os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "")
+    url = (f"https://raw.githubusercontent.com/{slug}/{LOCAL_LOCK_BRANCH}/{LOCAL_LOCK_PATH}"
+           f"?ts={int(time.time())}")
+    headers = {"User-Agent": "JobPilotAI", "Cache-Control": "no-cache"}
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+    try:
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            st = json.loads(r.read().decode("utf-8", "ignore") or "{}")
+        if not isinstance(st, dict):
+            return {"active": False, "reachable": True, "expired": False, "state": {}}
+        active = bool(st.get("active"))
+        expired = False
+        exp = str(st.get("expires_at") or "")
+        if active and exp:
+            try:
+                dt = datetime.fromisoformat(exp.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                if dt <= datetime.now(timezone.utc):
+                    active = False
+                    expired = True
+            except Exception:
+                pass
+        return {"active": active, "reachable": True, "expired": expired, "state": st}
+    except Exception as e:
+        return {"active": False, "reachable": False, "expired": False, "state": {},
+                "detail": f"{type(e).__name__}: {e}"[:300]}
+
+
+def start_local_lock_heartbeat():
+    """Keep the local lease fresh while the desktop agent/scan is active."""
+    global _HEARTBEAT_THREAD
+    if _HEARTBEAT_THREAD and _HEARTBEAT_THREAD.is_alive():
+        return _HEARTBEAT_THREAD
+    _HEARTBEAT_STOP.clear()
+
+    def _loop():
+        if _HEARTBEAT_STOP.wait(5):
+            return
+        while not _HEARTBEAT_STOP.is_set():
+            try:
+                if not _cloud_mode() and guard_enabled():
+                    from . import account as _acct
+                    if not _acct.server_exposed():
+                        from .agent import AGENT
+                        enabled = bool(AGENT.enabled())
+                        scanning = bool(AGENT.scanning)
+                        if enabled or scanning or _LOCAL_STATE.get("active"):
+                            publish_local_executor_state(enabled, scanning, force=False)
+            except Exception:
+                pass
+            if _HEARTBEAT_STOP.wait(30):
+                break
+
+    _HEARTBEAT_THREAD = threading.Thread(target=_loop, daemon=True, name="jobpilot-local-lock")
+    _HEARTBEAT_THREAD.start()
+    return _HEARTBEAT_THREAD
+
+
+def stop_local_lock_heartbeat(publish_inactive=True):
+    _HEARTBEAT_STOP.set()
+    if publish_inactive:
+        try:
+            publish_local_executor_state(False, False, force=True, timeout=6)
+        except Exception:
+            pass
+
+
+def sync_up(source="manual"):
     if not _SYNC_LOCK.acquire(blocking=False):
         raise RuntimeError("a sync is already in progress")
     tmp = Path(tempfile.mktemp(suffix=".enc"))
     try:
         key, created = clouddata.ensure_local_key(str(db.DATA_DIR))
         meta = clouddata.pack(str(db.DATA_DIR), str(tmp), key)
-        meta["source"] = "app-sync-up"
+        meta["source"] = "app-sync-up" if source == "manual" else "app-auto-sync-up"
         clouddata.push_bundle(str(tmp), meta, remote=f"https://github.com/{repo_slug()}.git")
         out = {"pushed": True, "files": meta.get("files"), "enc_bytes": meta.get("enc_bytes"),
                "updated_at": meta.get("updated_at"), "new_key_created": created}
@@ -230,6 +563,13 @@ def sync_up():
             out["warning"] = ("a NEW cloud-data key was created (none existed) — run Seed Cloud Data.bat "
                               "once so the key is also published to the GitHub secret, or the scheduled "
                               "runs cannot decrypt this bundle")
+        _st = load_sync_state()
+        _now = db.now_iso()
+        _st.update({"last_cloud_updated_at": meta.get("updated_at") or _st.get("last_cloud_updated_at", ""),
+                    "dirty": False, "conflict": False, "dirty_reason": "",
+                    "last_push_at": _now, "last_sync_at": _now,
+                    "last_action": "push", "last_error": "", "last_source": source})
+        _save_sync_state(_st)
         return out
     finally:
         try: tmp.unlink(missing_ok=True)
@@ -237,7 +577,7 @@ def sync_up():
         _SYNC_LOCK.release()
 
 
-def sync_down():
+def sync_down(source="manual"):
     from . import cloudflare as cf_mod
     from .agent import AGENT
     if AGENT.scanning:
@@ -246,6 +586,8 @@ def sync_down():
         raise RuntimeError("a sync is already in progress")
     data_dir = Path(db.DATA_DIR)
     key_file = data_dir / "cloud-data.key"
+    state_path = data_dir / _SYNC_STATE_FILE
+    state_raw = state_path.read_bytes() if state_path.is_file() else None
     backup = data_dir.parent / f"{data_dir.name}-backup-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
     restarted = False
     try:
@@ -280,12 +622,24 @@ def sync_down():
         key_file.write_bytes(key_bytes)  # bundle excludes the key by design; put it back
         try: os.chmod(key_file, 0o600)
         except Exception: pass
+        if state_raw is not None:  # local-only sync state, not part of the bundle
+            try: state_path.write_bytes(state_raw)
+            except Exception: pass
         db.connect()
         db.set_settings({"agent_enabled": old_agent})
         AGENT._stop = threading.Event()
         AGENT.scanning = False
         AGENT.start_thread()
         restarted = True
+        _remote_ts = str(((_info or {}).get("meta") or {}).get("updated_at") or "")
+        _st = load_sync_state()
+        _now = db.now_iso()
+        _st.update({"last_cloud_updated_at": _remote_ts or _st.get("last_cloud_updated_at", ""),
+                    "dirty": False, "conflict": False, "dirty_reason": "",
+                    "last_pull_at": _now, "last_sync_at": _now,
+                    "last_action": "pull", "last_error": "", "last_source": source})
+        _save_sync_state(_st)
+        _prune_sync_backups(data_dir, keep=5)
         return {"synced": True, "backup": str(backup),
                 "jobs": db.row("SELECT COUNT(*) c FROM jobs")["c"],
                 "applications": db.row("SELECT COUNT(*) c FROM applications")["c"]}
@@ -310,3 +664,233 @@ def sync_down():
         raise RuntimeError(f"sync-down failed ({type(e).__name__}: {e}) — previous data restored from {backup}")
     finally:
         _SYNC_LOCK.release()
+
+
+# --------------------------------------------------------------------------
+# Automatic cloud sync (cloud schedule active) + local-only sync state
+# --------------------------------------------------------------------------
+
+def auto_sync_enabled(settings=None):
+    s = settings if settings is not None else db.get_settings()
+    return str(s.get("auto_cloud_sync", "true")).strip().lower() not in ("0", "false", "off", "no", "disabled")
+
+
+def _sync_state_path():
+    return Path(db.DATA_DIR) / _SYNC_STATE_FILE
+
+
+def load_sync_state():
+    try:
+        p = _sync_state_path()
+        if p.is_file():
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
+def _save_sync_state(st):
+    try:
+        p = _sync_state_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(st, indent=2), encoding="utf-8")
+        os.replace(tmp, p)
+        return True
+    except Exception:
+        return False
+
+
+def sync_state_summary():
+    st = load_sync_state()
+    return {k: st.get(k) for k in (
+        "last_cloud_updated_at", "dirty", "conflict", "dirty_since", "dirty_reason",
+        "last_sync_at", "last_pull_at", "last_push_at", "last_action", "last_error")}
+
+
+def mark_local_dirty(reason=""):
+    """Called after local UI data edits so automatic sync can seed them safely."""
+    if os.environ.get("JOBPILOT_CLOUD", "").strip().lower() in ("1", "true", "yes"):
+        return
+    try:
+        st = load_sync_state()
+        if not st.get("dirty"):
+            st["dirty_since"] = db.now_iso()
+            st["dirty_reason"] = str(reason or "")[:200]
+        st["dirty"] = True
+        _save_sync_state(st)
+    except Exception:
+        pass
+
+
+def _prune_sync_backups(data_dir, keep=5):
+    try:
+        parent = Path(data_dir).parent
+        prefix = f"{Path(data_dir).name}-backup-"
+        dirs = sorted([p for p in parent.iterdir() if p.is_dir() and p.name.startswith(prefix)],
+                      key=lambda p: p.name, reverse=True)
+        for old in dirs[keep:]:
+            shutil.rmtree(old, ignore_errors=True)
+    except Exception:
+        pass
+
+
+def remote_bundle_meta(timeout=15):
+    """Read meta.json from the public cloud-data branch without API rate limits."""
+    slug = repo_slug()
+    url = f"https://raw.githubusercontent.com/{slug}/{clouddata.BRANCH}/meta.json?ts={int(time.time())}"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "JobPilotAI", "Cache-Control": "no-cache"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8", "ignore"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    try:
+        return bundle_meta() or {}
+    except Exception:
+        return {}
+
+
+def _workflow_running():
+    try:
+        data = _gh_request("GET", f"{_workflow_path()}/runs?per_page=1", timeout=15) or {}
+        runs = data.get("workflow_runs") or []
+        if not runs:
+            return False
+        st = runs[0].get("status") or ""
+        return bool(st and st != "completed")
+    except Exception:
+        return False
+
+
+def auto_sync_tick(settings=None):
+    """One safe auto-sync pass. Never raises in the background loop.
+
+    Only runs while the GitHub cloud schedule is ACTIVE (the cloud is the
+    executor, local agent paused):
+      - clean local copy + newer cloud bundle -> automatic pull (backup first)
+      - local edit pending + cloud unchanged since last sync -> debounced push
+      - local edit pending + cloud changed first -> conflict (no data loss)
+    """
+    settings = settings if settings is not None else db.get_settings()
+    if not auto_sync_enabled(settings):
+        return {"action": "disabled"}
+    if os.environ.get("JOBPILOT_CLOUD", "").strip().lower() in ("1", "true", "yes"):
+        return {"action": "cloud-mode"}
+    try:
+        from . import account as _acct
+        if _acct.server_exposed():
+            return {"action": "server-mode"}
+    except Exception:
+        pass
+    try:
+        from .agent import AGENT
+        if AGENT.scanning:
+            return {"action": "busy"}
+    except Exception:
+        pass
+    if schedule_state_cached() != "active":
+        return {"action": "schedule-not-active"}
+    meta = remote_bundle_meta()
+    remote_ts = str((meta or {}).get("updated_at") or "")
+    if not remote_ts:
+        return {"action": "no-cloud-bundle"}
+    state = load_sync_state()
+    marker = str(state.get("last_cloud_updated_at") or "")
+    if state.get("conflict"):
+        return {"action": "conflict", "detail": state.get("last_error", "")}
+    if state.get("dirty"):
+        try:
+            ds = datetime.fromisoformat(str(state.get("dirty_since") or "").replace("Z", "+00:00"))
+            if (datetime.now(ds.tzinfo) - ds).total_seconds() < 15:
+                return {"action": "deferred"}
+        except Exception:
+            pass
+        if _workflow_running():
+            return {"action": "deferred-cloud-run"}
+        if marker and remote_ts != marker:
+            msg = ("Cloud bundle changed while local edits were unsynced - automatic sync paused. "
+                   "Use Sync PC from cloud or Sync cloud from PC to resolve.")
+            state.update({"conflict": True, "last_error": msg, "last_action": "conflict"})
+            _save_sync_state(state)
+            db.log_activity("cloud", "Auto-sync paused: cloud changed during local edit", msg)
+            try:
+                from . import notify
+                notify.push("cloud", "Cloud sync needs your choice", msg, "cloud")
+            except Exception:
+                pass
+            return {"action": "conflict", "detail": msg}
+        try:
+            r = sync_up(source="auto")
+            db.log_activity("cloud", "Auto-synced local changes -> cloud",
+                            f"{r.get('files')} files pushed")
+            return {"action": "pushed", "result": r}
+        except Exception as e:
+            state = load_sync_state()
+            state["last_error"] = str(e)[:300]
+            state["last_action"] = "push-error"
+            _save_sync_state(state)
+            return {"action": "push-error", "detail": str(e)[:300]}
+    if not marker:
+        # First run: only pull when the cloud bundle is clearly newer than the
+        # local database; otherwise record the baseline and let local edits push.
+        try:
+            remote_dt = datetime.fromisoformat(remote_ts.replace("Z", "+00:00"))
+            local_mtime = (Path(db.DATA_DIR) / "jobpilot.db").stat().st_mtime
+            if remote_dt.timestamp() > local_mtime + 30:
+                if _workflow_running():
+                    return {"action": "deferred-cloud-run"}
+                r = sync_down(source="auto")
+                db.log_activity("cloud", "Auto-synced PC <- cloud",
+                                f"{r.get('jobs')} jobs, {r.get('applications')} applications (backup: {r.get('backup')})")
+                return {"action": "pulled", "result": r}
+        except Exception:
+            pass
+        state = load_sync_state()
+        state.update({"last_cloud_updated_at": remote_ts, "last_action": "baseline", "last_error": ""})
+        _save_sync_state(state)
+        return {"action": "baseline", "updated_at": remote_ts}
+    if remote_ts > marker:
+        if _workflow_running():
+            return {"action": "deferred-cloud-run"}
+        try:
+            r = sync_down(source="auto")
+            db.log_activity("cloud", "Auto-synced PC <- cloud",
+                            f"{r.get('jobs')} jobs, {r.get('applications')} applications (backup: {r.get('backup')})")
+            return {"action": "pulled", "result": r}
+        except Exception as e:
+            state = load_sync_state()
+            state["last_error"] = str(e)[:300]
+            state["last_action"] = "pull-error"
+            _save_sync_state(state)
+            return {"action": "pull-error", "detail": str(e)[:300]}
+    return {"action": "up-to-date"}
+
+
+def start_auto_sync():
+    """Background thread: automatic local<->cloud sync every 2 minutes."""
+    global _AUTO_THREAD
+    if _AUTO_THREAD and _AUTO_THREAD.is_alive():
+        return _AUTO_THREAD
+    _AUTO_STOP.clear()
+    def _loop():
+        if _AUTO_STOP.wait(15):
+            return
+        while not _AUTO_STOP.is_set():
+            try:
+                auto_sync_tick()
+            except Exception:
+                pass
+            if _AUTO_STOP.wait(120):
+                break
+    _AUTO_THREAD = threading.Thread(target=_loop, daemon=True, name="jobpilot-auto-cloud-sync")
+    _AUTO_THREAD.start()
+    return _AUTO_THREAD
+
+
+def stop_auto_sync():
+    _AUTO_STOP.set()

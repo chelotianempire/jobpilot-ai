@@ -178,6 +178,36 @@ assert "QuickBooks" in gen["body"]
 # blank fields are omitted, never invented
 gen2 = generate({}, {"title":"Clerk","company":"X"}, [])
 assert "Please refer to my attached CV" in gen2["body"]
+# Placeholder AI drafts ("..." echoed from the JSON schema) are rejected so
+# the local template is used instead of sending a signature-only email.
+from jobpilot.generator import draft_is_complete as _draft_ok, _clip_words as _clipw
+assert _draft_ok(gen) and _draft_ok(gen2)
+assert not _draft_ok({"subject": "...", "body": "...\n", "cover_letter": "..."})
+assert not _draft_ok({"subject": "Application for Accountant", "body": "Dear Hiring Team,", "cover_letter": "..."})
+assert "…" not in _clipw("Reduced processing time by 40% through automation of bank statements " * 4, 120)
+# A real duty sentence (the one that used to be cut at "at…") stays whole.
+_duty_full = ("Strengthened reporting, internal controls, audit support, and process automation, "
+              "reducing bank statement processing time by at least 10% and operational costs by at least 20%.")
+assert _duty_full in generate(dict(profile, experience="Financial Controls: " + _duty_full), job, [])["body"]
+import jobpilot.llm as _llmmod
+_ocfg, _ochat = _llmmod.configured_for, _llmmod.chat_auto
+_llmmod.configured_for = lambda s, a: True
+_llmmod.chat_auto = lambda *a, **k: ('{"subject": "...", "body": "...", "cover_letter": "..."}', {"model": "free-router"})
+try:
+    assert _llmmod.generate_application({}, profile, job, []) is None
+finally:
+    _llmmod.configured_for, _llmmod.chat_auto = _ocfg, _ochat
+# Clipped highlights drop the role/date header and never end mid-sentence with "…".
+_rich = dict(profile, experience=("Treasury Accountant, Fargo Group Kenya, July 2025 to July 2026, Treasury Operations: "
+    "Managed cash balances across 21+ branches supporting KES 20M+ monthly transactions.; "
+    "Accounts Assistant, Paradigm Ventures Ltd, February 2025 to June 2025, Managed supplier payments, "
+    "reconciliations, and invoice verification for third-party travel suppliers for over 20 clients."))
+_gen_rich = generate(_rich, job, ["CV.pdf"])
+assert "…" not in _gen_rich["body"], _gen_rich["body"]
+assert "Accounts Assistant, Paradigm Ventures" not in _gen_rich["body"]
+assert "Please find my CV attached" in _gen_rich["body"]
+# CV attachment resolution is covered at the end of this file (after all
+# existing pipeline tests, since it inserts a vault document row).
 
 text, status = extract("cv.txt", b"Jane Doe\njane@example.com\nSkills: Python, Excel\nBachelor degree")
 sug = suggest_profile_fields(text)
@@ -280,15 +310,15 @@ assert jid3 == jid and not is_new3, (jid3, jid)
 from jobpilot.agent import submit_application
 gj, _ = db.upsert_job({"title":"Bookkeeper","company":"Gate Co","url":"https://example.com/gate1",
   "apply_email":"hire@gateco.com","description":"Bookkeeper role, Excel."})
-gapp = prepare_application(gj, db.get_profile(), auto_approve=True)
+gapp = prepare_application(gj, profile, auto_approve=True)
 assert gapp["status"] == "Prepared", gapp["status"]
-ok, detail = submit_application(gapp["id"])  # SMTP not configured in test DB
+ok, detail = submit_application(gapp["id"], profile=profile)  # SMTP not configured in test DB
 assert not ok and detail == "smtp-not-configured", (ok, detail)
 gj2, _ = db.upsert_job({"title":"Payroll Clerk","company":"Gate Co","url":"https://example.com/gate2",
   "apply_email":"hire@gateco.com","description":"Payroll role."})
-gapp2 = prepare_application(gj2, db.get_profile())  # manual approval path
+gapp2 = prepare_application(gj2, profile)  # manual approval path
 assert gapp2["status"] == "Awaiting approval", gapp2["status"]
-ok2, detail2 = submit_application(gapp2["id"])
+ok2, detail2 = submit_application(gapp2["id"], profile=profile)
 assert not ok2 and detail2 == "approval-required", (ok2, detail2)
 
 # local account: hashed password, lock state
@@ -1081,7 +1111,8 @@ _agent_mod.discovery._fetch_html_browser = lambda url, timeout=15: (
     "<html><body><p>Method of application: send your application to hr@clouddetail.co.ke.</p></body></html>"
     if "cloud-detail" in (url or "") else "<html><body><p>Apply on our careers page online.</p></body></html>")
 db.set_settings({"sources": "myjobmag", "automation_mode": "approval"})  # cloud overrides approval-first to auto
-db.update_profile({"apply_scope": "all", "locations_pref": "Nairobi, Remote", "target_titles": "Accountant, Finance Officer",
+db.update_profile({"full_name": "Jane Doe", "email": "jane@example.com", "phone": "+254711122233",
+                   "location": "Nairobi", "apply_scope": "all", "locations_pref": "Nairobi, Remote", "target_titles": "Accountant, Finance Officer",
                    "skills": "Excel, QuickBooks, Accounting", "experience": "4 years accountant",
                    "summary": "Accountant with 4 years experience", "education": "BCom degree, University of Nairobi, 2022",
                    "min_salary": "5000"})
@@ -1201,5 +1232,76 @@ assert _bapp and _bapp["recipient"] == "hr@boardaddr.co.ke", _bapp
 db.execute("UPDATE applications SET recipient='services@myjobmag.co.ke', status='Prepared' WHERE id=?", (_bapp["id"],))
 _okb, _detb = _agent_mod.submit_application(_bapp["id"])
 assert _okb is False and _detb == "board-service-address", (_okb, _detb)
+
+# --- attachments + incomplete-draft guards --------------------------------
+# CV attachments resolve in a restored vault even when storage_path points at
+# another machine's absolute path (GitHub cloud runner).
+_cv_bytes = b"%PDF-1.4 fake cv bytes"
+db.VAULT_DIR.mkdir(parents=True, exist_ok=True)
+_cv_id = "0123456789abcdef0123456789abcdef"
+(db.VAULT_DIR / f"{_cv_id}_CV_Probe.pdf").write_bytes(_cv_bytes)
+db.execute("INSERT OR REPLACE INTO documents(id,filename,category,mime,size,storage_path,created_at) VALUES(?,?,?,?,?,?,?)",
+           (_cv_id, "CV_Probe.pdf", "CV / Resume", "application/pdf", len(_cv_bytes),
+            r"C:\Users\OtherPC\AppData\Local\JobPilotAI\data\vault\CV_Probe.pdf", db.now_iso()))
+_att_b, _att_n = _agent_mod._cv_attachments()
+assert _att_n == ["CV_Probe.pdf"] and _att_b[0][1] == _cv_bytes, (_att_n, _att_b)
+
+# Placeholder AI output ("..." from a free router echoing the schema) must
+# never be stored or sent: preparation falls back to the local template...
+_fjid, _ = db.upsert_job({"title": "Accountant", "company": "FallbackCo", "url": "https://probe.example/fallback",
+                          "description": _cloud_desc, "location": "Nairobi, Kenya",
+                          "apply_email": "hr@fallback.co.ke", "source": "ProbeFallback", "published_at": ""})
+_orig_gen_smart = _agent_mod._generate_smart
+_agent_mod._generate_smart = lambda *a, **k: {"subject": "...", "body": "...\n", "cover_letter": "..."}
+try:
+    _fapp = _agent_mod.prepare_application(_fjid, db.get_profile(), auto_approve=False)
+finally:
+    _agent_mod._generate_smart = _orig_gen_smart
+assert _fapp and _fapp["subject"].startswith("Application for Accountant"), _fapp
+assert len((_fapp.get("body") or "").strip()) > 100 and "Dear Hiring Team" in _fapp["body"], _fapp
+assert json.loads(_fapp["attachments"]) == ["CV_Probe.pdf"], _fapp["attachments"]
+assert "Please find my CV attached" in _fapp["body"]
+# ...and submit refuses an already-stored empty/placeholder draft outright.
+_now2 = db.now_iso()
+_badjid, _ = db.upsert_job({"title": "Accountant", "company": "BadDraftCo", "url": "https://probe.example/baddraft",
+                            "description": _cloud_desc, "location": "Nairobi, Kenya",
+                            "apply_email": "hr@emptyset.co.ke", "source": "ProbeBad", "published_at": ""})
+db.execute("INSERT INTO applications(id,job_id,status,method,recipient,subject,body,cover_letter,attachments,prepared_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+           ("baddraft01", _badjid, "Prepared", "email", "hr@emptyset.co.ke", "...", "...\n", "...", "[]", _now2, _now2, _now2))
+_okbad, _detbad = _agent_mod.submit_application("baddraft01")
+assert _okbad is False and _detbad == "incomplete-draft", (_okbad, _detbad)
+
+# The pre-approval/pre-send checklist rejects signature-only bodies, dangling
+# ellipses, CV-less body text and incomplete contact details; a normal
+# generated application passes every item.
+_jobrow = db.row("SELECT * FROM jobs WHERE id=?", (_fjid,))
+_checks_ok = _agent_mod.application_checklist(_fapp["subject"], _fapp["body"], _fapp["cover_letter"],
+                                              db.get_profile(), _jobrow, _fapp["recipient"],
+                                              _att_b, _att_n)
+assert not _agent_mod.checklist_failures(_checks_ok), _agent_mod.checklist_failures(_checks_ok)
+_sig_only = _agent_mod.application_checklist(
+    "Application for Accountant", "Best Regards,\nCheloti Amos\nEmail: chelotiamos9@gmail.com",
+    _fapp["cover_letter"], db.get_profile(), _jobrow, _fapp["recipient"], _att_b, _att_n)
+assert len(_agent_mod.checklist_failures(_sig_only)) >= 3, _sig_only
+_ell = _agent_mod.application_checklist(
+    _fapp["subject"], _fapp["body"].replace("Thank you", "• Managed branches…\n\nThank you"),
+    _fapp["cover_letter"], db.get_profile(), _jobrow, _fapp["recipient"], _att_b, _att_n)
+assert any("placeholder" in f.lower() or "ellips" in f.lower() for f in _agent_mod.checklist_failures(_ell)), _ell
+_no_cv_ref = generate(db.get_profile(), _jobrow, [])
+_checks_nocv = _agent_mod.application_checklist(_no_cv_ref["subject"], _no_cv_ref["body"], _no_cv_ref["cover_letter"],
+                                               db.get_profile(), _jobrow, _fapp["recipient"], _att_b, _att_n)
+assert any("CV/Resume is attached" in f for f in _agent_mod.checklist_failures(_checks_nocv)), _checks_nocv
+# Auto-approval is withheld when the draft cannot pass the checklist (here the
+# profile lacks the candidate's name/email, so the cover letter has no contact).
+_badprof = {"full_name": "", "email": "", "phone": "", "location": "", "summary": "Accountant",
+            "skills": "Excel", "experience": "", "education": "", "certifications": ""}
+_noid_jid, _ = db.upsert_job({"title": "Accountant", "company": "NoContactCo", "url": "https://probe.example/nocontact",
+                              "description": _cloud_desc, "location": "Nairobi, Kenya",
+                              "apply_email": "hr@nocontact.co.ke", "source": "ProbeNoContact", "published_at": ""})
+_noid_app = _agent_mod.prepare_application(_noid_jid, _badprof, auto_approve=True)
+assert _noid_app and _noid_app["status"] == "Awaiting approval", _noid_app
+# Regenerating keeps the current vault CV attached and reports the checklist.
+_regen, _regen_err = _agent_mod.regenerate_application(_fapp["id"], style="short")
+assert _regen and not _regen_err and json.loads(_regen["attachments"]) == ["CV_Probe.pdf"], (_regen, _regen_err)
 
 print("ALL CORE TESTS PASSED")

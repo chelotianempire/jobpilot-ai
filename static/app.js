@@ -586,6 +586,7 @@ async function openApp(id){
 
 ${esc(displayBody)}</pre>
       <details class="mt"><summary style="cursor:pointer;font-weight:700">Cover letter</summary><pre class="wrap mt">${esc(a.cover_letter||"")}</pre></details>
+      ${(a.checklist&&a.checklist.length)?`<details class="mt" open><summary style="cursor:pointer;font-weight:700">Pre-send checklist (${a.checklist.filter(c=>c.ok).length}/${a.checklist.length} passed)</summary><div class="mt">${a.checklist.map(c=>`<div class="checkitem"><span class="${c.ok?"ok":""}">${c.ok?"✓":"✗"}</span><span>${esc(c.item)}${!c.ok&&c.detail?` — <span class="muted">${esc(c.detail)}</span>`:""}</span></div>`).join("")}</div></details>`:""}
       <div class="mt" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
         ${a.method==="email" && a.status==="Awaiting approval" ? (emailOk
           ? `<button class="btn" onclick="approveAndSend('${a.id}')">Approve &amp; send</button><button class="btn ghost" onclick="approveOnlyApp('${a.id}')">Approve only</button>`

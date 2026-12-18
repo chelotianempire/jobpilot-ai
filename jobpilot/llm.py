@@ -311,6 +311,14 @@ _STYLE_GUIDANCE = {
     "detailed": "STYLE DETAILED: body 240-300 words, up to 3 intro sentences, up to 4 highlight bullets, include a certifications line when facts are given.",
 }
 
+from . import generator as _generator
+
+# Reject AI placeholders like {"subject":"...","body":"...","cover_letter":"..."}
+# (some free router models echo the schema literally) so they fall back to the
+# local template instead of being stored/sent as a signature-only email.
+_meaningful = _generator._meaningful
+
+
 def generate_application(settings, profile, job, attachments=(), style="standard"):
     """Returns validated dict or None (caller falls back to local template)."""
     if not configured_for(settings, "generation"): return None
@@ -323,10 +331,16 @@ def generate_application(settings, profile, job, attachments=(), style="standard
         obj = _parse_json_obj(text)
     except Exception:
         return None
-    if not obj or not str(obj.get("body") or "").strip(): return None
-    return {"subject": str(obj.get("subject") or f"Application for {job.get('title','the role')}").strip()[:200],
-            "body": _strip_signoff(str(obj["body"]).strip()[:8000], profile),
-            "cover_letter": str(obj.get("cover_letter") or obj["body"]).strip()[:8000]}
+    if not _meaningful(obj.get("body"), 80, 15): return None
+    body = _strip_signoff(str(obj["body"]).strip()[:8000], profile)
+    if not _meaningful(body, 80, 15): return None
+    subject = str(obj.get("subject") or "").strip() or f"Application for {job.get('title','the role')}"
+    if not _meaningful(subject, 5, 2):
+        subject = f"Application for {job.get('title','the role')}"
+    cover = str(obj.get("cover_letter") or "").strip()
+    if not _meaningful(cover, 80, 15):
+        cover = body
+    return {"subject": subject[:200], "body": body, "cover_letter": cover[:8000]}
 
 
 MATCH_SYSTEM = ("You are JobPilot's Matching Agent. In 2-3 plain sentences explain this match score "

@@ -28,14 +28,45 @@ def _clip_words(text, limit):
     idx = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
     if idx >= max(80, limit // 3):
         return cut[:idx + 1].strip()
-    sp = cut.rfind(" ")
-    return ((cut[:sp].rstrip() if sp > 0 else cut) + "…").strip()
+    # Prefer a clause boundary and finish with a full stop so clipped facts
+    # read like complete sentences (no dangling "…" in applications).
+    ci = max(cut.rfind(", "), cut.rfind("; "))
+    if ci >= max(50, int(limit * 0.55)):
+        cut = cut[:ci]
+    else:
+        sp = cut.rfind(" ")
+        if sp > 0:
+            cut = cut[:sp]
+    cut = cut.rstrip(" ,;:-–—")
+    if cut and not cut.endswith((".", "!", "?", "…")):
+        cut += "."
+    return cut
 
 
 def _clip_sentences(text, max_sentences=2, max_chars=320):
     joined = " ".join(_sentences(text)[:max_sentences])
     return _clip_words(joined, max_chars)
 
+
+_DUTY_STARTS = ("managed", "processed", "prepared", "reconciled", "strengthened", "handled",
+                "maintained", "supported", "assisted", "tracked", "led", "built", "developed",
+                "conducted", "verified", "recorded", "executed", "filed", "collaborated",
+                "reduced", "improved", "monitored", "analyzed", "analysed", "coordinated",
+                "supervised", "reviewed", "generated", "updated", "ensured")
+_DATE_PREFIX_RE = re.compile(
+    r"^[^;]{0,120}?\b(?:19|20)\d{2}\b(?:\s*(?:to|-|–|—)\s*"
+    r"(?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\s+)?(?:19|20)\d{2}\b)?,\s*([A-Z].*)$")
+
+def _strip_role_prefix(s):
+    """Drop a leading 'Role, Employer, dates:' / ', ' header before a duty."""
+    if ": " in s and len(s.split(": ", 1)[0]) <= 100:
+        s = s.split(": ", 1)[1].strip()
+    m = _DATE_PREFIX_RE.match(s)
+    if m:
+        tail = m.group(1).strip()
+        if tail.split(" ", 1)[0].rstrip(",").lower() in _DUTY_STARTS:
+            s = tail
+    return s
 
 def _highlights(experience, limit=3):
     """Up to `limit` complete, metric-bearing sentences from the experience
@@ -52,15 +83,33 @@ def _highlights(experience, limit=3):
     ranked = sorted(enumerate(sents), key=lambda p: (-score(p[1]), p[0]))[:limit]
     out = []
     for _, s in sorted(ranked):
-        # drop a leading "Role, Employer, dates, DutyLabel:" prefix if present
-        if ": " in s and len(s.split(": ", 1)[0]) <= 90:
-            s = s.split(": ", 1)[1].strip()
+        s = _strip_role_prefix(s)
         s = s[0].upper() + s[1:] if s else s
-        s = _clip_words(s, 170)
+        # Keep real duty sentences whole whenever they fit; only genuinely
+        # huge sentences are shortened, and then at a full clause boundary.
+        s = _clip_words(s, 320)
         if s and not s.endswith((".", "!", "?", "…")):
             s += "."
         out.append(s)
     return out
+
+_PLACEHOLDER_ONLY = re.compile(r"^[\s.…\-–—_*'\"`]+$")
+
+def _meaningful(text, min_chars=60, min_words=10):
+    t = (text or "").strip()
+    if len(t) < min_chars or _PLACEHOLDER_ONLY.match(t):
+        return False
+    words = re.findall(r"[A-Za-z0-9][A-Za-z0-9'’\-]*", t)
+    letters = len(re.sub(r"[^A-Za-z]", "", t))
+    return len(words) >= min_words and letters >= max(4, min(24, min_chars // 2))
+
+def draft_is_complete(gen):
+    """Guard against placeholder/blank AI drafts ("..." subject/body) ever
+    being stored or sent as an application."""
+    return (isinstance(gen, dict)
+            and _meaningful(gen.get("subject"), 5, 2)
+            and _meaningful(gen.get("body"), 80, 15)
+            and _meaningful(gen.get("cover_letter"), 80, 15))
 
 
 def generate(profile, job, attachments=(), style="standard"):

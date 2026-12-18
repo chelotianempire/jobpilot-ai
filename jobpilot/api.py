@@ -63,7 +63,7 @@ def _unlock_failed(ip):
     _unlock_fails.setdefault(ip, []).append(time.time())
 def _unlock_clear(ip):
     _unlock_fails.pop(ip, None)
-from .agent import AGENT, prepare_application, regenerate_application, send_report, submit_application
+from .agent import AGENT, application_checklist_for, prepare_application, regenerate_application, send_report, submit_application
 from .discovery import find_apply_email
 from .matching import score_job
 
@@ -501,6 +501,10 @@ class Handler(BaseHTTPRequestHandler):
             if not a: return self._err("not found", 404)
             a["events"] = db.rows("SELECT * FROM app_events WHERE application_id=? ORDER BY created_at", (a["id"],))
             a["messages"] = db.rows("SELECT * FROM messages WHERE application_id=? ORDER BY created_at", (a["id"],))
+            try:
+                a["checklist"] = application_checklist_for(a)
+            except Exception:
+                a["checklist"] = []
             return self._ok(a)
         m = re.match(r"^/api/applications/([\w-]+)/eml$", path)
         if m:
@@ -513,8 +517,9 @@ class Handler(BaseHTTPRequestHandler):
                                  + ", ".join(mailer.smtp_missing(db.get_settings())) + ")", 400)
             att = []
             for fn in json.loads(a.get("attachments") or "[]"):
-                d = db.row("SELECT storage_path FROM documents WHERE filename=? ORDER BY created_at DESC LIMIT 1", (fn,))
-                if d and Path(d["storage_path"]).exists(): att.append((fn, Path(d["storage_path"]).read_bytes()))
+                d = db.row("SELECT id, filename, storage_path FROM documents WHERE filename=? ORDER BY created_at DESC LIMIT 1", (fn,))
+                p = db.resolve_document_path(d) if d else None
+                if p: att.append((fn, p.read_bytes()))
             data = mailer.eml_bytes(db.get_settings(), db.get_profile(), a, att)
             self.send_response(200)
             self.send_header("Content-Type", "message/rfc822")
@@ -624,7 +629,8 @@ class Handler(BaseHTTPRequestHandler):
             if not text.strip():
                 # Re-run extraction on the stored original (now OCR-capable).
                 try:
-                    raw = Path(doc["storage_path"]).read_bytes() if doc.get("storage_path") else b""
+                    _dp = db.resolve_document_path(doc)
+                    raw = _dp.read_bytes() if _dp else b""
                 except Exception:
                     raw = b""
                 if raw:
@@ -753,9 +759,10 @@ class Handler(BaseHTTPRequestHandler):
             job = db.row("SELECT * FROM jobs WHERE id=?", (h.get("job_id"),))
             if not job: return self._err("job not found", 404)
             app = db.row("SELECT * FROM applications WHERE id=?", (h.get("application_id"),)) if h.get("application_id") else None
-            cv_doc = db.row("SELECT storage_path FROM documents WHERE category='CV / Resume' ORDER BY created_at DESC LIMIT 1") \
-                or db.row("SELECT storage_path FROM documents ORDER BY created_at DESC LIMIT 1")
-            cv_path = cv_doc["storage_path"] if cv_doc and cv_doc.get("storage_path") else None
+            cv_doc = db.row("SELECT id, filename, storage_path FROM documents WHERE category='CV / Resume' ORDER BY created_at DESC LIMIT 1") \
+                or db.row("SELECT id, filename, storage_path FROM documents ORDER BY created_at DESC LIMIT 1")
+            _cpath = db.resolve_document_path(cv_doc) if cv_doc else None
+            cv_path = str(_cpath) if _cpath else None
             started, detail = formfill.start_assist(job, app or {}, db.get_profile(), cv_path, h["id"])
             if not started: return self._err(detail)
             db.log_activity("handoff", f"Assisted form opening: {job.get('title','')}", detail)
@@ -1072,7 +1079,9 @@ class Handler(BaseHTTPRequestHandler):
         if m:
             d = db.row("SELECT * FROM documents WHERE id=?", (m.group(1),))
             if d:
-                try: Path(d["storage_path"]).unlink(missing_ok=True)
+                try:
+                    _dp = db.resolve_document_path(d)
+                    if _dp: _dp.unlink(missing_ok=True)
                 except Exception: pass
                 db.execute("DELETE FROM documents WHERE id=?", (m.group(1),))
             return self._ok({"ok": True})

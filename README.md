@@ -214,6 +214,18 @@ listed application email**: a job-board service address (e.g.
 `services@myjobmag.co.ke`) picked up from a listing excerpt is rejected at
 prepare, cloud-gate and submit time — never sent to.
 
+Every email draft must also pass a **pre-approval / pre-send checklist**:
+valid employer recipient, complete subject naming the role, proper greeting,
+substantive multi-paragraph body with profile-backed facts, a mentioned role,
+closing paragraph, complete cover letter with contact details + sign-off, no
+placeholders or dangling `…`/`...`, and — when a CV is in Career Vault — the CV
+attached and referenced in the email. A draft that fails is **not
+auto-approved or sent**; it stays in *Awaiting approval* with the failed items
+logged in its events. The checklist is shown in the application modal, saved
+in the draft artifact, and re-checked again immediately before sending. CV
+attachments resolve from the restored cloud `vault/` even though
+`documents.storage_path` points at the PC that seeded the bundle.
+
 Ways to run it away from this machine:
 
 | Option | What you get | Notes |

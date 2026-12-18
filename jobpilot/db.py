@@ -1,5 +1,5 @@
 """Local SQLite store for JobPilot AI (standalone, single-user)."""
-import json, os, sqlite3, sys, threading, uuid
+import json, os, re, sqlite3, sys, threading, uuid
 from datetime import datetime, timezone
 
 from . import credstore
@@ -28,6 +28,38 @@ def now_iso():
 
 def new_id():
     return uuid.uuid4().hex
+
+def resolve_document_path(doc):
+    """Locate a vault document's bytes on THIS machine.
+
+    documents.storage_path is the absolute path from the PC that uploaded the
+    file (e.g. C:\\Users\\...\\vault\\<id>_<name>.pdf). A cloud run restores
+    the same vault/ folder into a different data dir, so that path no longer
+    exists there — resolve by document id/filename inside the current
+    VAULT_DIR instead of silently dropping CV attachments."""
+    if not doc: return None
+    sp = (doc.get("storage_path") or "").strip()
+    did = (doc.get("id") or "").strip()
+    fn = (doc.get("filename") or "").strip()
+    cands = []
+    if sp: cands.append(Path(sp))
+    if did: cands.extend(Path(VAULT_DIR).glob(f"{did}_*"))
+    if fn:
+        cands.append(Path(VAULT_DIR) / fn)
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", fn)[:80]
+        if safe: cands.append(Path(VAULT_DIR) / safe)
+    if did:
+        # last resort: a vault file whose name contains the document id
+        try:
+            cands.extend(p for p in Path(VAULT_DIR).iterdir() if did in p.name)
+        except OSError:
+            pass
+    for p in cands:
+        try:
+            if p.is_file(): return p
+        except OSError:
+            continue
+    return None
 
 def connect():
     global _conn

@@ -18,11 +18,13 @@ Two families, both used by the Cloud Hub page:
    runs, read the bundle timestamp. Auth: the encrypted `github_token`
    setting when set, otherwise the signed-in `gh` CLI on this PC.
 """
-import base64, json, os, re, shutil, subprocess, tempfile, threading, time, urllib.request
+import base64, json, os, re, shutil, subprocess, sys, tempfile, threading, time, urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import clouddata, db
+
+_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW: never flash a console
 
 WORKFLOW = "jobpilot-agent.yml"
 _SYNC_LOCK = threading.Lock()
@@ -97,7 +99,8 @@ def _gh_request(method, path, body=None, timeout=60):
         if body is not None:
             args += ["--input", "-"]
     inp = json.dumps(body) if (body is not None and method != "GET") else None
-    r = subprocess.run(args, input=inp, capture_output=True, text=True, timeout=timeout)
+    r = subprocess.run(args, input=inp, capture_output=True, text=True, timeout=timeout,
+                       creationflags=_NO_WINDOW)
     if r.returncode != 0:
         err = (r.stderr or r.stdout or "").strip().replace(token, "***") if token else (r.stderr or r.stdout or "").strip()
         raise RuntimeError(f"GitHub API via gh failed: {err[:300]}")
@@ -368,7 +371,8 @@ def _remote_url():
     tok = (db.get_settings().get("github_token") or "").strip()
     if not tok and gh_cli_available():
         try:
-            r = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, timeout=30)
+            r = subprocess.run(["gh", "auth", "token"], capture_output=True, text=True, timeout=30,
+                               creationflags=_NO_WINDOW)
             tok = (r.stdout or "").strip()
         except Exception:
             tok = ""
@@ -556,7 +560,7 @@ def sync_up(source="manual"):
         key, created = clouddata.ensure_local_key(str(db.DATA_DIR))
         meta = clouddata.pack(str(db.DATA_DIR), str(tmp), key)
         meta["source"] = "app-sync-up" if source == "manual" else "app-auto-sync-up"
-        clouddata.push_bundle(str(tmp), meta, remote=f"https://github.com/{repo_slug()}.git")
+        clouddata.push_bundle(str(tmp), meta, remote=_remote_url())
         out = {"pushed": True, "files": meta.get("files"), "enc_bytes": meta.get("enc_bytes"),
                "updated_at": meta.get("updated_at"), "new_key_created": created}
         if created:

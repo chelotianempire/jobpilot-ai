@@ -144,7 +144,7 @@ class Agent:
                 "applications_created": 0, "auto_approved": 0, "sent": 0, "send_failed": 0,
                 "handoffs": 0, "duplicates_skipped": 0, "in_bucket": 0, "sending_now": 0,
                 "cloud_skipped_no_email": 0, "cloud_skipped_below": 0, "cloud_skipped_expired": 0,
-                "cloud_skipped_requirements": 0, "stale_skipped": 0,
+                "cloud_skipped_requirements": 0, "stale_skipped": 0, "search_skipped": 0,
                 "errors": []}
 
     def _pipe_inc(self, key, by=1):
@@ -578,15 +578,24 @@ class Agent:
                     with self._pipe_lock:
                         self.pipeline["errors"].append("profile/CV is empty (no matches will be eligible) — seed cloud data from this PC")
             names = [s for s in (settings.get("sources") or "").split(",") if s.strip()]
-            # Restricted mode means LOCAL jobs only — global remote boards
-            # (Remotive/RemoteOK/Arbeitnow) are skipped entirely instead of
-            # filling the bucket with abroad listings that then get excluded.
+            # Search mode changes the sources searched, not just scoring:
+            #   Restricted/Local -> local boards only (skip global remote boards)
+            #   International    -> global remote/company sources (skip country boards)
+            # and the city selector narrows local/international batches below.
             _skip_note = ""
-            if (profile.get("apply_scope") or "").lower() == "restricted":
-                _GLOBAL = {"remotive", "remoteok", "arbeitnow"}
+            _scope_mode = (profile.get("apply_scope") or "all").strip().lower()
+            _GLOBAL = {"remotive", "remoteok", "arbeitnow"}
+            if _scope_mode in ("restricted", "local"):
                 _kept = [s for s in names if s.strip().lower() not in _GLOBAL]
                 if len(_kept) != len(names):
-                    _skip_note = f"; skipped {len(names) - len(_kept)} global source(s) in Restricted mode"
+                    _skip_note = (f"; skipped {len(names) - len(_kept)} global source(s) "
+                                  f"in {_scope_mode.title()} mode")
+                    names = _kept
+            elif _scope_mode == "international":
+                _kept = [s for s in names if s.strip().lower() not in _LOCAL_BOARDS]
+                if len(_kept) != len(names):
+                    _skip_note = (f"; skipped {len(names) - len(_kept)} local source(s) "
+                                  f"in International mode")
                     names = _kept
             # --- conversion workers (match -> maybe prepare/approve) ---
             def worker():
@@ -631,10 +640,12 @@ class Agent:
                     # is still open (undated listings are kept).
                     _fresh = []
                     for j in batch:
-                        if discovery._job_is_fresh(j, 14):
-                            _fresh.append(j)
-                        else:
+                        if not discovery._job_is_fresh(j, 14):
                             self._pipe_inc("stale_skipped")
+                        elif not discovery.job_matches_search(profile, j):
+                            self._pipe_inc("search_skipped")
+                        else:
+                            _fresh.append(j)
                     batch = _fresh
                     _fetched = len(batch)
                     if _cloud_mode() and batch:
@@ -763,6 +774,7 @@ class Agent:
                       f"{snap['handoffs']} handoffs, {snap['duplicates_skipped']} duplicates skipped"
                       + (f"; errors: {'; '.join(snap['errors'][:3])}" if snap["errors"] else "") + _skip_note
                       + (f"; {snap.get('stale_skipped', 0)} stale skipped" if snap.get("stale_skipped") else "")
+                      + (f"; {snap.get('search_skipped', 0)} off-mode/city skipped" if snap.get("search_skipped") else "")
                       + (f"; cloud email-only: skipped {snap.get('cloud_skipped_no_email', 0)} no-email, {snap.get('cloud_skipped_below', 0)} below-threshold, {snap.get('cloud_skipped_expired', 0)} expired, {snap.get('cloud_skipped_requirements', 0)} unmet-requirements" if _cloud_mode() else "")
                       + (f"; corrected resends: {_rs.get('resent', 0)} sent, {_rs.get('failed', 0)} failed, {_rs.get('blocked', 0)} blocked" if _rs and (_rs.get('resent') or _rs.get('failed') or _rs.get('blocked')) else "")
                       + (f"; handoff queue: {_ho.get('converted', 0)} converted ({_ho.get('queued', 0)} queued to send), {_ho.get('blocked', 0)} gate-blocked, {_ho.get('still_manual', 0)} still manual" if _ho else "")
@@ -895,10 +907,26 @@ class Agent:
             _wm = None
         _since = (_wm - timedelta(days=1)) if _wm else (_now - timedelta(days=2))
         try:
-            msgs = mailer.poll_imap(settings, since_date=_since)
+            msgs = mailer.poll_imap_resilient(settings, since_date=_since)
         except Exception as e:
-            db.log_activity("inbox", "Inbox check failed", f"{type(e).__name__}: {e}")
-            return "; inbox failed"
+            # Retries already absorbed brief DNS/network blips; only record a
+            # failure after they were exhausted, and throttle repeats so one
+            # offline stretch does not flood the activity feed.
+            _recent = False
+            try:
+                _last = db.row("SELECT created_at FROM activity WHERE kind='inbox' "
+                               "AND title LIKE 'Inbox check failed%' ORDER BY created_at DESC LIMIT 1")
+                if _last and _last.get("created_at"):
+                    _ts = datetime.fromisoformat(str(_last["created_at"]).replace("Z", "+00:00"))
+                    if _ts.tzinfo is None:
+                        _ts = _ts.replace(tzinfo=timezone.utc)
+                    _recent = (datetime.now(timezone.utc) - _ts).total_seconds() < 1800
+            except Exception:
+                _recent = False
+            if not _recent:
+                db.log_activity("inbox", "Inbox check failed",
+                                f"{type(e).__name__}: {e} (retried automatically; will try again next scan)")
+            return "; inbox temporarily unavailable (will retry next run)"
         # Advance watermark only after a successful poll so next run starts here.
         try:
             db.set_settings({"imap_watermark": _now.isoformat()})
@@ -1825,6 +1853,7 @@ def build_hub_status(last_mode="", last_result=None):
     }
     profile_info = {k: (profile.get(k) or "") for k in (
         "full_name", "email", "target_titles", "apply_scope", "locations_pref",
+        "restrict_city", "restrict_country",
         "max_years_exp", "match_threshold", "home_country")}
     stats = {
         "cloud_sent_total": cnt("SELECT COUNT(*) c FROM applications WHERE origin='cloud' AND method='email' AND status='Submitted'"),

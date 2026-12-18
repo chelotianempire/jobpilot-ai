@@ -6,7 +6,7 @@ keyed v5, so this keyless open dataset is used instead.)
 Provides country names/aliases/codes/capitals + regions for scope matching
 and the Profile country picker. No data leaves the machine except the
 (one-time, cached) fetch of this public dataset."""
-import json, threading, time, urllib.request
+import json, re, threading, time, urllib.request
 from pathlib import Path
 
 from . import db
@@ -105,3 +105,110 @@ def build_token_map(rows):
 
 def load_token_map():
     return build_token_map(load_countries())
+
+# Major cities/towns for the Local / International mode city selector.
+# The mledoze dataset gives capitals; this adds key hiring cities/towns
+# (especially Kenya) so local searches can target a specific city offline.
+MAJOR_CITIES = {
+    "kenya": [
+        "Nairobi", "Mombasa", "Kisumu", "Nakuru", "Eldoret", "Thika", "Nyeri",
+        "Machakos", "Kitui", "Meru", "Malindi", "Kitale", "Garissa", "Naivasha",
+        "Embu", "Kericho", "Voi", "Kakamega", "Bungoma", "Busia", "Homa Bay",
+        "Migori", "Kisii", "Narok", "Nanyuki", "Isiolo", "Lamu", "Lodwar",
+        "Marsabit", "Wajir", "Mandera", "Kerugoya", "Bomet", "Kabarnet",
+    ],
+    "uganda": ["Kampala", "Entebbe", "Jinja", "Gulu", "Mbarara", "Mukono"],
+    "tanzania": ["Dar es Salaam", "Dodoma", "Arusha", "Mwanza", "Mbeya", "Zanzibar"],
+    "rwanda": ["Kigali", "Butare", "Gisenyi"],
+    "united kingdom": ["London", "Manchester", "Birmingham", "Leeds", "Edinburgh",
+                       "Glasgow", "Bristol", "Liverpool", "Oxford", "Cambridge"],
+    "united states": ["New York", "San Francisco", "Austin", "Seattle", "Boston",
+                      "Chicago", "Los Angeles", "Atlanta", "Washington", "Denver"],
+    "canada": ["Toronto", "Vancouver", "Montreal", "Calgary", "Ottawa"],
+    "united arab emirates": ["Dubai", "Abu Dhabi", "Sharjah"],
+    "germany": ["Berlin", "Munich", "Hamburg", "Frankfurt", "Cologne", "Stuttgart", "Böblingen"],
+    "netherlands": ["Amsterdam", "Rotterdam", "The Hague", "Utrecht"],
+    "france": ["Paris", "Lyon", "Marseille", "Toulouse"],
+    "australia": ["Sydney", "Melbourne", "Brisbane", "Perth", "Adelaide"],
+    "india": ["Bangalore", "Mumbai", "Delhi", "Hyderabad", "Pune", "Chennai"],
+    "south africa": ["Johannesburg", "Cape Town", "Durban", "Pretoria"],
+    "nigeria": ["Lagos", "Abuja", "Port Harcourt"],
+    "ireland": ["Dublin", "Cork", "Galway"],
+    "switzerland": ["Zurich", "Geneva", "Basel"],
+    "singapore": ["Singapore"],
+    "japan": ["Tokyo", "Osaka", "Kyoto"],
+    "brazil": ["São Paulo", "Rio de Janeiro", "Brasília"],
+    "mexico": ["Mexico City", "Guadalajara", "Monterrey"],
+    "spain": ["Madrid", "Barcelona", "Valencia"],
+    "italy": ["Milan", "Rome", "Turin"],
+    "poland": ["Warsaw", "Kraków", "Wrocław"],
+    "sweden": ["Stockholm", "Gothenburg", "Malmö"],
+    "portugal": ["Lisbon", "Porto"],
+    "qatar": ["Doha"],
+    "saudi arabia": ["Riyadh", "Jeddah", "Dammam"],
+}
+
+INTERNATIONAL_CITIES = [
+    "London", "Manchester", "Dublin", "Berlin", "Munich", "Frankfurt", "Amsterdam",
+    "Paris", "Zurich", "Geneva", "Stockholm", "Madrid", "Barcelona", "Milan",
+    "Warsaw", "Dubai", "Abu Dhabi", "Doha", "Riyadh", "Johannesburg", "Cape Town",
+    "Lagos", "Nairobi", "Kampala", "Kigali", "Dar es Salaam", "Toronto", "Vancouver",
+    "New York", "San Francisco", "Austin", "Seattle", "Boston", "Chicago",
+    "Sydney", "Melbourne", "Singapore", "Tokyo", "Bangalore", "Mumbai",
+    "São Paulo", "Mexico City",
+]
+
+
+def _norm_country_key(name):
+    return re.sub(r"[^a-z]+", " ", (name or "").lower()).strip()
+
+
+def cities_for(country, rows=None):
+    """City choices for a country: curated major cities + dataset capitals.
+    Never raises; falls back to the built-in map when the cache is missing."""
+    key = _norm_country_key(country)
+    out, seen = [], set()
+    def add(c):
+        c = (c or "").strip()
+        if c and c.lower() not in seen:
+            seen.add(c.lower()); out.append(c)
+    for city in MAJOR_CITIES.get(key, []):
+        add(city)
+    if rows is None:
+        rows = load_countries() or []
+    for r in rows:
+        names = {_norm_country_key(r.get("name")), _norm_country_key(r.get("official"))}
+        if key and key in names:
+            for cap in (r.get("capital") or []):
+                add(cap)
+            break
+    if key and not out:
+        # try resolving aliases/codes through the matching country map
+        try:
+            from .matching import _place_map
+            for ckey, info in _place_map().items():
+                if key == ckey or key in (info.get("tokens") or []):
+                    for city in MAJOR_CITIES.get(ckey, []):
+                        add(city)
+                    break
+        except Exception:
+            pass
+    return out
+
+
+def international_cities(exclude_country=""):
+    out, seen = [], set()
+    if exclude_country:
+        # Don't offer the candidate's own country's towns as "international".
+        for c in cities_for(exclude_country):
+            seen.add(str(c or "").strip().lower())
+    for c in INTERNATIONAL_CITIES:
+        if c and c.lower() not in seen:
+            seen.add(c.lower()); out.append(c)
+    # include capitals of the cached country dataset too
+    for r in load_countries() or []:
+        for cap in (r.get("capital") or []):
+            cap = (cap or "").strip()
+            if cap and cap.lower() not in seen:
+                seen.add(cap.lower()); out.append(cap)
+    return out

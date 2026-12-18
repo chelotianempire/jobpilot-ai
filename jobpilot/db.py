@@ -86,6 +86,7 @@ def init_schema(c):
       locations_pref TEXT DEFAULT '', remote_pref TEXT DEFAULT 'Remote or hybrid',
       min_salary TEXT DEFAULT '', currency TEXT DEFAULT 'USD', exclusions TEXT DEFAULT '',
       home_country TEXT DEFAULT '', apply_scope TEXT DEFAULT 'all',
+      restrict_city TEXT DEFAULT '', restrict_country TEXT DEFAULT '',
       max_years_exp TEXT DEFAULT '',
       automation_mode TEXT DEFAULT 'hybrid', match_threshold INTEGER DEFAULT 70,
       updated_at TEXT DEFAULT '');
@@ -134,6 +135,8 @@ def init_schema(c):
     for stmt in ("ALTER TABLE profile ADD COLUMN languages TEXT DEFAULT ''",
                  "ALTER TABLE profile ADD COLUMN home_country TEXT DEFAULT ''",
                  "ALTER TABLE profile ADD COLUMN apply_scope TEXT DEFAULT 'all'",
+                 "ALTER TABLE profile ADD COLUMN restrict_city TEXT DEFAULT ''",
+                 "ALTER TABLE profile ADD COLUMN restrict_country TEXT DEFAULT ''",
                  "ALTER TABLE profile ADD COLUMN max_years_exp TEXT DEFAULT ''",
                  "ALTER TABLE matches ADD COLUMN scope TEXT DEFAULT 'unknown'",
                  "ALTER TABLE jobs ADD COLUMN fingerprint TEXT DEFAULT ''",
@@ -272,7 +275,7 @@ def _migrate_secrets(c):
 PROFILE_FIELDS = ["full_name","email","phone","location","summary","skills","education",
     "experience","certifications","languages","availability","target_titles","industries",
     "locations_pref","remote_pref","min_salary","currency","exclusions","home_country","apply_scope",
-    "max_years_exp","automation_mode","match_threshold"]
+    "restrict_city","restrict_country","max_years_exp","automation_mode","match_threshold"]
 def get_profile():
     p = row("SELECT * FROM profile WHERE id=1")
     for f in PROFILE_FIELDS:
@@ -281,6 +284,34 @@ def get_profile():
 
 def update_profile(patch):
     p = get_profile()
+    patch = dict(patch or {})
+    # Keep Local / International mode + selected city/country coherent when a
+    # form (profile/wizard) changes apply_scope without explicitly supplying
+    # the dashboard restrict_* fields. Explicit values from the dashboard win.
+    _old = (p.get("apply_scope") or "all").strip().lower()
+    _ns = _old
+    if "apply_scope" in patch:
+        _ns = str(patch.get("apply_scope") or "all").strip().lower()
+        if _ns not in ("all", "local", "international", "restricted"):
+            _ns = "all"
+    _home = str(patch.get("home_country") if "home_country" in patch else (p.get("home_country") or "")).strip()
+    if "apply_scope" in patch and _ns != _old:
+        if "restrict_city" not in patch:
+            patch["restrict_city"] = ""
+        if "restrict_country" not in patch:
+            patch["restrict_country"] = _home if _ns == "local" else ""
+    elif _ns == "local" and "home_country" in patch and "restrict_country" not in patch:
+        # Home country changed while Local mode is active: follow it.
+        patch["restrict_country"] = _home
+    elif _ns in ("international", "restricted", "all"):
+        # These modes never keep a stale Local country scope.
+        if _ns == "international" and "restrict_country" not in patch:
+            patch["restrict_country"] = ""
+        if _ns == "restricted" and "restrict_city" not in patch and "restrict_country" not in patch:
+            patch["restrict_city"] = ""
+            patch["restrict_country"] = ""
+    if _ns == "local" and not str(patch.get("restrict_country", p.get("restrict_country") or "")).strip():
+        patch["restrict_country"] = _home
     cols, args = [], []
     for f in PROFILE_FIELDS:
         if f in patch:
@@ -288,6 +319,11 @@ def update_profile(patch):
             if f == "match_threshold":
                 try: v = max(0, min(100, int(v)))
                 except Exception: v = 70
+            elif f == "apply_scope":
+                v = str(v or "all").strip().lower()
+                if v not in ("all", "local", "international", "restricted"): v = "all"
+            elif f in ("restrict_city", "restrict_country"):
+                v = str(v or "").strip()[:160]
             cols.append(f"{f}=?"); args.append(v)
             p[f] = v
     if cols:

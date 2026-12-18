@@ -445,6 +445,17 @@ class Handler(BaseHTTPRequestHandler):
                              "count": len(rows),
                              "countries": [{"name": r.get("name"), "code2": r.get("code2",""), "code3": r.get("code3",""),
                                             "capital": (r.get("capital") or [""])[0], "region": r.get("region","")} for r in rows]})
+        if path == "/api/places/cities":
+            scope = (q.get("scope", [""])[0] or "local").strip().lower()
+            country = (q.get("country", [""])[0] or "").strip()
+            if not country:
+                try: country = (db.get_profile().get("home_country") or "").strip()
+                except Exception: country = ""
+            if scope == "international":
+                return self._ok({"scope": "international", "country": "",
+                                 "cities": places.international_cities(exclude_country=country)})
+            return self._ok({"scope": "local", "country": country,
+                             "cities": places.cities_for(country)})
         if path == "/api/activity":
             return self._ok(db.rows("SELECT * FROM activity ORDER BY created_at DESC LIMIT 60"))
         if path == "/api/blockers":
@@ -473,7 +484,9 @@ class Handler(BaseHTTPRequestHandler):
                              "report_enabled": (_s.get("cloud_report_enabled") or "true") != "false",
                              "last_report_date": _s.get("last_report_date") or ""},
                 "scope": {"apply_scope": _p.get("apply_scope") or "all", "locations_pref": _p.get("locations_pref") or "",
-                          "home_country": _p.get("home_country") or ""},
+                          "home_country": _p.get("home_country") or "",
+                          "restrict_city": _p.get("restrict_city") or "",
+                          "restrict_country": _p.get("restrict_country") or ""},
                 "sources": _s.get("sources") or "",
                 "tunnel": cf_mod.status(),
                 "version": _pub_settings(_s).get("app_version", ""),

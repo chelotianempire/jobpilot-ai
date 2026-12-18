@@ -1610,4 +1610,343 @@ _ms_blk_app = db.row("SELECT * FROM applications WHERE id='manprobe003'")
 assert _ms_blk_app and _ms_blk_app["method"] == "manual", _ms_blk_app
 assert db.row("SELECT id FROM handoffs WHERE application_id='manprobe003'") is not None
 
+# Regression: fresh local/international hunting, resilient inbox, mode/city UI support
+
+# Resilient inbox polling retries transient network errors; IMAP protocol/auth
+# errors fail fast without retrying; repeated failures are activity-throttled.
+import imaplib as _imaplib
+_orig_poll_imap = _mailer.poll_imap
+_try_log = []
+def _flaky_imap(settings, limit=20, since_date=None):
+    _try_log.append(since_date)
+    if len(_try_log) < 3:
+        raise OSError("temporary DNS failure")
+    return [{"external_id": "inbox-probe", "sender": "HR <hr@probe.co.ke>",
+             "subject": "Interview invitation", "excerpt": "Interview invitation",
+             "category": "Interview",
+             "received_at": _dt2.datetime.now(_dt2.timezone.utc).isoformat()}]
+_mailer.poll_imap = _flaky_imap
+try:
+    _resilient_msgs = _mailer.poll_imap_resilient(
+        {"imap_host": "imap.gmail.com", "imap_port": "993",
+         "imap_user": "u@gmail.com", "imap_pass": "p"},
+        since_date=_dt2.date(2026, 12, 17), attempts=3, backoff=(0, 0))
+finally:
+    _mailer.poll_imap = _orig_poll_imap
+assert len(_try_log) == 3 and _resilient_msgs[0]["subject"] == "Interview invitation", (_try_log, _resilient_msgs)
+_auth_tries = []
+def _auth_fail_imap(settings, limit=20, since_date=None):
+    _auth_tries.append(1)
+    raise _imaplib.IMAP4.error("AUTHENTICATIONFAILED")
+_mailer.poll_imap = _auth_fail_imap
+try:
+    try:
+        _mailer.poll_imap_resilient({}, attempts=3, backoff=(0, 0))
+        raise AssertionError("IMAP auth errors must not be retried")
+    except _imaplib.IMAP4.error:
+        pass
+finally:
+    _mailer.poll_imap = _orig_poll_imap
+assert len(_auth_tries) == 1, _auth_tries
+_exhaust_tries = []
+def _always_down_imap(settings, limit=20, since_date=None):
+    _exhaust_tries.append(1)
+    raise OSError("offline")
+_mailer.poll_imap = _always_down_imap
+try:
+    try:
+        _mailer.poll_imap_resilient({}, attempts=2, backoff=(0, 0))
+        raise AssertionError("exhausted retries must surface the error")
+    except OSError as _e:
+        assert "offline" in str(_e), _e
+finally:
+    _mailer.poll_imap = _orig_poll_imap
+assert len(_exhaust_tries) == 2, _exhaust_tries
+
+_orig_resilient = _mailer.poll_imap_resilient
+_inbox_calls = []
+def _inbox_offline(settings, since_date=None, attempts=3, backoff=(1.5, 3.0)):
+    _inbox_calls.append(1)
+    raise OSError("network unreachable")
+db.execute("DELETE FROM activity WHERE kind='inbox' AND title LIKE 'Inbox check failed%'")
+_mailer.poll_imap_resilient = _inbox_offline
+try:
+    _inbox_settings = {"imap_host": "imap.gmail.com", "imap_port": "993",
+                       "imap_user": "probe@gmail.com", "imap_pass": "app-pass"}
+    _inbox_r1 = _agent_mod.AGENT._poll_inbox(_inbox_settings)
+    _inbox_r2 = _agent_mod.AGENT._poll_inbox(_inbox_settings)
+finally:
+    _mailer.poll_imap_resilient = _orig_resilient
+assert len(_inbox_calls) == 2 and "inbox temporarily unavailable" in _inbox_r1 \
+    and "inbox temporarily unavailable" in _inbox_r2, (_inbox_calls, _inbox_r1, _inbox_r2)
+_inbox_fail_rows = db.rows("SELECT id, detail FROM activity WHERE kind='inbox' AND title LIKE 'Inbox check failed%'")
+assert len(_inbox_fail_rows) == 1 and "retried automatically" in _inbox_fail_rows[0]["detail"], _inbox_fail_rows
+
+# Profile restrict_city/restrict_country persistence + coherent mode transitions.
+_pcols = {r["name"] for r in db.rows("PRAGMA table_info(profile)")}
+assert {"restrict_city", "restrict_country"} <= _pcols, _pcols
+db.update_profile({"apply_scope": "all", "restrict_city": "", "restrict_country": "",
+                   "home_country": "Kenya", "locations_pref": "Nairobi, Kenya"})
+_p0 = db.get_profile()
+assert _p0["restrict_city"] == "" and _p0["restrict_country"] == "", _p0
+_p1 = db.update_profile({"apply_scope": "local", "restrict_city": "Kericho"})
+assert _p1["apply_scope"] == "local" and _p1["restrict_city"] == "Kericho" \
+    and _p1["restrict_country"] == "Kenya", _p1
+_p2 = db.update_profile({"home_country": "Uganda"})  # Local follows home country
+assert _p2["restrict_country"] == "Uganda" and _p2["restrict_city"] == "Kericho", _p2
+_p3 = db.update_profile({"apply_scope": "local", "restrict_city": "Nairobi", "restrict_country": "Kenya",
+                         "home_country": "Kenya"})
+assert _p3["restrict_city"] == "Nairobi" and _p3["restrict_country"] == "Kenya", _p3
+_p4 = db.update_profile({"apply_scope": "international"})  # scope switch clears local fields
+assert _p4["apply_scope"] == "international" and _p4["restrict_city"] == "" \
+    and _p4["restrict_country"] == "", _p4
+_p5 = db.update_profile({"apply_scope": "international", "restrict_city": "London"})
+assert _p5["restrict_city"] == "London" and _p5["restrict_country"] == "", _p5
+_p6 = db.update_profile({"summary": "profile update in international mode"})
+assert _p6["restrict_city"] == "London" and _p6["restrict_country"] == "", _p6
+_p7 = db.update_profile({"apply_scope": "restricted"})
+assert _p7["restrict_city"] == "" and _p7["restrict_country"] == "", _p7
+_p8 = db.update_profile({"apply_scope": "restricted", "restrict_city": "Nairobi"})
+assert _p8["restrict_city"] == "Nairobi" and _p8["restrict_country"] == "", _p8
+_p9 = db.update_profile({"summary": "profile update in restricted mode"})
+assert _p9["restrict_city"] == "" and _p9["restrict_country"] == "", _p9
+_p10a = db.update_profile({"apply_scope": "restricted", "restrict_city": "Nairobi"})
+assert _p10a["restrict_city"] == "Nairobi", _p10a
+_p10 = db.update_profile({"apply_scope": "all"})
+assert _p10["apply_scope"] == "all" and _p10["restrict_city"] == "" \
+    and _p10["restrict_country"] == "", _p10
+_p11 = db.update_profile({"apply_scope": "bogus"})
+assert _p11["apply_scope"] == "all" and _p11["restrict_city"] == "" \
+    and _p11["restrict_country"] == "", _p11
+
+# Mode-aware matching with a selected Local / International city.
+from jobpilot.matching import _wanted_places, _city_matches_job, _home_country_key, scope_verdict as _sv
+from jobpilot import places as _places
+def _verdict(prof, jb):
+    return _sv(classify_scope(jb, prof), prof, jb)
+assert _home_country_key({"home_country": "", "restrict_country": "Kenya"}) == "kenya"
+_ke_base = {"home_country": "Kenya", "location": "Nairobi, Kenya", "locations_pref": "Nairobi, Kenya"}
+_p_loc = dict(_ke_base, apply_scope="local", restrict_city="Kericho", restrict_country="Kenya")
+assert _wanted_places(_p_loc) == ["kericho"], _wanted_places(_p_loc)
+_kericho_job = {"title": "Accountant", "company": "Kericho Tea Co", "location": "Kericho, Kenya",
+                "arrangement": "On-site", "description": "Accountant role in Kericho with Excel and QuickBooks.",
+                "salary": "$6,000"}
+_nairobi_job = {"title": "Accountant", "company": "Nairobi Co", "location": "Nairobi, Kenya",
+                "arrangement": "On-site", "description": "Accountant role in Nairobi.", "salary": "$6,000"}
+_london_job = {"title": "Accountant", "company": "London Co", "location": "London, UK",
+               "arrangement": "Hybrid", "description": "Accountant role in London.", "salary": "$6,000"}
+_paris_job = dict(_london_job, location="Paris, France", company="Paris Co")
+_desc_city_job = {"title": "Accountant", "company": "TownDescCo", "location": "Kenya",
+                  "arrangement": "On-site", "description": "Location: Kericho County. Accountant role."}
+assert classify_scope(_kericho_job, _p_loc) == "local", classify_scope(_kericho_job, _p_loc)
+assert _city_matches_job(_desc_city_job, ["kericho"])
+assert _verdict(_p_loc, _kericho_job)[0] is True, _verdict(_p_loc, _kericho_job)
+assert _verdict(_p_loc, _desc_city_job)[0] is True, _verdict(_p_loc, _desc_city_job)
+assert _verdict(_p_loc, _nairobi_job)[:2] == (False, True), _verdict(_p_loc, _nairobi_job)
+assert _verdict(_p_loc, _london_job)[0] is False, _verdict(_p_loc, _london_job)
+_p_loc_nocity = dict(_ke_base, apply_scope="local", restrict_city="", restrict_country="Kenya")
+assert set(_wanted_places(_p_loc_nocity)) == {"kenya", "nairobi"}, _wanted_places(_p_loc_nocity)
+assert _verdict(_p_loc_nocity, _nairobi_job)[0] is True, _verdict(_p_loc_nocity, _nairobi_job)
+assert _verdict(_p_loc_nocity, _london_job)[0] is False, _verdict(_p_loc_nocity, _london_job)
+assert _verdict({"apply_scope": "local"}, _nairobi_job)[0] is False
+_p_loc_full = dict(profile, home_country="Kenya", location="Nairobi, Kenya", apply_scope="local",
+                   restrict_city="Kericho", restrict_country="Kenya", locations_pref="Nairobi, Kenya")
+_r_kericho = score_job(_p_loc_full, dict(job, location="Kericho, Kenya", arrangement="On-site"))
+assert _r_kericho["recommendation"] != "exclude" and _r_kericho["components"]["location"] == 10, _r_kericho
+_p_intl = dict(_ke_base, apply_scope="international", restrict_city="London", restrict_country="")
+assert _wanted_places(_p_intl) == ["london"], _wanted_places(_p_intl)
+assert _verdict(_p_intl, _london_job)[0] is True, _verdict(_p_intl, _london_job)
+assert _verdict(_p_intl, _nairobi_job)[:2] == (False, True), _verdict(_p_intl, _nairobi_job)
+assert _verdict(_p_intl, _paris_job)[:2] == (False, True), _verdict(_p_intl, _paris_job)
+_p_intl_nocity = dict(_ke_base, apply_scope="international", restrict_city="", restrict_country="")
+assert _wanted_places(_p_intl_nocity) == []
+assert _verdict(_p_intl_nocity, _london_job)[0] is True, _verdict(_p_intl_nocity, _london_job)
+assert _verdict(_p_intl_nocity, _nairobi_job)[0] is False, _verdict(_p_intl_nocity, _nairobi_job)
+_p_rest_city = dict(_ke_base, apply_scope="restricted", restrict_city="Nairobi", restrict_country="")
+assert _wanted_places(_p_rest_city) == ["nairobi"], _wanted_places(_p_rest_city)
+assert _verdict(_p_rest_city, _nairobi_job)[0] is True
+assert _verdict(_p_rest_city, _kericho_job)[0] is False
+_p_rest_country = dict(_ke_base, apply_scope="restricted", restrict_city="", restrict_country="Kenya")
+assert _wanted_places(_p_rest_country) == ["kenya"], _wanted_places(_p_rest_country)
+assert _verdict(_p_rest_country, _kericho_job)[0] is True
+assert _verdict(_p_rest_country, _london_job)[0] is False
+
+# Discovery search target/city filters + MyJobMag location pages follow the mode.
+_p_disc_local = {"apply_scope": "local", "restrict_city": "Kericho", "restrict_country": "Kenya",
+                 "home_country": "Kenya", "location": "Nairobi, Kenya"}
+_t_disc = _disc.search_target(_p_disc_local)
+assert _t_disc["mode"] == "local" and _t_disc["city"] == "Kericho" and _t_disc["city_slug"] == "kericho", _t_disc
+assert _t_disc["country"].lower() == "kenya", _t_disc
+assert _disc.local_search_paths(_p_disc_local) == ["/jobs-location/kericho"]
+assert _disc.local_search_paths({"apply_scope": "restricted", "restrict_city": "Nairobi, Kenya",
+                                  "home_country": "Kenya"}) == ["/jobs-location/nairobi-kenya"]
+assert _disc.local_search_paths({"apply_scope": "international", "restrict_city": "London",
+                                  "home_country": "Kenya"}) == []
+assert _disc.job_matches_search(_p_disc_local, _kericho_job) is True
+assert _disc.job_matches_search(_p_disc_local, _desc_city_job) is True
+assert _disc.job_matches_search(_p_disc_local, _nairobi_job) is False
+assert _disc.job_matches_search(_p_disc_local, _london_job) is False
+_p_disc_local_nocity = {"apply_scope": "local", "restrict_city": "", "restrict_country": "Kenya",
+                        "home_country": "Kenya"}
+assert _disc.job_matches_search(_p_disc_local_nocity, _nairobi_job) is True
+assert _disc.job_matches_search(_p_disc_local_nocity, _london_job) is False
+_p_disc_intl = {"apply_scope": "international", "restrict_city": "London", "restrict_country": "",
+                "home_country": "Kenya", "location": "Nairobi, Kenya"}
+assert _disc.job_matches_search(_p_disc_intl, _london_job) is True
+assert _disc.job_matches_search(_p_disc_intl, _nairobi_job) is False
+assert _disc.job_matches_search(_p_disc_intl, _paris_job) is False
+_p_disc_intl_nocity = {"apply_scope": "international", "restrict_city": "", "restrict_country": "",
+                       "home_country": "Kenya"}
+assert _disc.job_matches_search(_p_disc_intl_nocity, _london_job) is True
+assert _disc.job_matches_search(_p_disc_intl_nocity, _nairobi_job) is False
+assert _disc.job_matches_search({"apply_scope": "restricted", "locations_pref": "Nairobi"}, _london_job) is True
+assert _disc.job_matches_search({"apply_scope": "all"}, _london_job) is True
+assert _disc.job_matches_search(_p_disc_local, None) is False
+
+db.update_profile({"apply_scope": "local", "home_country": "Kenya", "restrict_city": "Kericho",
+                   "restrict_country": "Kenya", "locations_pref": "Nairobi, Kenya"})
+assert _disc.search_target()["city"] == "Kericho" and _disc.local_search_paths() == ["/jobs-location/kericho"]
+_seen_mj_city = []
+_orig_mj_city_fetch = _disc._fetch_html
+def _fake_mj_city_fetch(url, timeout=20):
+    _seen_mj_city.append(url)
+    if url.endswith("jobsxml.xml"):
+        return "<rss><channel></channel></rss>"
+    if "/jobs-location/kericho" in url:
+        return _mj_html
+    return "<html><body></body></html>"
+_disc._fetch_html = _fake_mj_city_fetch
+try:
+    _mj_city_jobs = _disc.fetch_myjobmag()
+finally:
+    _disc._fetch_html = _orig_mj_city_fetch
+assert any("/jobs-location/kericho" in u for u in _seen_mj_city), _seen_mj_city
+assert _mj_city_jobs and any(j["url"].endswith("/job/accountant-adept-systems-4") for j in _mj_city_jobs), _mj_city_jobs
+db.update_profile({"apply_scope": "international", "restrict_city": "London", "restrict_country": ""})
+_seen_mj_intl = []
+def _fake_mj_intl_fetch(url, timeout=20):
+    _seen_mj_intl.append(url)
+    return "<rss><channel></channel></rss>" if url.endswith("jobsxml.xml") else "<html><body></body></html>"
+_disc._fetch_html = _fake_mj_intl_fetch
+try:
+    _disc.fetch_myjobmag()
+finally:
+    _disc._fetch_html = _orig_mj_city_fetch
+assert _seen_mj_intl and not any("/jobs-location/" in u for u in _seen_mj_intl), _seen_mj_intl
+
+# City selector lists + /api/places/cities default/explicit country behavior.
+_ke_cities = _places.cities_for("Kenya")
+assert "Nairobi" in _ke_cities and "Kericho" in _ke_cities, _ke_cities
+assert len(_ke_cities) == len({c.lower() for c in _ke_cities}), _ke_cities
+_ug_cities = _places.cities_for("Uganda")
+assert "Kampala" in _ug_cities and "Nairobi" not in _ug_cities, _ug_cities
+_intl_cities = _places.international_cities("Kenya")
+assert "London" in _intl_cities and "Dubai" in _intl_cities and "Kampala" in _intl_cities, _intl_cities[:10]
+assert "Nairobi" not in _intl_cities and "Kericho" not in _intl_cities, _intl_cities[:10]
+assert "Kampala" not in _places.international_cities("Uganda")
+assert _places.cities_for("Atlantis") == []
+db.update_profile({"home_country": "Kenya", "apply_scope": "local", "restrict_city": "Kericho",
+                   "restrict_country": "Kenya", "locations_pref": "Nairobi, Kenya"})
+_hcity = _api_mod.Handler.__new__(_api_mod.Handler)
+_hcap = {}
+_hcity._ok = lambda obj, code=200: (_hcap.clear(), _hcap.update(obj))
+_hcity._get("/api/places/cities", {"scope": ["local"]})
+assert _hcap.get("scope") == "local" and _hcap.get("country") == "Kenya", _hcap
+assert "Kericho" in _hcap.get("cities", []) and "Nairobi" in _hcap.get("cities", []), _hcap.get("cities", [])[:5]
+_hcity._get("/api/places/cities", {"scope": ["local"], "country": ["Uganda"]})
+assert _hcap.get("country") == "Uganda" and "Kampala" in _hcap.get("cities", []) \
+    and "Nairobi" not in _hcap.get("cities", []), _hcap
+_hcity._get("/api/places/cities", {"scope": ["international"]})
+assert _hcap.get("scope") == "international" and _hcap.get("country") == "", _hcap
+assert "London" in _hcap.get("cities", []) and "Nairobi" not in _hcap.get("cities", []), _hcap.get("cities", [])[:5]
+_hcity._get("/api/places/cities", {"scope": ["international"], "country": ["Uganda"]})
+assert "Kampala" not in _hcap.get("cities", []) and "London" in _hcap.get("cities", []), _hcap.get("cities", [])[:5]
+
+# Hub snapshots (cloud bundle + local API) expose selected mode/city fields.
+db.update_profile({"apply_scope": "local", "home_country": "Kenya", "restrict_city": "Kericho",
+                   "restrict_country": "Kenya", "locations_pref": "Nairobi, Kenya"})
+_hub2_path = _agent_mod.write_hub_status("scan", {"ok": True, "detail": "scope probe"})
+_hub2 = json.loads(Path(_hub2_path).read_text(encoding="utf-8"))
+_hprof = _hub2.get("profile") or {}
+assert _hprof.get("apply_scope") == "local" and _hprof.get("restrict_city") == "Kericho" \
+    and _hprof.get("restrict_country") == "Kenya", _hprof
+_orig_crs = _api_mod.cloudsync_mod.cloud_run_status
+_orig_cfst = _api_mod.cf_mod.status
+_api_mod.cloudsync_mod.cloud_run_status = lambda: {
+    "repo": "chelotianempire/jobpilot-ai", "schedule_state": "disabled",
+    "last_runs": [], "bundle": None, "cron": ""}
+_api_mod.cf_mod.status = lambda: {}
+try:
+    _hcity._get("/api/cloud/hub", {})
+finally:
+    _api_mod.cloudsync_mod.cloud_run_status = _orig_crs
+    _api_mod.cf_mod.status = _orig_cfst
+_scope_api = _hcap.get("scope") or {}
+assert _scope_api.get("apply_scope") == "local" and _scope_api.get("restrict_city") == "Kericho" \
+    and _scope_api.get("restrict_country") == "Kenya", _scope_api
+
+# Scan source selection + batch filter follow Local / International mode.
+_presrc = db.get_settings().get("sources") or ""
+_presmode = db.get_settings().get("automation_mode") or "hybrid"
+_prethresh = db.get_settings().get("match_threshold") or "70"
+_orig_rem_fetch = _agent_mod.discovery.FETCHERS["remotive"]
+_orig_mj_fetch_scan = _agent_mod.discovery.FETCHERS["myjobmag"]
+_skip_calls = {"global": 0, "local": 0}
+_agent_mod.discovery.FETCHERS["remotive"] = lambda: (_skip_calls.__setitem__("global", _skip_calls["global"] + 1) or [])
+_agent_mod.discovery.FETCHERS["myjobmag"] = lambda: (_skip_calls.__setitem__("local", _skip_calls["local"] + 1) or [])
+db.set_settings({"sources": "remotive,myjobmag", "automation_mode": "approval"})
+db.update_profile({"apply_scope": "local", "home_country": "Kenya", "restrict_city": "Kericho",
+                   "restrict_country": "Kenya", "locations_pref": "Nairobi, Kenya"})
+try:
+    _local_scan = _agent_mod.AGENT.scan_once("test-local-source-skip")
+finally:
+    _agent_mod.discovery.FETCHERS["remotive"] = _orig_rem_fetch
+    _agent_mod.discovery.FETCHERS["myjobmag"] = _orig_mj_fetch_scan
+assert _skip_calls == {"global": 0, "local": 1}, _skip_calls
+assert "skipped 1 global source(s) in Local mode" in (_local_scan.get("detail") or ""), _local_scan
+
+_today_iso = _dtmod.date.today().isoformat()
+_city_scan_jobs = [
+    {"title": "Accountant", "company": "CityFilterKerichoCo",
+     "url": "https://probe.example/city-filter-kericho",
+     "description": "Accountant role with Excel, QuickBooks and accounting in Kericho.",
+     "requirements": "", "location": "Kericho, Kenya", "arrangement": "On-site",
+     "salary": "$6,000", "apply_email": "", "source": "ProbeCity", "published_at": _today_iso},
+    {"title": "Accountant", "company": "CityFilterNairobiCo",
+     "url": "https://probe.example/city-filter-nairobi",
+     "description": "Accountant role with Excel, QuickBooks and accounting in Nairobi.",
+     "requirements": "", "location": "Nairobi, Kenya", "arrangement": "On-site",
+     "salary": "$6,000", "apply_email": "", "source": "ProbeCity", "published_at": _today_iso},
+]
+_orig_mj_scan = _agent_mod.discovery.FETCHERS["myjobmag"]
+_agent_mod.discovery.FETCHERS["myjobmag"] = lambda: list(_city_scan_jobs)
+db.set_settings({"sources": "myjobmag", "automation_mode": "approval", "match_threshold": "90"})
+db.update_profile({"apply_scope": "local", "home_country": "Kenya", "restrict_city": "Kericho",
+                   "restrict_country": "Kenya", "locations_pref": "Nairobi, Kenya"})
+try:
+    _city_scan = _agent_mod.AGENT.scan_once("test-local-city-filter")
+finally:
+    _agent_mod.discovery.FETCHERS["myjobmag"] = _orig_mj_scan
+assert _city_scan.get("ok") is True and (_city_scan.get("pipeline") or {}).get("search_skipped") == 1, _city_scan
+assert db.row("SELECT id FROM jobs WHERE url=?", ("https://probe.example/city-filter-kericho",)) is not None
+assert db.row("SELECT id FROM jobs WHERE url=?", ("https://probe.example/city-filter-nairobi",)) is None
+
+db.set_settings({"sources": "remotive,myjobmag", "automation_mode": "approval"})
+db.update_profile({"apply_scope": "international", "restrict_city": "London", "restrict_country": "",
+                   "home_country": "Kenya", "locations_pref": "Nairobi, Kenya"})
+_skip_calls.clear()
+_skip_calls.update({"global": 0, "local": 0})
+_agent_mod.discovery.FETCHERS["remotive"] = lambda: (_skip_calls.__setitem__("global", _skip_calls["global"] + 1) or [])
+_agent_mod.discovery.FETCHERS["myjobmag"] = lambda: (_skip_calls.__setitem__("local", _skip_calls["local"] + 1) or [])
+try:
+    _intl_scan = _agent_mod.AGENT.scan_once("test-intl-source-skip")
+finally:
+    _agent_mod.discovery.FETCHERS["remotive"] = _orig_rem_fetch
+    _agent_mod.discovery.FETCHERS["myjobmag"] = _orig_mj_scan
+assert _skip_calls == {"global": 1, "local": 0}, _skip_calls
+assert "skipped 1 local source(s) in International mode" in (_intl_scan.get("detail") or ""), _intl_scan
+db.set_settings({"sources": _presrc or "myjobmag", "automation_mode": _presmode, "match_threshold": _prethresh})
+db.update_profile({"apply_scope": "all", "home_country": "Kenya", "restrict_city": "",
+                   "restrict_country": "", "locations_pref": "Nairobi, Kenya"})
+
 print("ALL CORE TESTS PASSED")

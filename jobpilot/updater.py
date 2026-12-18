@@ -126,11 +126,14 @@ def _fetch_manifest(url):
             "notes": str(data.get("notes") or "")[:600]}
 
 
+_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW: never flash a console
+
+
 def _git(args, cwd, timeout=45):
     """Best-effort git helper for the source-checkout self-updater."""
     try:
         r = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True,
-                           text=True, timeout=timeout)
+                           text=True, timeout=timeout, creationflags=_NO_WINDOW)
         return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
     except Exception as e:
         return 1, "", f"{type(e).__name__}: {e}"
@@ -209,7 +212,7 @@ def spawn_source_restart(root=None):
     try:
         kwargs = {"cwd": str(root), "close_fds": True}
         if _is_windows():
-            kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+            kwargs["creationflags"] = _NO_WINDOW
         subprocess.Popen([sys.executable, str(main_py)], **kwargs)
         return True
     except Exception:
@@ -307,7 +310,7 @@ def launch_installer(installer_path, silent=False):
     args = [str(p)]
     if silent:
         args += ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
-    subprocess.Popen(args, close_fds=True)
+    subprocess.Popen(args, close_fds=True, creationflags=_NO_WINDOW)
     if silent:
         return True, (f"Automatic upgrade to v{_version_from_name(p.name) or 'new version'} started "
                       "(silent install) — JobPilot will close, your data is kept, and the "

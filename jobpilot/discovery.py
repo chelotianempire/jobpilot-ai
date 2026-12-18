@@ -668,6 +668,83 @@ def _profile_hunt_raw():
         return ""
 
 
+def current_profile():
+    """Live saved profile when the DB is connected (fetchers run with no args)."""
+    try:
+        from . import db as _db
+        if getattr(_db, "_conn", None) is not None:
+            return _db.get_profile() or {}
+    except Exception:
+        pass
+    return {}
+
+
+def search_target(profile=None):
+    """Mode + city/country driving Local / International searches."""
+    p = profile if isinstance(profile, dict) else current_profile()
+    mode = str(p.get("apply_scope") or "all").strip().lower()
+    if mode not in ("local", "international", "restricted", "all"):
+        mode = "all"
+    city = str(p.get("restrict_city") or "").strip()
+    country = str(p.get("restrict_country") or p.get("home_country") or "").strip()
+    try:
+        from .matching import _home_country_key
+        hc = _home_country_key(p) or ""
+        if hc and (not country or mode == "local"):
+            country = hc
+    except Exception:
+        pass
+    return {"mode": mode, "city": city, "city_slug": _slug_term(city), "country": country}
+
+
+def job_matches_search(profile, job):
+    """Batch-stage search targeting for Local / International mode + city.
+
+    Local + city: keep only listings that mention the selected city (title,
+    location, arrangement or an explicit Location line in the description).
+    Local without city: drop clearly international listings.
+    International + city: keep non-home listings mentioning that city.
+    International without city: drop home-country listings.
+    Other scopes (all/restricted) keep everything for normal scoring."""
+    if not isinstance(job, dict):
+        return False
+    p = profile if isinstance(profile, dict) else current_profile()
+    t = search_target(p)
+    mode = t["mode"]
+    if mode not in ("local", "international"):
+        return True
+    try:
+        from .matching import classify_scope, _city_matches_job, _place_tokens
+    except Exception:
+        return True
+    city_toks = _place_tokens(t["city"])
+    if mode == "local":
+        if city_toks:
+            return _city_matches_job(job, city_toks)
+        try:
+            return classify_scope(job, p) != "international"
+        except Exception:
+            return True
+    # international
+    try:
+        if classify_scope(job, p) == "local":
+            return False
+    except Exception:
+        pass
+    if city_toks:
+        return _city_matches_job(job, city_toks)
+    return True
+
+
+def local_search_paths(profile=None):
+    """Location-specific listing paths for local boards from the selected
+    city (MyJobMag serves public /jobs-location/<town> pages)."""
+    t = search_target(profile)
+    if t["mode"] not in ("local", "restricted") or not t["city_slug"]:
+        return []
+    return [f"/jobs-location/{t['city_slug']}"]
+
+
 def hunt_terms(profile=None):
     """Profile-driven query terms: the candidate's own target titles first,
     expanded with accounting/finance/credit title clusters when the profile
@@ -981,7 +1058,8 @@ def fetch_myjobmag():
     terms = hunt_terms()
     bases = [f"/jobs-by-title/{t}" for t in terms]
     pages2 = [b + "/2" for b in bases]
-    paths = _uniq_keep(_rotate(bases, run_no, 4) + _rotate(pages2, run_no, 2) +
+    paths = _uniq_keep(local_search_paths() +
+                       _rotate(bases, run_no, 4) + _rotate(pages2, run_no, 2) +
                        _rotate(MYJOBMAG_FIELDS, run_no, 1))
     for path in paths:
         try:

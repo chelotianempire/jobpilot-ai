@@ -343,6 +343,104 @@ try:
         if _orig_cloud_env is None: os.environ.pop("JOBPILOT_CLOUD", None)
         else: os.environ["JOBPILOT_CLOUD"] = _orig_cloud_env
 
+    # --- background helpers never flash a console window (Windows) -------------
+    import sys as _sys
+    from jobpilot import clouddata, cloudsync
+    _nowin = 0x08000000
+    if _sys.platform == "win32":
+        assert clouddata._NO_WINDOW == _nowin and cloudsync._NO_WINDOW == _nowin and updater._NO_WINDOW == _nowin
+
+    class _CP:
+        def __init__(self, rc=0, out="", err=""):
+            self.returncode, self.stdout, self.stderr = rc, out, err
+    class _FakeSP:
+        def __init__(self, cp=None, popen_obj=None):
+            self.run_calls, self.popen_calls = [], []
+            self._cp = cp or _CP()
+            self._popen_obj = popen_obj if popen_obj is not None else object()
+        def run(self, *a, **k):
+            self.run_calls.append((a, k)); return self._cp
+        def Popen(self, *a, **k):
+            self.popen_calls.append((a, k)); return self._popen_obj
+
+    _fsp = _FakeSP(_CP(out="{}"))
+    with _mock.patch.object(clouddata, "subprocess", _fsp):
+        _r = clouddata._run(["git", "status"], cwd=".")
+        assert _r.stdout == "{}" and _fsp.run_calls[-1][1].get("creationflags") == clouddata._NO_WINDOW
+        assert _fsp.run_calls[-1][1].get("text") is True
+        clouddata._run(["git", "status"], binary=True)
+        assert "text" not in _fsp.run_calls[-1][1] and _fsp.run_calls[-1][1].get("creationflags") == clouddata._NO_WINDOW
+
+    _tok_orig = db.get_settings().get("github_token") or ""
+    try:
+        db.set_settings({"github_token": ""})
+        _fsp = _FakeSP(_CP(out="{}"))
+        with _mock.patch.object(cloudsync, "subprocess", _fsp), \
+             _mock.patch.object(cloudsync.shutil, "which", lambda name: "C:\\fake\\gh.exe"):
+            assert cloudsync._gh_request("GET", "/user") == {}
+            assert _fsp.run_calls[-1][1].get("creationflags") == cloudsync._NO_WINDOW
+            assert cloudsync._gh_request("POST", "/x", {"a": 1}) == {}
+            assert _fsp.run_calls[-1][1].get("input") == '{"a": 1}'
+            assert _fsp.run_calls[-1][1].get("creationflags") == cloudsync._NO_WINDOW
+            _fsp2 = _FakeSP(_CP(out="tok123\n"))
+            with _mock.patch.object(cloudsync, "subprocess", _fsp2):
+                _url = cloudsync._remote_url()
+            assert "x-access-token:tok123@" in _url
+            assert _fsp2.run_calls[-1][1].get("creationflags") == cloudsync._NO_WINDOW
+    finally:
+        db.set_settings({"github_token": _tok_orig})
+
+    _fsp = _FakeSP(_CP(out="abc\n"))
+    with _mock.patch.object(updater, "subprocess", _fsp):
+        _rc, _out, _err = updater._git(["status"], Path(tempfile.mkdtemp()))
+    assert (_rc, _out) == (0, "abc") and _fsp.run_calls[-1][1].get("creationflags") == updater._NO_WINDOW
+    _srcroot = Path(tempfile.mkdtemp()); (_srcroot / "main.py").write_text("print('ok')", encoding="utf-8")
+    _fsp = _FakeSP()
+    with _mock.patch.object(updater, "subprocess", _fsp), _mock.patch.object(updater, "_is_windows", lambda: True):
+        assert updater.spawn_source_restart(_srcroot) is True
+    _call_args, _call_kw = _fsp.popen_calls[-1]
+    assert _call_kw.get("creationflags") == _nowin and _call_kw.get("close_fds") is True, _call_kw
+    assert _call_args[0] == [_sys.executable, str(_srcroot / "main.py")], _call_args
+    _exe = Path(tempfile.mkdtemp()) / "JobPilotAI-v9.9.9-Setup.exe"; _exe.write_bytes(b"MZ")
+    _fsp = _FakeSP()
+    with _mock.patch.object(updater, "subprocess", _fsp), _mock.patch.object(updater, "installer_supported", lambda: True):
+        _ok, _detail = updater.launch_installer(str(_exe), silent=True)
+    assert _ok and "/VERYSILENT" in _fsp.popen_calls[-1][0][0]
+    assert _fsp.popen_calls[-1][1].get("creationflags") == updater._NO_WINDOW
+
+    # --- auto-sync background thread + api.serve startup/shutdown wiring -------
+    cloudsync.stop_auto_sync()
+    _t1 = cloudsync.start_auto_sync()
+    assert _t1 is not None and _t1.daemon and _t1.is_alive() and _t1.name == "jobpilot-auto-cloud-sync"
+    assert cloudsync.start_auto_sync() is _t1
+    cloudsync.stop_auto_sync()
+    _t1.join(timeout=3)
+    assert not _t1.is_alive()
+
+    class _FakeSrv:
+        daemon_threads = False
+        def __init__(self): self.shutdown_called = 0
+        def shutdown(self): self.shutdown_called += 1
+    _srv = _FakeSrv()
+    _serve_calls, _serve_captured = [], {}
+    with _mock.patch.object(api.db, "connect", lambda: None), \
+         _mock.patch.object(api.updater, "note_version_change", lambda: None), \
+         _mock.patch.object(api.account_mod, "server_exposed", lambda: True), \
+         _mock.patch.object(api.cloudsync_mod, "start_auto_sync", lambda: _serve_calls.append("start-sync")), \
+         _mock.patch.object(api.cloudsync_mod, "stop_auto_sync", lambda: _serve_calls.append("stop-sync")), \
+         _mock.patch.object(api.cloudsync_mod, "stop_local_lock_heartbeat", lambda **k: _serve_calls.append("stop-lease")), \
+         _mock.patch.object(api.AGENT, "start_thread", lambda: _serve_calls.append("agent-start")), \
+         _mock.patch.object(api.AGENT, "request_stop", lambda: _serve_calls.append("agent-stop")), \
+         _mock.patch.object(api.cf_mod, "ensure_persisted", lambda port: None), \
+         _mock.patch.object(api, "ThreadingHTTPServer", lambda addr, handler: _srv), \
+         _mock.patch.object(api.updater, "start_auto_checks", lambda fn=None: _serve_captured.update(shutdown_fn=fn)):
+        _ret = api.serve(host="127.0.0.1", port=0)
+        assert _ret is _srv and "start-sync" in _serve_calls and "agent-start" in _serve_calls, _serve_calls
+        assert _serve_captured.get("shutdown_fn") is not None
+        _serve_captured["shutdown_fn"]()
+    assert "stop-sync" in _serve_calls and "stop-lease" in _serve_calls and "agent-stop" in _serve_calls
+    assert _srv.shutdown_called == 1, _serve_calls
+
     print("ALL REMOTE TESTS PASSED")
 finally:
     _set_host(_orig_host)

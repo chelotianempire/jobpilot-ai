@@ -6,9 +6,11 @@ on the dedicated `cloud-data` branch: ciphertext only, plus a tiny
 plaintext `meta.json`. The key lives in the `JOBPILOT_DATA_KEY` secret /
 local `data/cloud-data.key` — never in the repo.
 """
-import hashlib, io, json, os, shutil, sqlite3, subprocess, tempfile, zipfile
+import hashlib, io, json, os, shutil, sqlite3, subprocess, sys, tempfile, zipfile
 from datetime import datetime, timezone
 from pathlib import Path
+
+_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW: never flash a console
 
 BRANCH = "cloud-data"
 KEY_ENV = "JOBPILOT_DATA_KEY"
@@ -120,6 +122,7 @@ def unpack(enc_path, data_dir, key):
 
 
 def _run(cmd, binary=False, cwd=None, **kw):
+    kw.setdefault("creationflags", _NO_WINDOW)
     if binary:
         return subprocess.run(cmd, capture_output=True, cwd=cwd, **kw)
     return subprocess.run(cmd, capture_output=True, text=True, cwd=cwd, **kw)

@@ -7,7 +7,7 @@ user connects Gmail with their OWN Google OAuth client (Settings → Email),
 a refresh token is stored (encrypted, see credstore) and sending/polling
 use XOAUTH2. App-password SMTP/IMAP continues to work unchanged.
 """
-import base64, email, email.policy, hashlib, imaplib, json, mimetypes, re, smtplib
+import base64, email, email.policy, hashlib, imaplib, json, mimetypes, re, smtplib, time
 import urllib.parse, urllib.request
 from email.message import EmailMessage
 from email.utils import parsedate_to_datetime
@@ -251,3 +251,27 @@ def poll_imap(settings, limit=20, since_date=None):
         try: box.logout()
         except Exception: pass
     return out
+
+
+def poll_imap_resilient(settings, since_date=None, attempts=3, backoff=(1.5, 3.0)):
+    """poll_imap with short retries for transient network/DNS blips.
+
+    A momentary `socket.gaierror` / timeout while checking the inbox must not
+    surface as a failed inbox check; retry a couple of times before giving up.
+    Auth/IMAP protocol errors are not retried (they need a settings fix)."""
+    attempts = max(1, int(attempts or 1))
+    last = None
+    for i in range(attempts):
+        try:
+            return poll_imap(settings, since_date=since_date)
+        except (OSError, imaplib.IMAP4.abort) as e:
+            last = e
+            if i < attempts - 1:
+                try:
+                    delay = backoff[min(i, len(backoff) - 1)] if backoff else 0
+                    if delay: time.sleep(delay)
+                except Exception:
+                    pass
+        except imaplib.IMAP4.error:
+            raise
+    raise last

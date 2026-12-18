@@ -189,6 +189,12 @@ def _place_map():
                     m[k]["region"] = v["region"] or m[k]["region"]
                 else:
                     m[k] = v
+            # Curated hiring towns/cities (e.g. Kericho, Naivasha, Thika) let
+            # a local-city listing be recognised as home-country, not abroad.
+            for _ck, _cities in (getattr(_places, "MAJOR_CITIES", {}) or {}).items():
+                if _ck in m and _cities:
+                    m[_ck]["tokens"] = sorted(set(m[_ck]["tokens"]) |
+                                              {str(c).strip().lower() for c in _cities if str(c).strip()})
         except Exception:
             pass
         _PLACE_MAP = m
@@ -210,6 +216,9 @@ def _contains_token(text, token):
 def _home_country_key(profile):
     raw = (profile.get("home_country") or "").strip().lower()
     candidates = [raw]
+    rc = (profile.get("restrict_country") or "").strip().lower()
+    if rc:
+        candidates.append(rc)
     loc = (profile.get("location") or "").strip().lower()
     if loc:
         candidates.append(loc.rsplit(",", 1)[-1].strip())  # "Nairobi, Kenya" -> "kenya"
@@ -290,14 +299,59 @@ def classify_scope(job, profile):
     if toks: return "international"
     return "unknown"
 
+def _place_tokens(raw):
+    return [s.strip().lower() for s in re.split(r"[,;/]", raw or "") if s.strip()]
+
+
+def _city_matches_job(job, city_tokens):
+    primary = " ".join([job.get("location", "") or "", job.get("arrangement", "") or "",
+                        job.get("title", "") or ""]).lower()
+    if any(_contains_token(primary, t) for t in city_tokens):
+        return True
+    # Some boards only put the town in a "Location: ..." line in the body.
+    desc = (job.get("description") or "")[:2500]
+    for m in re.finditer(r"(?:job\s+)?(?:location|based\s+in|town|duty\s+station)\s*[:\-]\s*([^\n;|]{1,80})",
+                         desc, re.I):
+        if any(_contains_token(m.group(1).lower(), t) for t in city_tokens):
+            return True
+    return False
+
+
+def _wanted_places(profile):
+    """Location preference tokens for score_job, aligned with the active
+    mode: Local -> selected city (or country/location); International ->
+    selected international city if any (never home-country City); Restricted
+    -> Preferred locations; All -> Preferred locations."""
+    mode = (profile.get("apply_scope") or "all").strip().lower()
+    if mode == "local":
+        city = _place_tokens(profile.get("restrict_city", "") or "")
+        if city:
+            return city
+        out = []
+        for key in ("restrict_country", "home_country", "location", "locations_pref"):
+            for t in _place_tokens(profile.get(key, "") or ""):
+                if t not in out:
+                    out.append(t)
+        return out
+    if mode == "international":
+        return _place_tokens(profile.get("restrict_city", "") or "")
+    if mode == "restricted":
+        return _restrict_tokens(profile)
+    raw = profile.get("locations_pref") or profile.get("restrict_city") or ""
+    return _place_tokens(raw)
+
+
 def _restrict_tokens(profile):
-    """Places a Restricted-mode listing must mention: explicit restrict_*
-    fields if present, else Preferred locations, else the home country."""
-    toks = []
-    for key in ("restrict_city", "restrict_country"):
-        toks += [s.strip().lower() for s in re.split(r"[,;]", profile.get(key, "") or "") if s.strip()]
-    if not toks:
-        toks = [s.strip().lower() for s in re.split(r"[,;]", profile.get("locations_pref", "") or "") if s.strip()]
+    """Places a Restricted/City-local listing must mention: explicit
+    restrict_city (narrowest), else restrict_country, else Preferred
+    locations, else the home country."""
+    city = _place_tokens(profile.get("restrict_city", "") or "")
+    if city:
+        return city
+    country = _place_tokens(profile.get("restrict_country", "") or "")
+    if country:
+        return country
+    toks = _place_tokens(profile.get("locations_pref", "") or "")
     if not toks and (profile.get("home_country") or "").strip():
         toks = [(profile.get("home_country") or "").strip().lower()]
     return toks
@@ -333,12 +387,29 @@ def scope_verdict(job_scope, profile, job=None):
             return True, False, f"Restricted mode ({', '.join(t.title() for t in toks)}): local listing — passes"
         return False, True, f"Restricted mode ({', '.join(t.title() for t in toks)}): not a local listing — excluded"
     if mode == "local":
-        if not home: return False, True, "Local scope is on but your home country isn't set — add it in My Profile"
-        if job_scope == "international": return False, True, f"Outside Local scope — this job is international (outside {home.title()})"
-        return True, False, f"Local scope: job is {job_scope} — passes"
+        if not home: return False, True, "Local scope is on but your home country isn't set - add it in My Profile"
+        city_toks = _place_tokens(profile.get("restrict_city", "") or "")
+        if city_toks and job is not None:
+            # The selected city is the local search target: a match passes even
+            # if the board omitted the country (or used a town outside the
+            # built-in country aliases); any other town/abroad is excluded.
+            if not _city_matches_job(job, city_toks):
+                label = ", ".join(t.title() for t in city_toks)
+                return False, True, f"Local mode ({label}): listing location does not include your selected city - excluded"
+            label = ", ".join(t.title() for t in city_toks)
+            return True, False, f"Local mode ({label}): city matches - passes"
+        if job_scope == "international": return False, True, f"Outside Local scope - this job is international (outside {home.title()})"
+        return True, False, f"Local scope: job is {job_scope} - passes"
     if mode == "international":
-        if job_scope == "local": return False, True, f"Outside International scope — this job is in your home country ({home.title()})"
-        return True, False, f"International scope: job is {job_scope} — passes"
+        if job_scope == "local": return False, True, f"Outside International scope - this job is in your home country ({home.title()})"
+        city_toks = _place_tokens(profile.get("restrict_city", "") or "")
+        if city_toks and job is not None:
+            if not _city_matches_job(job, city_toks):
+                label = ", ".join(t.title() for t in city_toks)
+                return False, True, f"International mode ({label}): listing location does not include your selected city - excluded"
+            label = ", ".join(t.title() for t in city_toks)
+            return True, False, f"International mode ({label}): city matches - passes"
+        return True, False, f"International scope: job is {job_scope} - passes"
     return True, False, ""
 
 def band_for(score):
@@ -445,7 +516,7 @@ def score_job(profile, job):
         if "remote" in loc_text: loc_pts = 10; evidence.append("Remote arrangement matches your preference")
         elif loc_text.strip(): loc_pts = 0; hard_fail.append("You set Remote only, but this listing looks on-site/location-bound")
     elif _has(loc_text, "remote"): loc_pts = 10
-    wanted_loc = [s.strip().lower() for s in re.split(r"[,;]", profile.get("locations_pref","")) if s.strip()]
+    wanted_loc = _wanted_places(profile)
     if wanted_loc and any(_has(loc_text, w) for w in wanted_loc):
         loc_pts = 10; evidence.append("Location matches your preferred locations")
     elif wanted_loc and loc_text and "remote" not in loc_text:

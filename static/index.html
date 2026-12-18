@@ -114,7 +114,7 @@
           <div class="grid3">
             <div class="field"><label>Target job titles</label><input class="inp" name="target_titles" placeholder="Accountant, Finance Officer"></div>
             <div class="field"><label>Industries</label><input class="inp" name="industries"></div>
-            <div class="field"><label>Preferred locations</label><input class="inp" name="locations_pref" placeholder="Nairobi, Remote"><span class="hint">Restricted mode keeps only jobs whose listing location mentions one of these — e.g. “Nairobi, Kenya”, or just “Nairobi” for city-only. Global boards (Remotive/RemoteOK/Arbeitnow) are skipped automatically in Restricted mode.</span></div>
+            <div class="field"><label>Preferred locations</label><input class="inp" name="locations_pref" placeholder="Nairobi, Remote"><span class="hint">Restricted mode keeps only jobs whose listing location mentions one of these - e.g. "Nairobi, Kenya", or just "Nairobi" for city-only. Use the Local / International mode + city controls on Job Discovery to change searches and applications. Global boards (Remotive/RemoteOK/Arbeitnow) are skipped automatically in Restricted/Local mode.</span></div>
             <div class="field"><label>Max experience required (years)</label><input class="inp" name="max_years_exp" type="number" min="0" max="50" placeholder="e.g. 3 — blank = no limit"><span class="hint">Jobs asking for more years than this are excluded (e.g. a 10-year role when your limit is 3).</span></div>
             <div class="field"><label>Work arrangement</label><select class="inp" name="remote_pref"><option>Remote or hybrid</option><option>Remote only</option><option>Any</option><option>On-site</option></select></div>
             <div class="field"><label>Minimum salary</label><input class="inp" name="min_salary" placeholder="e.g. 80000"></div>
@@ -142,15 +142,24 @@
         </div>
         <div class="scanbar" id="scanBar"><i id="scanBarFill"></i></div>
         <div class="muted" id="scanCounters">Idle — press the scan button, or wait for the next automatic scan (every few minutes while the agent is on).</div>
-        <div class="mt" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-          <label style="font-size:13px;font-weight:600">Scope for scans
+        <div class="mt" id="huntModeBar" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <span style="font-size:13px;font-weight:600">Hunt mode</span>
+          <span style="display:inline-flex;gap:6px" role="group" aria-label="Hunt mode">
+            <button class="btn ghost sm modeBtn" type="button" id="quickModeLocal" data-mode="local" title="Search local boards and apply to jobs in your home country/city">Local</button>
+            <button class="btn ghost sm modeBtn" type="button" id="quickModeIntl" data-mode="international" title="Search global sources and apply to jobs outside your home country">International</button>
+          </span>
+          <label style="font-size:13px;font-weight:600">City
+            <select class="inp" id="quickCity" style="width:auto;display:inline-block;margin-left:6px;min-width:170px">
+              <option value="">Any city</option>
+            </select></label>
+          <label style="font-size:13px;font-weight:600">Scope
             <select class="inp" id="quickScope" style="width:auto;display:inline-block;margin-left:6px">
-              <option value="restricted">Restricted — my places only</option>
-              <option value="local">Local only — my country</option>
+              <option value="restricted">Restricted - my places only</option>
+              <option value="local">Local only - my country</option>
               <option value="international">International only</option>
               <option value="all">All countries</option>
             </select></label>
-          <button class="btn ghost sm" type="button" id="applyScopeRescanBtn" title="Set Apply-to scope, wipe the found pool (applied jobs kept) and scan fresh under the new scope">Apply scope &amp; rescan fresh</button>
+          <button class="btn ghost sm" type="button" id="applyScopeRescanBtn" title="Set mode/city/scope, wipe the found pool (applied jobs kept) and scan fresh under it">Apply mode/city &amp; rescan fresh</button>
           <span class="hint" id="quickScopeHint"></span>
         </div>
       </div>

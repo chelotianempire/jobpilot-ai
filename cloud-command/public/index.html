@@ -399,7 +399,9 @@ function renderHub(data){
   const dot = ok => `<span class="dot ${ok ? "good" : "bad"}"></span>`;
   addKV("Candidate", esc(prof.full_name || "—") + (prof.email ? `<div class="hint">${esc(prof.email)}</div>` : ""));
   addKV("Target roles", esc(prof.target_titles || "—"));
-  addKV("Apply scope", esc(prof.apply_scope || "—") + (prof.locations_pref ? ` <span class="hint">· ${esc(prof.locations_pref)}</span>` : ""));
+  addKV("Apply scope", esc(prof.apply_scope || "—")
+    + (prof.restrict_city || prof.restrict_country ? ` <span class="hint">· ${esc([prof.restrict_city, prof.restrict_country].filter(Boolean).join(" / "))}</span>` : "")
+    + (prof.locations_pref ? ` <span class="hint">· ${esc(prof.locations_pref)}</span>` : ""));
   addKV("Match threshold", esc(prof.match_threshold || "—") + (prof.max_years_exp ? ` <span class="hint">· exp limit ${esc(prof.max_years_exp)} yrs</span>` : ""));
   addKV("SMTP ready", `${dot(!!ready.smtp_ready)} ${ready.smtp_ready ? "Yes" : "No"}${(ready.smtp_missing || []).length ? `<div class="hint">Missing: ${esc((ready.smtp_missing || []).join(", "))}</div>` : ""}`);
   addKV("AI ready", `${dot(!!ready.ai_ready)} ${ready.ai_ready ? "Yes" : "No (deterministic templates)"}`);

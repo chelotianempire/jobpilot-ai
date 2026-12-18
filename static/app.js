@@ -50,7 +50,7 @@ function go(view){
   const meta = {overview:["Overview","Your job search at a glance"],vault:["Career Vault","CV, certificates & credentials — stored locally"],profile:["My Profile","Verified facts used in every application"],jobs:["Job Discovery","Live openings, scored against your profile"],applications:["Applications","Every draft, send and status in one tracker"],handoffs:["Manual Handoffs","Forms that need you — direct continue links"],inbox:["Inbox & Responses","Employer replies, classified"],analytics:["Analytics","Real numbers from your local database"],cloud:["Cloud Hub","Scheduled & cloud runs — status, schedule and commands"],settings:["Settings & Integrations","Automation, email delivery, privacy"]};
   $("#pageTitle").textContent = meta[view][0]; $("#pageSub").textContent = meta[view][1];
   if(view==="overview") loadOverview(); if(view==="vault") loadVault(); if(view==="profile") loadProfile();
-  if(view==="jobs"){ loadJobs(); refreshDashMeta(); } if(view==="applications") loadApps(); if(view==="handoffs") loadHandoffs();
+  if(view==="jobs"){ loadHuntControls(); loadJobs(); refreshDashMeta(); } if(view==="applications") loadApps(); if(view==="handoffs") loadHandoffs();
   if(view==="inbox") loadInbox(); if(view==="analytics") loadAnalytics(); if(view==="cloud") loadCloudHub(); if(view==="settings") loadSettings();
 }
 function setBadge(id, n){ const b = $("#badge-"+id); if(!b) return; b.style.display = n>0?"":"none"; b.textContent = n; }
@@ -83,6 +83,7 @@ function statusPill(s){
 async function refreshDashMeta(){
   try{
     const d = await api("/api/dashboard"); state.dash = d;
+    if(d && d.profile) state.profile = d.profile;
     if(!scanPolling){
       const _b = $("#scanJobsBtn"); if(_b && !_b.disabled) _b.innerHTML = scanButtonIdleLabel();
       if(state.view === "jobs"){
@@ -476,6 +477,91 @@ async function uploadProfileCV(file){
 }
 
 /* ---------------- Jobs ---------------- */
+function _homeCountryOf(p){
+  p = p || {};
+  const hc = String(p.home_country || "").trim();
+  if(hc) return hc;
+  const loc = String(p.location || "").trim();
+  if(loc.includes(",")) return loc.split(",").pop().trim();
+  return "";
+}
+let CITY_CACHE = {};
+function huntSummary(p){
+  p = p || {};
+  const sc = String(p.apply_scope || "all").toLowerCase();
+  const city = String(p.restrict_city || "").trim();
+  const country = String(p.restrict_country || _homeCountryOf(p) || "").trim();
+  if(sc === "local")
+    return `Local mode - searches local boards${country ? " in " + country : ""}${city ? " / " + city : ""}; applications target ${city || country || "your home country"} only.`;
+  if(sc === "international")
+    return `International mode - searches global sources only (local boards skipped)${city ? "; results filtered to " + city : ""}; jobs in your home country are excluded.`;
+  if(sc === "restricted")
+    return `Restricted places: ${p.locations_pref || city || country || "not set - set preferred locations in My Profile"}`;
+  return "All countries - no scope filter.";
+}
+function updateHuntHint(){
+  const qh = $("#quickScopeHint");
+  if(qh) qh.textContent = huntSummary(state.profile || {});
+}
+async function loadHuntControls(){
+  let p = state.profile;
+  try{ p = await api("/api/profile"); state.profile = p; }catch(e){ p = state.profile || {}; }
+  const scope = String(p.apply_scope || "all").toLowerCase();
+  const qs = $("#quickScope"); if(qs) qs.value = scope;
+  const localBtn = $("#quickModeLocal"), intlBtn = $("#quickModeIntl");
+  if(localBtn) localBtn.className = "btn sm modeBtn" + (scope === "local" ? "" : " ghost");
+  if(intlBtn) intlBtn.className = "btn sm modeBtn" + (scope === "international" ? "" : " ghost");
+  const modeForCities = scope === "international" ? "international" : "local";
+  const country = _homeCountryOf(p);
+  const ck = modeForCities + "|" + (modeForCities === "international" ? country.toLowerCase() : country.toLowerCase());
+  let cities = CITY_CACHE[ck];
+  if(!cities){
+    try{
+      const r = await api(`/api/places/cities?scope=${modeForCities}&country=${encodeURIComponent(country)}`);
+      cities = r.cities || [];
+    }catch(e){ cities = []; }
+    CITY_CACHE[ck] = cities;
+  }
+  const sel = $("#quickCity");
+  if(sel){
+    const cur = String(p.restrict_city || "").trim();
+    const anyLbl = modeForCities === "international" ? "Any international city"
+      : (scope === "restricted" ? "Use Preferred locations (My Profile)"
+      : (country ? `Any city in ${country}` : "Any city (set country in Profile)"));
+    const opts = [`<option value="">${esc(anyLbl)}</option>`];
+    if(cur && !cities.some(c => String(c).toLowerCase() === cur.toLowerCase()))
+      opts.push(`<option value="${esc(cur)}">${esc(cur)}</option>`);
+    opts.push(...cities.map(c => `<option value="${esc(c)}">${esc(c)}</option>`));
+    sel.innerHTML = opts.join("");
+    sel.value = cur;
+  }
+  updateHuntHint();
+}
+function _cityModeFor(scope){ return String(scope || "").toLowerCase() === "international" ? "international" : "local"; }
+async function saveHuntSelection(scopeOverride, cityOverride){
+  const p = state.profile || {};
+  const sc = String(scopeOverride || ($("#quickScope") || {}).value || "local").toLowerCase();
+  const pick = cityOverride !== undefined ? String(cityOverride || "") : String(($("#quickCity") || {}).value || "");
+  const home = _homeCountryOf(p);
+  const patch = {apply_scope: sc};
+  if(sc === "local"){ patch.restrict_city = pick; patch.restrict_country = home; }
+  else if(sc === "international"){ patch.restrict_city = pick; patch.restrict_country = ""; }
+  else if(sc === "restricted"){ patch.restrict_city = pick; patch.restrict_country = ""; }
+  else { patch.restrict_city = ""; patch.restrict_country = ""; }
+  try{
+    const saved = await api("/api/profile",{method:"POST",body:JSON.stringify(patch)});
+    state.profile = saved;
+    await api("/api/agent/rescore",{method:"POST",body:"{}"}).catch(()=>{});
+    await loadHuntControls();
+    toast("Saved - " + huntSummary(state.profile));
+    let started = false;
+    if(!(state.dash && state.dash.scanning)){
+      try{ await api("/api/agent/scan-now",{method:"POST",body:"{}"}); started = true; }catch(e){}
+    }
+    if(started) pollScan(); else refreshDashMeta();
+    loadJobs();
+  }catch(e){ toast(e.message,true); }
+}
 function currentJobsParams(){
   const bandVal = $("#jobBand")?.value || "";
   const relevant = bandVal === "relevant"; /* default view: CV matches only (55+), not the whole fetched dump */
@@ -491,8 +577,7 @@ async function loadJobs(){
   const params = currentJobsParams();
   const qs = $("#quickScope");
   if(qs && state.profile && state.profile.apply_scope) qs.value = state.profile.apply_scope;
-  const qh = $("#quickScopeHint");
-  if(qh && state.profile) qh.textContent = state.profile.apply_scope === "restricted" ? `Restricted places: ${state.profile.locations_pref || "not set — add them in My Profile → Preferred locations"}` : "";
+  updateHuntHint();
   selectedJobs.clear();
   state.jobs = await api("/api/jobs?"+params);
   if(state.dash && state.dash.scanning) pollScan(); /* live-scan in progress: light up the banner + auto-refresh on finish */
@@ -660,14 +745,23 @@ async function discardFilteredJobs(){
 }
 async function applyScopeRescan(){
   const sc = ($("#quickScope")||{}).value || "restricted";
-  const label = {restricted:"Restricted — my places only", local:"Local only — my country", international:"International only", all:"All countries"}[sc] || sc;
-  if(!confirm(`Set Apply-to scope to “${label}” and rescan fresh?\n\nPreviously found (unapplied) jobs are wiped, then all sources are scanned again under the new scope. Applied jobs, applications and handoffs are kept.`)) return;
+  const city = ($("#quickCity")||{}).value || "";
+  const p = state.profile || {};
+  const home = _homeCountryOf(p);
+  const label = {restricted:"Restricted — my places only", local:`Local only — ${city || home || "my country"}`, international:`International only${city ? " — " + city : ""}`, all:"All countries"}[sc] || sc;
+  if(!confirm(`Set Hunt mode / scope to “${label}” and rescan fresh?\n\nPreviously found (unapplied) jobs are wiped, then sources are scanned again under the new mode/city. Applied jobs, applications and handoffs are kept.`)) return;
   setScanUI(true);
   try{
-    await api("/api/profile",{method:"POST",body:JSON.stringify({apply_scope:sc})});
+    const patch = {apply_scope: sc};
+    if(sc === "local"){ patch.restrict_city = city; patch.restrict_country = home; }
+    else if(sc === "international"){ patch.restrict_city = city; patch.restrict_country = ""; }
+    else if(sc === "restricted"){ patch.restrict_city = city; patch.restrict_country = ""; }
+    else { patch.restrict_city = ""; patch.restrict_country = ""; }
+    const saved = await api("/api/profile",{method:"POST",body:JSON.stringify(patch)});
+    state.profile = saved;
     const r = await api("/api/agent/rediscover",{method:"POST",body:"{}"});
-    toast(`Scope set to ${label} — removed ${r.removed_jobs} old job(s), scanning fresh…`);
-    if(state.profile) state.profile.apply_scope = sc;
+    toast(`Mode set to ${label} — removed ${r.removed_jobs} old job(s), scanning fresh…`);
+    await loadHuntControls();
     pollScan();
   }catch(e){ setScanUI(false); toast(e.message,true); }
 }
@@ -823,7 +917,7 @@ async function loadCloudHub(){
     <div class="checkitem"><span class="ok">●</span><span>Scheduled scans: <b>${esc(every)}</b> (GitHub Actions cloud runs: every 30 min) — agent ${a.enabled ? "enabled" : "paused"}${a.scanning ? ", scanning now" : ""}${a.next_scan_at ? ` · next local scan ${fmtAt(a.next_scan_at)}` : ""}</span></div>
     <div class="checkitem"><span class="ok">●</span><span>Daily cloud report at <b>${esc(sch.daily_report_time || "18:00")}</b> (Africa/Nairobi on GitHub runners) — ${sch.report_enabled ? "enabled" : "disabled"}${sch.last_report_date ? ` · last sent ${esc(sch.last_report_date)}` : ""} to <b>${esc(sch.report_email || "not set (falls back to your From address)")}</b></span></div>
     <div class="checkitem"><span class="${h.smtp_ready ? "ok" : ""}">●</span><span>Email sending: <b>${h.smtp_ready ? "configured — cloud runs can auto-send eligible matches" : "NOT configured — cloud scans prepare but cannot send until SMTP is set in Settings (auto-synced while the cloud schedule is active)"}</b></span></div>
-    <div class="checkitem"><span class="ok">●</span><span>Scope: <b>${esc((h.scope||{}).apply_scope || "all")}</b>${(h.scope||{}).home_country ? ` · home country ${esc(h.scope.home_country)}` : ""} · Sources: ${esc(h.sources || "defaults")}</span></div>`;
+    <div class="checkitem"><span class="ok">●</span><span>Scope: <b>${esc((h.scope||{}).apply_scope || "all")}</b>${[((h.scope||{}).restrict_city), ((h.scope||{}).restrict_country)].filter(Boolean).map(esc).join(" / ") ? ` — ${[((h.scope||{}).restrict_city), ((h.scope||{}).restrict_country)].filter(Boolean).map(esc).join(" / ")}` : ""}${(h.scope||{}).home_country ? ` · home country ${esc(h.scope.home_country)}` : ""} · Sources: ${esc(h.sources || "defaults")}</span></div>`;
   const lr = a.last_run || {};
   const cl = $("#cloudLastRun");
   if(cl) cl.innerHTML = (a.last_scan_at || lr.detail) ? `<b>Last scan:</b> ${fmtAt(a.last_scan_at || lr.started_at)}<br><span class="hint">${esc(a.last_result || lr.detail || "")}</span>` : '<span class="hint">No scan has run yet on this server.</span>';
@@ -1436,7 +1530,7 @@ async function saveWizardData(){
     await api("/api/account",{method:"POST",body:JSON.stringify(acctBody)});
     const loc = $("#wLocation").value.trim();
     const country = $("#wCountry").value.trim() || (loc.includes(",") ? loc.rsplit(",",1).pop().trim() : "");
-    await api("/api/profile",{method:"POST",body:JSON.stringify({
+    state.profile = await api("/api/profile",{method:"POST",body:JSON.stringify({
       full_name: $("#wName").value.trim(), email: $("#wEmail").value.trim(), location: loc,
       home_country: country, apply_scope: $("#wScope").value, skills: $("#wSkills").value.trim(),
       target_titles: $("#wTargets").value.trim(), summary: $("#wSummary").value.trim(),
@@ -1647,9 +1741,11 @@ async function bootApp(){
     const fd = new FormData(e.target); const body = {};
     for(const [k,v] of fd.entries()){ if(k==="summary_main") body.summary=v; else if(k!=="") body[k]=v; }
     const btn = $("#saveProfileBtn"); btn.disabled=true; btn.innerHTML='<span class="spin"></span> Saving…';
-    try{ await api("/api/profile",{method:"POST",body:JSON.stringify(body)});
+    try{ const saved = await api("/api/profile",{method:"POST",body:JSON.stringify(body)});
+      state.profile = saved;
       await api("/api/agent/rescore",{method:"POST",body:"{}"}).catch(()=>{});
-      toast("Profile saved — jobs rescored against it"); loadProfile();
+      toast("Profile saved - jobs rescored against it"); loadProfile();
+      loadHuntControls();
     }catch(err){ toast(err.message,true); }
     btn.disabled=false; btn.textContent="Save profile & rescore jobs";
   });
@@ -1660,6 +1756,14 @@ async function bootApp(){
   const spb = $("#sendPendingBtn"); if(spb) spb.onclick = ()=>sendPendingApps(spb);
   const rmb = $("#recheckManualBtn"); if(rmb) rmb.onclick = ()=>recheckManual(rmb);
   const asr = $("#applyScopeRescanBtn"); if(asr) asr.onclick = applyScopeRescan;
+  const qml = $("#quickModeLocal");
+  if(qml) qml.onclick = ()=>{ const cur = String((state.profile||{}).apply_scope||"").toLowerCase(); const pick = (cur === "local" || cur === "restricted") ? (($("#quickCity")||{}).value || "") : ""; saveHuntSelection("local", pick); };
+  const qmi = $("#quickModeIntl");
+  if(qmi) qmi.onclick = ()=>{ const cur = String((state.profile||{}).apply_scope||"").toLowerCase(); const pick = cur === "international" ? (($("#quickCity")||{}).value || "") : ""; saveHuntSelection("international", pick); };
+  const qsc = $("#quickScope");
+  if(qsc) qsc.onchange = ()=>{ const cur = String((state.profile||{}).apply_scope||"").toLowerCase(); const pick = _cityModeFor(cur) === _cityModeFor(qsc.value) ? (($("#quickCity")||{}).value || "") : ""; saveHuntSelection(qsc.value, pick); };
+  const qct = $("#quickCity");
+  if(qct) qct.onchange = ()=>saveHuntSelection(($("#quickScope")||{}).value || "local", qct.value || "");
   const bda = $("#bulkDiscardAppsBtn"); if(bda) bda.onclick = discardSelectedApps;
   const bcac = $("#bulkAppsClearBtn"); if(bcac) bcac.onclick = ()=>{ selectedApps.clear(); document.querySelectorAll(".appSel").forEach(c=>c.checked=false); const sa=$("#appsSelectAll"); if(sa) sa.checked=false; updateBulkBars(); };
   const asa = $("#appsSelectAll"); if(asa) asa.onchange = ()=>{ document.querySelectorAll(".appSel").forEach(c=>{ c.checked=asa.checked; if(c.checked) selectedApps.add(c.value); else selectedApps.delete(c.value); }); updateBulkBars(); };

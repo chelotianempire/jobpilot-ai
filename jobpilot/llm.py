@@ -406,6 +406,52 @@ def extract_profile(settings, text):
     return {k: _flat(v)[:caps.get(k, 300)] for k, v in obj.items() if k in allowed and _flat(v)}
 
 
+MATCH_VERDICTS = ("eligible", "review", "exclude")
+REVIEW_SYSTEM = (
+    "You are JobPilot's Matching Agent. Decide whether a borderline job is a genuinely "
+    "good fit using ONLY the confirmed profile facts and the job facts supplied. Never "
+    "infer skills, years, qualifications or permission to work. Reply with ONLY a JSON "
+    'object: {"verdict":"eligible|review|exclude","reason":"one short sentence",'
+    '"confidence":0.0}. Choose eligible only when the stated requirements are demonstrably '
+    "covered by the supplied facts; choose exclude when a stated hard requirement is unmet.")
+
+
+def review_match(settings, profile, job, result=None):
+    """AI-assisted verdict for a borderline (Review) match. Purely advisory:
+    the caller still applies the strict deterministic unattended gate, duplicate
+    guard and send checklist. Returns None when no usable model is configured."""
+    if not configured_for(settings, "matching"):
+        return None
+    facts = _facts(profile)
+    job_facts = {k: str((job or {}).get(k) or "")[:3500] for k in
+                 ("title", "company", "location", "description", "requirements", "closing_at")
+                 if str((job or {}).get(k) or "").strip()}
+    payload = json.dumps({"confirmed_profile_facts": facts, "job_facts": job_facts,
+                          "local_match": {"score": (result or {}).get("score"),
+                                          "band": (result or {}).get("band"),
+                                          "explanation": (result or {}).get("explanation", [])[:8],
+                                          "missing": (result or {}).get("missing", [])[:8]}},
+                         ensure_ascii=False)[:8000]
+    try:
+        text, _entry = chat_auto(settings, "matching", REVIEW_SYSTEM, payload,
+                                 max_tokens=180, timeout=30)
+    except Exception:
+        return None
+    obj = _parse_json_obj(text)
+    if not obj:
+        return None
+    verdict = str(obj.get("verdict") or "").strip().lower()
+    if verdict not in MATCH_VERDICTS:
+        return None
+    try: confidence = float(obj.get("confidence", 0.5))
+    except Exception: confidence = 0.5
+    reason = str(obj.get("reason") or "").strip()[:300]
+    if not reason:
+        return None
+    return {"verdict": verdict, "reason": reason,
+            "confidence": max(0.0, min(1.0, confidence))}
+
+
 CATEGORIES = ("Acknowledgement","Interview","Assessment","Document request","Offer","Rejected","Other")
 INBOX_SYSTEM = 'Classify this employer email into exactly one of: ' + ", ".join(CATEGORIES) + ". Reply with only the category name."
 

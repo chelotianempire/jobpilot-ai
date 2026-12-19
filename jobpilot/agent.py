@@ -66,6 +66,163 @@ def _cloud_requirements_met(job, res, profile):
         reasons.append("education requirement unmet")
     return (not reasons), reasons
 
+def _parse_utc(value):
+    try:
+        dt = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        return None
+
+
+def _source_due(name):
+    """Low-yield/blocked sources run less often, so every scan spends its
+    fetch budget on boards actually producing fresh work. State lives in the
+    encrypted DB and is shared by desktop + cloud."""
+    try:
+        health = discovery._hunt_state_get("health", {}) or {}
+        h = health.get(name) or {}
+        run = int(discovery._hunt_state_get("runs:" + name, 0) or 0) + 1
+        failures = int(h.get("failures") or 0)
+        if failures >= 3:
+            return run % 4 == 0
+        if int(h.get("runs") or 0) >= 3 and not int(h.get("last_new") or 0) \
+                and int(h.get("last_fetched") or 0) >= 20:
+            return run % 3 == 0
+    except Exception:
+        pass
+    return True
+
+
+def _job_fresh_skip(job):
+    """Return (state, row) when a listing is already handled. Fresh email
+    information overrides a no-email/seen cooldown; applied/expired/closed
+    listings never come back. The incoming job dict is patched with a stored
+    employer email when one exists, avoiding needless re-enrichment."""
+    key = db.dedupe_key(job)
+    found = None
+    if key:
+        found = db.row("""SELECT * FROM jobs WHERE dedupe_key=?""", (key,))
+    if not found:
+        fp = db.job_fingerprint(job)
+        if fp:
+            found = db.row("SELECT * FROM jobs WHERE fingerprint=? AND fingerprint<>'' LIMIT 1", (fp,))
+    if not found:
+        # Cross-site syndication can change the URL; reuse the existing
+        # lifecycle decision for an obvious same-role/same-employer listing.
+        for old in db.rows("""SELECT * FROM jobs WHERE COALESCE(pipeline_state,'active')<>'active'
+                              ORDER BY COALESCE(last_seen_at,'') DESC LIMIT 400"""):
+            try:
+                if db._is_same_listing(old, job):
+                    found = old
+                    break
+            except Exception:
+                continue
+    if not found:
+        return "", None
+    stored_email = _usable_board_email((found.get("apply_email") or "").strip())
+    incoming_email = _usable_board_email((job.get("apply_email") or "").strip())
+    if stored_email and not incoming_email:
+        job["apply_email"] = stored_email  # reuse, but this is NOT new information
+    state = (found.get("pipeline_state") or "active").strip().lower()
+    if (state in ("applied", "closed", "expired", "discarded", "prepared", "manual")
+            or (found.get("status") or "") == "discarded"):
+        return state, found
+    # Only a freshly listed email, changed title/employer, or newer post date
+    # reopens a handled listing. Reusing our own stored address must not make
+    # every previous scan's job look new again.
+    new_fingerprint = db.job_fingerprint(job)
+    if incoming_email or (found.get("fingerprint") and new_fingerprint
+                          and new_fingerprint != found.get("fingerprint")):
+        return "", found
+    _posted, _state_at = _parse_utc(job.get("published_at")), _parse_utc(found.get("state_at"))
+    if _posted and _state_at and _posted > _state_at:
+        return "", found
+    if state in ("no_email", "seen", "reviewed"):
+        nxt = _parse_utc(found.get("next_check_at"))
+        if nxt and nxt > datetime.now(timezone.utc):
+            return state, found
+    return "", found
+
+
+def _mark_fresh_state(jid, state, reason="", cooldown_hours=0):
+    try:
+        db.set_job_state(jid, state, reason, cooldown_hours=cooldown_hours)
+    except Exception:
+        pass
+
+
+def _close_manual_handoff(app_id, job, reason, state):
+    """Close a handoff that can no longer be completed from a listed email.
+    Keeps the application/events as history; only the pending handoff is
+    closed so it stops reappearing in the manual queue every scan."""
+    jid = job.get("id") or ""
+    db.execute("""UPDATE handoffs SET status='closed', remaining=? WHERE application_id=?""",
+               (reason[:600], app_id))
+    db.execute("UPDATE applications SET status='Failed / expired', updated_at=? WHERE id=?",
+               (db.now_iso(), app_id))
+    _mark_fresh_state(jid, state, reason, 0)
+    db.add_event(app_id, "Manual handoff closed", reason[:400])
+    db.log_activity("handoff", "Manual handoff closed",
+                    f"{job.get('title','')} at {job.get('company','')} — {reason[:240]}")
+
+
+def _append_match_note(job_id, note):
+    if not note: return
+    try:
+        m = db.row("SELECT explanation FROM matches WHERE job_id=?", (job_id,))
+        if not m: return
+        try: items = json.loads(m.get("explanation") or "[]")
+        except Exception: items = []
+        if note not in items:
+            items.append(note)
+        db.execute("UPDATE matches SET explanation=? WHERE job_id=?",
+                   (json.dumps(items[:12]), job_id))
+    except Exception:
+        pass
+
+
+def _profile_fingerprint(profile):
+    blob = "|".join(str(profile.get(k) or "") for k in
+                    ("target_titles", "skills", "experience", "summary", "max_years_exp",
+                     "home_country", "apply_scope", "restrict_city", "match_threshold"))
+    import hashlib
+    return hashlib.sha256(blob.encode("utf-8", "ignore")).hexdigest()[:16]
+
+
+def _ai_review_ok(settings, profile, job, res):
+    """Advisory Matching-Agent check for cloud Review-band jobs. Returns
+    (allowed, reason). No AI configured -> deterministic gate alone (never a
+    regression); an AI 'exclude' with usable confidence blocks a weak send."""
+    if (res.get("recommendation") or "") != "review":
+        return True, ""
+    if not llm.configured_for(settings, "matching"):
+        return True, ""
+    key = "ai-review:" + (db.dedupe_key(job) or str(job.get("id") or ""))
+    cached = discovery._hunt_state_get(key, {}) or {}
+    fp = _profile_fingerprint(profile)
+    decision = None
+    if isinstance(cached, dict) and cached.get("fingerprint") == fp:
+        checked = _parse_utc(cached.get("checked_at"))
+        if checked and (datetime.now(timezone.utc) - checked).total_seconds() < 14 * 86400:
+            decision = cached.get("decision")
+    if not decision:
+        try:
+            decision = llm.review_match(settings, profile, job, res)
+        except Exception:
+            decision = None
+        if decision:
+            discovery._hunt_state_set(key, {"fingerprint": fp,
+                                            "checked_at": db.now_iso(),
+                                            "decision": decision})
+    if not decision:
+        return True, ""
+    verdict = str(decision.get("verdict") or "review").lower()
+    reason = "AI review: " + str(decision.get("reason") or "")[:240]
+    if verdict == "exclude" and float(decision.get("confidence") or 0) >= 0.5:
+        return False, reason
+    return True, reason
+
+
 def _generate_smart(settings, profile, job, attachments, style="standard"):
     """Generation Agent: AI model when delegated+configured, local template otherwise."""
     if llm.configured_for(settings, "generation"):
@@ -151,6 +308,9 @@ class Agent:
                 "handoffs": 0, "duplicates_skipped": 0, "in_bucket": 0, "sending_now": 0,
                 "cloud_skipped_no_email": 0, "cloud_skipped_below": 0, "cloud_skipped_expired": 0,
                 "cloud_skipped_requirements": 0, "stale_skipped": 0, "search_skipped": 0,
+                 "fresh_skipped_seen": 0, "fresh_skipped_no_email": 0, "fresh_skipped_applied": 0,
+                 "fresh_skipped_closed": 0, "fresh_skipped_expired": 0, "source_deferred": 0,
+                 "ai_review_skipped": 0, "handoffs_closed": 0,
                 "errors": []}
 
     def _pipe_inc(self, key, by=1):
@@ -313,9 +473,13 @@ class Agent:
         queued to send immediately. This is how manual handoffs already in the
         account become real cloud sends instead of blocking forever."""
         settings = db.get_settings(); profile = db.get_profile()
-        converted = expired = still = blocked = queued = 0
+        converted = expired = still = blocked = queued = closed_no_email = 0
         threshold = int(settings.get("match_threshold") or profile.get("match_threshold") or 70)
-        apps = db.rows("SELECT id, job_id FROM applications WHERE method='manual' AND COALESCE(submitted_at,'')=''")
+        apps = db.rows("""SELECT a.id, a.job_id FROM applications a
+                          WHERE a.method='manual' AND COALESCE(a.submitted_at,'')=''
+                            AND a.status NOT IN ('Failed / expired', 'Closed')
+                            AND EXISTS (SELECT 1 FROM handoffs h WHERE h.application_id=a.id
+                                        AND COALESCE(h.status,'pending')='pending')""")
         queue = []
         for a in apps:
             job = db.row("SELECT * FROM jobs WHERE id=?", (a["job_id"],))
@@ -331,6 +495,30 @@ class Agent:
             closing = (job.get("closing_at") or "")[:10]
             quote = discovery.find_subject_quote(job.get("description") or "")
             if not email:
+                def _no_email_age():
+                    _posted = _parse_utc(job.get("discovered_at") or job.get("last_seen_at") or "")
+                    return ((datetime.now(timezone.utc) - _posted).total_seconds() / 86400) if _posted else 0
+                def _close_no_email():
+                    _raw = (job.get("apply_email") or "").strip()
+                    reason = (_form_note if _raw and not _usable_board_email(_raw) else
+                              "No employer-listed application email was found after review — use the official "
+                              "listing form/careers page if the vacancy is still open.")
+                    _close_manual_handoff(a["id"], job, reason, "no_email")
+                _raw_email = (job.get("apply_email") or "").strip()
+                _board_only = bool(_raw_email and not _usable_board_email(_raw_email))
+                _form_note = ("This listing only shows a job-board service address, not the employer's email. "
+                              "Use the employer's official listing form/careers page to apply and upload your CV.")
+                if _board_only:
+                    db.execute("UPDATE handoffs SET remaining=? WHERE application_id=?",
+                               (_form_note, a["id"]))
+                    _mark_fresh_state(job["id"], "no_email", "board-service-address-only", 72)
+                # A week-old handoff (or one with no posting URL) can no longer
+                # be completed from a listed email: close it once, keep the
+                # listing as history, and never requeue it every scan.
+                if _no_email_age() >= 7 or not (job.get("url") or "").strip():
+                    _close_no_email()
+                    closed_no_email += 1
+                    continue
                 _enr = job.get("enriched_at") or ""
                 _age_ok = False
                 if _enr:
@@ -352,8 +540,16 @@ class Agent:
                 if _quote: quote = _quote
                 email = (_usable_board_email((email or "").strip()) or
                          _usable_board_email((job.get("apply_email") or "").strip()))
+                if not email:
+                    if _no_email_age() >= 7 or not (job.get("url") or "").strip():
+                        _close_no_email()
+                        closed_no_email += 1
+                        continue
+                    _mark_fresh_state(job["id"], "no_email", "awaiting employer email", 72)
+                    still += 1; continue
             if closing and closing < datetime.now(timezone.utc).date().isoformat():
                 db.execute("UPDATE jobs SET status='expired', closing_at=? WHERE id=?", (closing, job["id"]))
+                _mark_fresh_state(job["id"], "expired", "deadline " + closing)
                 db.execute("DELETE FROM handoffs WHERE application_id=?", (a["id"],))
                 db.execute("DELETE FROM app_events WHERE application_id=?", (a["id"],))
                 db.execute("DELETE FROM applications WHERE id=?", (a["id"],))
@@ -427,9 +623,10 @@ class Agent:
                         f"{converted} converted to email drafts"
                         + (f" ({queued} approved + queued to send now)" if auto_send else "")
                         + (f", {blocked} blocked by the unattended gate" if auto_send else "")
-                        + f", {expired} expired (deadline passed), {still} remain manual handoffs.")
+                        + f", {expired} expired (deadline passed), {closed_no_email} closed (no employer email), {still} remain manual handoffs.")
         return {"ok": True, "converted": converted, "queued": queued, "blocked": blocked,
-                "expired": expired, "still_manual": still, "checked": len(apps)}
+                "expired": expired, "closed_no_email": closed_no_email, "handoffs_closed": closed_no_email,
+                "still_manual": still, "checked": len(apps)}
 
     def send_pending(self, limit=25):
         """Send already-approved email drafts (status Prepared) right now.
@@ -684,6 +881,9 @@ class Agent:
                 try:
                     fn = discovery.FETCHERS.get(_key)
                     if not fn: return
+                    if not _source_due(_key):
+                        self._pipe_inc("source_deferred")
+                        return
                     _limit = 180 if _key in _LOCAL_BOARDS else 120
                     batch = [j for j in fn()[:_limit] if (j.get("title") or "").strip()]
                     # Freshness: drop stale postings unless a stated deadline
@@ -696,7 +896,24 @@ class Agent:
                             self._pipe_inc("search_skipped")
                         else:
                             _fresh.append(j)
-                    batch = _fresh
+                    # Fresh-only gate: already-applied/expired/closed listings
+                    # and listings inside a no-email/seen cooldown never reach
+                    # enrichment or rescoring again this scan.
+                    _fresh2 = []
+                    for j in _fresh:
+                        _skip, _st = _job_fresh_skip(j)
+                        if _skip:
+                            _ckey = {"applied": "fresh_skipped_applied",
+                                     "expired": "fresh_skipped_expired",
+                                     "closed": "fresh_skipped_closed",
+                                     "discarded": "fresh_skipped_closed",
+                                     "prepared": "fresh_skipped_applied",
+                                     "manual": "fresh_skipped_closed",
+                                     "no_email": "fresh_skipped_no_email"}.get(_skip, "fresh_skipped_seen")
+                            self._pipe_inc(_ckey)
+                        else:
+                            _fresh2.append(j)
+                    batch = _fresh2
                     _fetched = len(batch)
                     if _cloud_mode() and batch:
                         # Cloud runs exist to SEND applications: pull ONLY
@@ -825,9 +1042,20 @@ class Agent:
                       + (f"; errors: {'; '.join(snap['errors'][:3])}" if snap["errors"] else "") + _skip_note
                       + (f"; {snap.get('stale_skipped', 0)} stale skipped" if snap.get("stale_skipped") else "")
                       + (f"; {snap.get('search_skipped', 0)} off-mode/city skipped" if snap.get("search_skipped") else "")
+                       + (f"; fresh-state skipped: {snap.get('fresh_skipped_seen',0)} seen, "
+                          f"{snap.get('fresh_skipped_no_email',0)} no-email, "
+                          f"{snap.get('fresh_skipped_applied',0)} applied/drafted, "
+                          f"{snap.get('fresh_skipped_closed',0)} closed, "
+                          f"{snap.get('fresh_skipped_expired',0)} expired"
+                          if any(snap.get(k) for k in ("fresh_skipped_seen","fresh_skipped_no_email",
+                                                       "fresh_skipped_applied","fresh_skipped_closed",
+                                                       "fresh_skipped_expired")) else "")
+                       + (f"; {snap.get('source_deferred',0)} low-yield source(s) deferred" if snap.get("source_deferred") else "")
+                       + (f"; AI review blocked {snap.get('ai_review_skipped',0)}" if snap.get("ai_review_skipped") else "")
                       + (f"; cloud email-only: skipped {snap.get('cloud_skipped_no_email', 0)} no-email, {snap.get('cloud_skipped_below', 0)} below-threshold, {snap.get('cloud_skipped_expired', 0)} expired, {snap.get('cloud_skipped_requirements', 0)} unmet-requirements" if _cloud_mode() else "")
                       + (f"; corrected resends: {_rs.get('resent', 0)} sent, {_rs.get('failed', 0)} failed, {_rs.get('blocked', 0)} blocked" if _rs and (_rs.get('resent') or _rs.get('failed') or _rs.get('blocked')) else "")
-                      + (f"; handoff queue: {_ho.get('converted', 0)} converted ({_ho.get('queued', 0)} queued to send), {_ho.get('blocked', 0)} gate-blocked, {_ho.get('still_manual', 0)} still manual" if _ho else "")
+                      + (f"; handoff queue: {_ho.get('converted', 0)} converted ({_ho.get('queued', 0)} queued to send), {_ho.get('blocked', 0)} gate-blocked, {_ho.get('still_manual', 0)} still manual, {_ho.get('closed_no_email', 0)} closed no-email"
+                       if _ho else "")
                       + inbox_note)
             self.last_result = detail; self.last_scan_at = db.now_iso()
             db.execute("UPDATE agent_runs SET finished_at=?,status=?,detail=?,jobs_found=?,jobs_new=? WHERE id=?",
@@ -871,8 +1099,12 @@ class Agent:
         cloud = _cloud_mode()
         if cloud: mode = "auto"  # unattended: eligible at threshold auto-approves + sends; no human queue
         existing = db.row("SELECT id FROM applications WHERE job_id=?", (job_id,))
-        if existing: return res
-        if (job.get("status") or "") == "discarded": return res  # tombstoned by the user — never re-prepare
+        if existing:
+            _mark_fresh_state(job_id, "applied", "application already exists")
+            return res
+        if (job.get("status") or "") == "discarded":
+            _mark_fresh_state(job_id, "closed", "discarded by user")
+            return res  # tombstoned by the user — never re-prepare
         # Approval policy:
         #  approval = never self-approve; drafts wait for the user's Approve button
         #  hybrid   = auto-approve (+queue send) at 85+ eligible
@@ -891,6 +1123,7 @@ class Agent:
                 _met, _reasons = _cloud_requirements_met(job, res, profile)
                 if not _met:
                     self._pipe_inc("cloud_skipped_requirements")
+                    _mark_fresh_state(job_id, "reviewed", "; ".join(_reasons[:3]), 24)
                     return res
                 # Email-only cloud pipeline: enrich the posting for an
                 # employer email first; no email -> skip entirely (no handoff).
@@ -900,18 +1133,34 @@ class Agent:
                     _em, _closing, _quote = _enrich_job_listing(job)
                     if not _em:
                         self._pipe_inc("cloud_skipped_no_email")
+                        _mark_fresh_state(job_id, "no_email", "no employer-listed email on posting", 72)
                         return res
                     job = {**job, "apply_email": _em}
                 _jr = db.row("SELECT closing_at FROM jobs WHERE id=?", (job_id,)) or {}
                 _cl = (_jr.get("closing_at") or "")[:10]
                 if _cl and _cl < datetime.now(timezone.utc).date().isoformat():
                     self._pipe_inc("cloud_skipped_expired")
+                    _mark_fresh_state(job_id, "expired", "deadline " + _cl)
                     return res
+                # Advisory Matching Agent for borderline Review-band jobs:
+                # only an explicit, confident AI 'exclude' blocks here. Every
+                # deterministic requirement, email, duplicate and checklist
+                # gate still applies unchanged.
+                _ai_ok, _ai_note = _ai_review_ok(settings, profile, job, res)
+                if not _ai_ok:
+                    self._pipe_inc("ai_review_skipped")
+                    _mark_fresh_state(job_id, "reviewed", _ai_note, 24)
+                    _append_match_note(job_id, _ai_note)
+                    return res
+                if _ai_note:
+                    _append_match_note(job_id, _ai_note)
             app = prepare_application(job_id, db.get_profile(), auto_approve=auto_approve)
             if app:
                 _auto_ok = bool(auto_approve and app.get("method") == "email" and app.get("status") == "Prepared")
                 res["_app"] = app
                 res["_auto_approved"] = _auto_ok
+                _mark_fresh_state(job_id, "manual" if app.get("method") == "manual" else "prepared",
+                                  "draft created for review")
                 if _auto_ok:
                     # Mark for the scan worker to enqueue (avoids double-enqueue
                     # and prevents rescore_all() from accidentally sending).
@@ -921,6 +1170,7 @@ class Agent:
                                 f"Score {res['score']} ({res['band']}) · mode {mode} · {app.get('status')}")
         elif cloud:
             self._pipe_inc("cloud_skipped_below")  # below eligible/threshold: skipped unattended, never queued for a human
+            _mark_fresh_state(job_id, "reviewed", "below unattended threshold", 24)
         elif mode in ("hybrid", "auto") and res["score"] >= 55 and res["recommendation"] != "exclude":
             # Review band (55-69, or below a raised threshold): prepare a draft
             # for the user's approval so live scans always surface CV-relevant
@@ -929,9 +1179,13 @@ class Agent:
             app = prepare_application(job_id, db.get_profile(), auto_approve=False)
             if app:
                 res["_app"] = app
+                _mark_fresh_state(job_id, "manual" if app.get("method") == "manual" else "prepared",
+                                  "review draft created for local approval")
                 db.log_activity("apply",
                                 f"Auto-prepared (Review — awaiting your approval): {job.get('title','')} at {job.get('company','')}",
                                 f"Score {res['score']} ({res['band']}) · mode {mode} · {app.get('status')}")
+        elif res["score"] < 55:
+            _mark_fresh_state(job_id, "reviewed", "below review band", 72)
         return res
 
     def rescore_all(self):
@@ -1495,6 +1749,27 @@ def _detail_enrich(job, force=False):
     if not url:
         return stored_email, stored_closing, discovery.find_subject_quote(desc), desc, False
     src = (job.get("source") or "").strip()
+    if src == "Fuzu":
+        # Fuzu cards are JSON-LD; extract_detail_text() only sees page chrome.
+        _fz = discovery.fuzu_detail({**job, "apply_email": stored_email or ""})
+        _fz_email = _usable_board_email((_fz.get("apply_email") or "").strip())
+        _fz_desc = (_fz.get("description") or desc)[:12000]
+        _fz_closing = (_fz.get("closing_at") or "")[:10] or stored_closing
+        if jid:
+            try:
+                db.execute("""UPDATE jobs SET
+                  apply_email=CASE WHEN ?<>'' THEN ? ELSE apply_email END,
+                  closing_at=CASE WHEN ?<>'' THEN ? ELSE closing_at END,
+                  description=CASE WHEN ?<>'' THEN ? ELSE description END,
+                  enriched_at=?, last_verified=? WHERE id=?""",
+                  (_fz_email, _fz_email, _fz_closing, _fz_closing, _fz_desc, _fz_desc,
+                   db.now_iso(), db.now_iso(), jid))
+            except Exception:
+                pass
+        else:
+            _detail_cache_put(url, _fz_email, _fz_closing, discovery.find_subject_quote(_fz_desc))
+        return (_fz_email or stored_email, _fz_closing,
+                discovery.find_subject_quote(_fz_desc), _fz_desc, True)
     if src in ("Remotive", "RemoteOK", "Arbeitnow", "CareerPoint Kenya"):
         # Public API/feed sources already deliver the full posting body; a
         # detail-page fetch would only add page chrome and false emails.

@@ -1603,8 +1603,9 @@ _mc.execute("CREATE TABLE settings(k TEXT PRIMARY KEY, v TEXT)")
 _mc.execute("INSERT INTO settings(k,v) VALUES('sources','myjobmag,brightermonday,jobwebkenya,careers')")
 db._migrate_sources(_mc)
 _msrc = _mc.execute("SELECT v FROM settings WHERE k='sources'").fetchone()[0]
-assert all(x in _msrc.split(",") for x in ("careerpoint", "jobsinkenya", "corporate_staffing", "ajiraplex")), _msrc
-assert _mc.execute("SELECT v FROM settings WHERE k='sources_version'").fetchone()[0] == "2"
+assert all(x in _msrc.split(",") for x in ("careerpoint", "jobsinkenya", "corporate_staffing",
+                                             "ajiraplex", "fuzu", "linkedin")), _msrc
+assert _mc.execute("SELECT v FROM settings WHERE k='sources_version'").fetchone()[0] == "3"
 _mc.close()
 
 # Stored employer emails survive detail pages that omit/fail the email, and
@@ -2047,5 +2048,92 @@ assert "skipped 1 local source(s) in International mode" in (_intl_scan.get("det
 db.set_settings({"sources": _presrc or "myjobmag", "automation_mode": _presmode, "match_threshold": _prethresh})
 db.update_profile({"apply_scope": "all", "home_country": "Kenya", "restrict_city": "",
                    "restrict_country": "", "locations_pref": "Nairobi, Kenya"})
+
+# Fresh-run lifecycle: persistent state, source cursors, AI review advisory,
+# stale handoff cleanup, and encrypted-bundle schema transfer.
+_cols = {r["name"] for r in db.rows("PRAGMA table_info(jobs)")}
+assert {"pipeline_state", "state_reason", "state_at", "next_check_at", "last_seen_at"} <= _cols, _cols
+assert db.row("SELECT v FROM settings WHERE k='freshness_state_version'")["v"] == "3"
+
+db.execute("DELETE FROM hunt_state WHERE k='cursor:test-rotate'")
+assert _disc._rotate_persistent(["a", "b", "c", "d"], "test-rotate", 2) == ["a", "b"]
+assert _disc._rotate_persistent(["a", "b", "c", "d"], "test-rotate", 2) == ["c", "d"]
+assert _disc._rotate_persistent(["a", "b", "c", "d"], "test-rotate", 2) == ["a", "b"]
+
+_fresh_url = "https://probe.example/fresh-lifecycle-probe"
+_fresh_id, _ = db.upsert_job({"title": "Accountant", "company": "FreshLifecycleCo",
+    "url": _fresh_url, "description": "Accountant role in Nairobi.", "location": "Nairobi, Kenya",
+    "apply_email": "", "source": "ProbeFresh", "published_at": ""})
+db.set_job_state(_fresh_id, "applied", "already submitted")
+assert _agent_mod._job_fresh_skip({"url": _fresh_url, "title": "Accountant",
+                                   "company": "FreshLifecycleCo"})[0] == "applied"
+db.set_job_state(_fresh_id, "no_email", "no employer-listed email", 72)
+assert _agent_mod._job_fresh_skip({"url": _fresh_url, "title": "Accountant",
+                                   "company": "FreshLifecycleCo"})[0] == "no_email"
+# Our own stored address is not a fresh signal; only a newly listed address is.
+db.execute("UPDATE jobs SET apply_email='hr@storedemployer.co.ke' WHERE id=?", (_fresh_id,))
+db.set_job_state(_fresh_id, "seen", "migrated from an earlier scan", 12)
+assert _agent_mod._job_fresh_skip({"url": _fresh_url, "title": "Accountant",
+                                   "company": "FreshLifecycleCo"})[0] == "seen"
+assert _agent_mod._job_fresh_skip({"url": _fresh_url, "title": "Accountant", "company": "FreshLifecycleCo",
+                                   "apply_email": "hr@newemployer.co.ke"})[0] == ""
+
+_ai_key = "ai-review:" + db.dedupe_key({"url": "https://probe.example/ai-review-probe"})
+db.execute("DELETE FROM hunt_state WHERE k=?", (_ai_key,))
+_ai_job = {"url": "https://probe.example/ai-review-probe", "title": "Accountant", "company": "AIReviewCo"}
+_ai_res = {"score": 60, "band": "Review", "recommendation": "review"}
+_saved_cfg, _saved_review = _agent_mod.llm.configured_for, _agent_mod.llm.review_match
+try:
+    _agent_mod.llm.configured_for = lambda settings, agent: False
+    assert _agent_mod._ai_review_ok({}, profile, _ai_job, _ai_res) == (True, "")
+    _agent_mod.llm.configured_for = lambda settings, agent: True
+    _agent_mod.llm.review_match = lambda settings, prof, job, result: {
+        "verdict": "exclude", "reason": "asks 5+ years", "confidence": 0.9}
+    _ok, _note = _agent_mod._ai_review_ok({}, profile, _ai_job, _ai_res)
+    assert not _ok and "asks 5+ years" in _note, (_ok, _note)
+    # Persistent verdict: a later scan does not re-call the model for the
+    # same profile + listing.
+    _agent_mod.llm.review_match = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("cached verdict expected"))
+    assert _agent_mod._ai_review_ok({}, profile, _ai_job, _ai_res)[0] is False
+finally:
+    _agent_mod.llm.configured_for, _agent_mod.llm.review_match = _saved_cfg, _saved_review
+
+# Stale no-email manual handoffs close once and stay closed; valid pending
+# handoffs are untouched.
+db.execute("UPDATE applications SET status='Failed / expired' WHERE method='manual'")
+_hc_url = "https://probe.example/stale-no-email-handoff"
+_hc_id, _ = db.upsert_job({"title": "Accountant", "company": "StaleHandoffCo", "url": _hc_url,
+    "description": "Accountant role.", "location": "Nairobi, Kenya", "apply_email": "",
+    "source": "ProbeStale", "published_at": ""})
+_old_iso = (_dtmod.datetime.now(_dtmod.timezone.utc) - _dtmod.timedelta(days=9)).isoformat()
+db.execute("UPDATE jobs SET discovered_at=?,last_seen_at=?,enriched_at=? WHERE id=?",
+           (_old_iso, _old_iso, _old_iso, _hc_id))
+_seed_manual_probe("stalehandoff001", _hc_id, _hc_url)
+_rc = _agent_mod.AGENT.recheck_manual_queue()
+assert _rc.get("closed_no_email") == 1, _rc
+assert db.row("SELECT status FROM applications WHERE id='stalehandoff001'")["status"] == "Failed / expired"
+assert db.row("SELECT status FROM handoffs WHERE application_id='stalehandoff001'")["status"] == "closed"
+assert db.row("SELECT pipeline_state FROM jobs WHERE id=?", (_hc_id,))["pipeline_state"] == "no_email"
+assert _agent_mod.AGENT.recheck_manual_queue().get("closed_no_email") == 0
+
+# The encrypted cloud bundle carries the same schema (no plaintext DB/keys in
+# git): pack + unpack a temp bundle and read the lifecycle columns back.
+from jobpilot import clouddata
+_broot = Path(tempfile.mkdtemp())
+_bdata = _broot / "bundle-data"
+_bdata.mkdir()
+(_bdata / "jobpilot.db").write_bytes(clouddata._db_snapshot_bytes(db.DB_PATH))
+_key = clouddata.ensure_local_key(_bdata)[0]
+_enc = _broot / "data.enc"
+assert clouddata.pack(_bdata, _enc, _key)["files"] >= 1
+_restored = _broot / "restored"
+clouddata.unpack(_enc, _restored, _key)
+_rc_conn = _sqlite3.connect(_restored / "jobpilot.db")
+try:
+    _rc_cols = {r[1] for r in _rc_conn.execute("PRAGMA table_info(jobs)")}
+    assert {"pipeline_state", "next_check_at", "last_seen_at"} <= _rc_cols, _rc_cols
+    assert _rc_conn.execute("SELECT COUNT(*) FROM jobs WHERE pipeline_state<>'active'").fetchone()[0] >= 1
+finally:
+    _rc_conn.close()
 
 print("ALL CORE TESTS PASSED")

@@ -1,5 +1,36 @@
 # Changelog
 
+## v1.1.18 - Fresh-only scans, persistent job lifecycle & AI-assisted review
+
+### Highlights
+- **Already-handled listings stop coming back:** sent, expired, closed and
+  drafted jobs carry a persistent `pipeline_state` inside the encrypted cloud
+  database. Scans skip them before detail enrichment or rescoring, while a
+  newly listed employer email, changed title/employer or newer posting date
+  still reopens the listing.
+- **No-email cooldowns are shared by the PC and cloud:** failed enrichment is
+  recorded for 72 hours instead of being rediscovered every 30 minutes. A
+  newly published employer address overrides the cooldown; guessed or
+  job-board service addresses never do.
+- **Fresher source rotation:** Fuzu's public JSON-LD board and LinkedIn's
+  logged-out guest feed were added, and MyJobMag, BrighterMonday, Fuzu and
+  LinkedIn now advance persistent per-source cursors stored in the encrypted
+  database. Low-yield or repeatedly failing sources are deferred between runs.
+- **Approved finance-title expansion:** the 13 agreed accounting, treasury,
+  credit, loans, payments and reconciliation clusters are added to target
+  titles; the 3-year experience ceiling and senior-role exclusion are unchanged.
+- **AI-assisted Review classification:** a Matching-Agent verdict can explain
+  or block a borderline cloud Review job, with the decision cached against the
+  profile and listing. It is advisory only: the strict unattended requirements
+  gate, checklist, duplicate guard and SMTP guards still apply unchanged.
+- **Stale handoffs close cleanly:** week-old or URL-less manual handoffs with
+  no employer email are closed once (with a listing-form instruction) instead
+  of being requeued every scan. Valid handoffs with stored employer emails
+  still convert to checked drafts.
+- **Test harness fix:** `tests/test_remote.py` now exercises the real mutual-
+  exclusion guard with `JOBPILOT_NO_CLOUD_GUARD` and `JOBPILOT_NO_GIT_UPDATE`
+  unset when run on its own.
+
 ## v1.1.17 - Unattended AI fallback, strict local cloud-mode guard & atomic sync restore
 
 ### Fixes

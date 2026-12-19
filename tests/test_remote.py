@@ -246,7 +246,11 @@ try:
     assert _seen_run.get("env", {}).get("GIT_TERMINAL_PROMPT") == "0", _seen_run
 
     # --- mutual exclusion: local ⇄ cloud (no duplicate sends) ---------------------
+    # Exercise the real guard logic with JOBPILOT_NO_CLOUD_GUARD left unset;
+    # only GitHub is faked. test_core opts out globally in the same pytest run.
     _set_host("127.0.0.1")
+    _orig_guard_enabled = cloudsync.guard_enabled
+    cloudsync.guard_enabled = lambda: True
     _orig_gh2 = cloudsync._gh_request
     _gh_state = {"schedule": "active", "runs": []}
     _calls = {"n": 0}
@@ -418,6 +422,8 @@ try:
         _wf_txt = (Path(__file__).resolve().parent.parent / ".github" / "workflows" / "jobpilot-agent.yml").read_text(encoding="utf-8")
         assert "jobpilot-state" in _wf_txt and "needs: guard" in _wf_txt and "run_cloud" in _wf_txt
 
+        # Restore env-driven guard for the opt-out assertions below.
+        cloudsync.guard_enabled = _orig_guard_enabled
         # cloud-mode headless scans are refused on a local desktop (they
         # bypass the local lease), allowed on the Actions runner / override
         _save_env = {k: os.environ.get(k) for k in ("JOBPILOT_CLOUD", "JOBPILOT_NO_CLOUD_GUARD",
@@ -444,6 +450,7 @@ try:
                 else: os.environ[k] = v
     finally:
         cloudsync._gh_request = _orig_gh2
+        cloudsync.guard_enabled = _orig_guard_enabled
         cloudsync._sched_cache.update(at=0.0, state="unknown")
         _AG.scan_async = _AG_scan_async_orig
 

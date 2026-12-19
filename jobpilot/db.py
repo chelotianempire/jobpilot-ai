@@ -1,6 +1,6 @@
 """Local SQLite store for JobPilot AI (standalone, single-user)."""
 import json, os, re, sqlite3, sys, threading, uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from . import credstore
 from pathlib import Path
@@ -100,7 +100,9 @@ def init_schema(c):
       arrangement TEXT DEFAULT '', salary TEXT DEFAULT '', url TEXT, apply_email TEXT DEFAULT '',
       source TEXT DEFAULT '', published_at TEXT DEFAULT '', closing_at TEXT DEFAULT '',
       discovered_at TEXT, last_verified TEXT DEFAULT '', status TEXT DEFAULT 'discovered',
-      dedupe_key TEXT UNIQUE, fingerprint TEXT DEFAULT '', enriched_at TEXT DEFAULT '');
+      dedupe_key TEXT UNIQUE, fingerprint TEXT DEFAULT '', enriched_at TEXT DEFAULT '',
+      pipeline_state TEXT DEFAULT 'active', state_reason TEXT DEFAULT '', state_at TEXT DEFAULT '',
+      next_check_at TEXT DEFAULT '', last_seen_at TEXT DEFAULT '');
     CREATE TABLE IF NOT EXISTS matches(id TEXT PRIMARY KEY, job_id TEXT UNIQUE, score INTEGER,
       band TEXT, explanation TEXT DEFAULT '[]', missing TEXT DEFAULT '[]',
       recommendation TEXT, model_version TEXT DEFAULT 'local-rules-1', created_at TEXT,
@@ -147,15 +149,89 @@ def init_schema(c):
                  "ALTER TABLE messages ADD COLUMN origin TEXT DEFAULT ''",
                  "ALTER TABLE agent_runs ADD COLUMN mode TEXT DEFAULT ''",
                  "ALTER TABLE jobs ADD COLUMN enriched_at TEXT DEFAULT ''",
-                 "ALTER TABLE detail_cache ADD COLUMN v INTEGER DEFAULT 0"):
+                 "ALTER TABLE detail_cache ADD COLUMN v INTEGER DEFAULT 0",
+                  # Fresh-run lifecycle: synced inside the encrypted DB so the
+                  # cloud runner and desktop share the same seen/closed state.
+                  "ALTER TABLE jobs ADD COLUMN pipeline_state TEXT DEFAULT 'active'",
+                  "ALTER TABLE jobs ADD COLUMN state_reason TEXT DEFAULT ''",
+                  "ALTER TABLE jobs ADD COLUMN state_at TEXT DEFAULT ''",
+                  "ALTER TABLE jobs ADD COLUMN next_check_at TEXT DEFAULT ''",
+                  "ALTER TABLE jobs ADD COLUMN last_seen_at TEXT DEFAULT ''"):
         try: c.execute(stmt)
         except sqlite3.OperationalError: pass
     _migrate_sources(c)
+    _migrate_target_titles(c)
+    _migrate_freshness_state(c)
     _migrate_secrets(c)
     c.commit()
 
 
 _OLD_DEFAULT_SOURCES = {"remotive", "remoteok", "arbeitnow", "myjobmag", "brightermonday", "jobwebkenya", "careers"}
+
+# Approved finance/accounting title clusters only — the 3-year experience
+# ceiling and the senior-role exclusion stay exactly as configured.
+TARGET_TITLE_CLUSTERS = [
+    "Accountant", "Assistant Accountant", "Accounts Assistant", "Junior Accountant",
+    "Treasury Accountant", "Accounts Payable", "Payments Officer", "Cashier",
+    "Finance Officer", "Credit Officer", "Credit Control", "Loans Officer",
+    "Reconciliation Officer",
+]
+
+
+def _migrate_target_titles(c):
+    """Add the approved finance-title clusters without removing custom titles."""
+    try:
+        marker = c.execute("SELECT v FROM settings WHERE k='target_titles_version'").fetchone()
+        if marker and str(marker[0]).strip() == "1":
+            return
+        r = c.execute("SELECT target_titles FROM profile WHERE id=1").fetchone()
+        raw = (r[0] if r and r[0] else "").strip()
+        parts = [p.strip() for p in re.split(r"[,;\n]", raw) if p.strip()]
+        known = {p.casefold() for p in parts}
+        for title in TARGET_TITLE_CLUSTERS:
+            if title.casefold() not in known:
+                parts.append(title)
+                known.add(title.casefold())
+        c.execute("UPDATE profile SET target_titles=?,updated_at=? WHERE id=1",
+                  (", ".join(parts), now_iso()))
+        c.execute("INSERT OR REPLACE INTO settings(k,v) VALUES('target_titles_version','1')")
+    except Exception:
+        pass
+
+
+def _migrate_freshness_state(c):
+    """One-time closure of the historical backlog so already-submitted and
+    clearly expired/no-email listings stop being rescored every 30 minutes."""
+    try:
+        marker = c.execute("SELECT v FROM settings WHERE k='freshness_state_version'").fetchone()
+        if marker and int(str(marker[0]).strip() or 0) >= 3:
+            return
+        now = now_iso()
+        today = datetime.now(timezone.utc).date().isoformat()
+        no_email_until = (datetime.now(timezone.utc) + timedelta(hours=72)).isoformat()
+        seen_until = (datetime.now(timezone.utc) + timedelta(hours=12)).isoformat()
+        # Sent applications (including corrected resends) are final. Manual
+        # handoffs are NOT applied yet and deliberately stay actionable.
+        c.execute("""UPDATE jobs SET pipeline_state='applied', state_reason='already submitted',
+                     state_at=?, next_check_at='' WHERE id IN (
+                       SELECT job_id FROM applications WHERE status='Submitted'
+                         OR COALESCE(submitted_at,'')<>''
+                         OR EXISTS (SELECT 1 FROM app_events e WHERE e.application_id=applications.id
+                                    AND e.event IN ('Submitted by email','Corrected resend sent')))""", (now,))
+        c.execute("""UPDATE jobs SET pipeline_state='expired', state_reason='application deadline passed',
+                     state_at=?, next_check_at='' WHERE COALESCE(pipeline_state,'active') NOT IN ('applied')
+                     AND (COALESCE(status,'')='expired'
+                          OR (COALESCE(closing_at,'')<>'' AND closing_at<?))""", (now, today))
+        c.execute("""UPDATE jobs SET pipeline_state='no_email',
+                     state_reason='no employer-listed email found', state_at=?, next_check_at=?
+                     WHERE COALESCE(pipeline_state,'active')='active' AND COALESCE(enriched_at,'')<>''
+                     AND COALESCE(apply_email,'')=''""", (now, no_email_until))
+        c.execute("""UPDATE jobs SET pipeline_state='seen', state_reason='migrated from an earlier scan',
+                     state_at=?, next_check_at=? WHERE COALESCE(pipeline_state,'active')='active'""",
+                  (now, seen_until))
+        c.execute("INSERT OR REPLACE INTO settings(k,v) VALUES('freshness_state_version','3')")
+    except Exception:
+        pass
 
 
 def _migrate_sources(c):
@@ -173,13 +249,24 @@ def _migrate_sources(c):
             # Keep the user's other choices, just add the two new email-rich local boards.
             cur.extend(["careerpoint", "jobsinkenya"])
         marker = c.execute("SELECT v FROM settings WHERE k='sources_version'").fetchone()
-        if not marker:
-            if any(x in cur for x in ("myjobmag", "brightermonday", "jobwebkenya",
-                                      "careerpoint", "jobsinkenya")):
-                for extra in ("corporate_staffing", "ajiraplex"):
-                    if extra not in cur:
-                        cur.append(extra)
-            c.execute("INSERT OR REPLACE INTO settings(k,v) VALUES('sources_version','2')")
+        version = 0
+        try: version = int(str(marker[0]).strip() or 0) if marker else 0
+        except Exception: version = 0
+        if version < 2 and any(x in cur for x in ("myjobmag", "brightermonday", "jobwebkenya",
+                                                  "careerpoint", "jobsinkenya")):
+            for extra in ("corporate_staffing", "ajiraplex"):
+                if extra not in cur:
+                    cur.append(extra)
+            version = 2
+        if version < 3 and any(x in cur for x in ("myjobmag", "brightermonday", "careerpoint")):
+            # Fresh-source rotation: Fuzu's public JSON-LD listing and
+            # LinkedIn's logged-out guest jobs feed are both no-login sources.
+            for extra in ("fuzu", "linkedin"):
+                if extra not in cur:
+                    cur.append(extra)
+            version = 3
+        if version:
+            c.execute("INSERT OR REPLACE INTO settings(k,v) VALUES('sources_version',?)", (str(version),))
         seen = []
         for x in cur:
             if x not in seen:
@@ -209,7 +296,7 @@ def execute(sql, args=()):
 # settings -----------------------------------------------------------------
 DEFAULT_SETTINGS = {
     "agent_enabled": "false", "agent_interval": "300", "automation_mode": "hybrid",
-    "match_threshold": "70", "sources": "remotive,remoteok,arbeitnow,myjobmag,brightermonday,jobwebkenya,careerpoint,jobsinkenya,careers,corporate_staffing,ajiraplex",
+    "match_threshold": "70", "sources": "remotive,remoteok,arbeitnow,myjobmag,brightermonday,jobwebkenya,careerpoint,jobsinkenya,careers,corporate_staffing,ajiraplex,fuzu,linkedin",
     "career_pages": "", "report_email": "", "daily_report_time": "18:00",
     "last_report_date": "", "cloud_report_enabled": "true",
     "smtp_host": "", "smtp_port": "587", "smtp_user": "", "smtp_pass": "", "smtp_from": "",
@@ -428,12 +515,12 @@ def _upsert_job_impl(job):
           requirements=?,location=?,arrangement=?,salary=?,
           apply_email=CASE WHEN ?<>'' THEN ? ELSE apply_email END,
           closing_at=CASE WHEN ?<>'' THEN ? ELSE closing_at END,
-          source=?,published_at=?,last_verified=? WHERE id=?""",
+          source=?,published_at=?,last_verified=?,last_seen_at=? WHERE id=?""",
           (job.get("title",""), job.get("company",""), _take_desc, _nd,
            job.get("requirements","")[:4000], job.get("location",""), job.get("arrangement",""),
            job.get("salary",""), job.get("apply_email",""), job.get("apply_email",""),
            (job.get("closing_at","") or "")[:10], (job.get("closing_at","") or "")[:10],
-           job.get("source",""), job.get("published_at",""), ts, ex["id"]))
+           job.get("source",""), job.get("published_at",""), ts, ts, ex["id"]))
         return ex["id"], False
     # Cross-site duplicate check (same listing, different board/URL).
     # Light first pass (no descriptions); fetch text only for real candidates.
@@ -448,20 +535,44 @@ def _upsert_job_impl(job):
             _nd = (job.get("description") or "")[:12000]
             _od = full.get("description") or ""
             _take_desc = bool(_nd) and (len(_nd) > len(_od) or _looks_polluted_desc(_od))
-            execute("""UPDATE jobs SET last_verified=?,apply_email=?,
+            execute("""UPDATE jobs SET last_verified=?,apply_email=?,last_seen_at=?,
                        description=CASE WHEN ? THEN ? ELSE description END WHERE id=?""",
-                    (ts, patch_email, _take_desc, _nd, old["id"]))
+                    (ts, patch_email, ts, _take_desc, _nd, old["id"]))
             return old["id"], False
     jid = new_id()
     execute("""INSERT INTO jobs(id,title,company,description,requirements,location,arrangement,
-      salary,url,apply_email,source,published_at,closing_at,discovered_at,last_verified,dedupe_key,status,fingerprint)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'discovered',?)""",
+      salary,url,apply_email,source,published_at,closing_at,discovered_at,last_verified,dedupe_key,status,fingerprint,
+      pipeline_state,state_reason,state_at,next_check_at,last_seen_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'discovered',?,'active','',?,?,?)""",
       (jid, job.get("title",""), job.get("company",""), (job.get("description","") or "")[:12000],
        job.get("requirements","")[:4000], job.get("location",""), job.get("arrangement",""),
        job.get("salary",""), job.get("url",""), job.get("apply_email",""), job.get("source",""),
        job.get("published_at",""), (job.get("closing_at","") or "")[:10], ts, ts, key,
-       job_fingerprint(job)))
+       job_fingerprint(job), ts, "", ts))
     return jid, True
+
+# fresh-run lifecycle -------------------------------------------------------
+def job_state(job_id):
+    return row("""SELECT id, pipeline_state, state_reason, state_at, next_check_at, last_seen_at
+                  FROM jobs WHERE id=?""", (job_id,))
+
+
+def set_job_state(job_id, state, reason="", cooldown_hours=0, next_check_at=""):
+    """Persist why a listing is no longer worth rescore-ing right now.
+    `next_check_at` allows a bounded retry for no-email/reviewed jobs; applied,
+    expired and closed listings get none and never come back."""
+    now = now_iso()
+    if not next_check_at and cooldown_hours:
+        try:
+            nxt = datetime.now(timezone.utc) + timedelta(hours=float(cooldown_hours))
+            next_check_at = nxt.isoformat()
+        except Exception:
+            next_check_at = ""
+    execute("""UPDATE jobs SET pipeline_state=?, state_reason=?, state_at=?, next_check_at=?,
+               last_seen_at=CASE WHEN ?<>'' THEN ? ELSE last_seen_at END WHERE id=?""",
+            (str(state or "active")[:32], str(reason or "")[:300], now,
+             str(next_check_at or "")[:40], now, now, job_id))
+
 
 def reset_all():
     c = connect()

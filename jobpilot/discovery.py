@@ -53,7 +53,7 @@ BOARD_EMAIL_DOMAINS = ("myjobmag.co.ke", "myjobmag.com", "brightermonday.co.ke",
                        "jobwebkenya.com", "careerpointkenya.co.ke", "jobsinkenya.co.ke",
                        "kenyanjobs.blogspot.com", "fuzu.com", "corporatestaffing.co.ke",
                        "ajiraplex.com", "jobopenings.co.ke", "cazini.co.ke",
-                       "onlinejobs.christech.co.ke", "christech.co.ke")
+                       "onlinejobs.christech.co.ke", "christech.co.ke", "linkedin.com")
 _BAD_EMAIL_LOCAL = ("noreply", "no-reply", "no_reply", "donotreply", "do-not-reply",
                     "do_not_reply", "mailer-daemon", "postmaster", "privacy", "dpo",
                     "dataprotection", "data-protection", "abuse", "example",
@@ -847,6 +847,22 @@ def _rotate(seq, run_no, limit):
     return [seq[(start + i) % len(seq)] for i in range(n)]
 
 
+def _rotate_persistent(seq, source, limit):
+    """Persistent per-source page/term cursor, stored in the encrypted DB's
+    hunt_state so the desktop and cloud runner continue from the same place."""
+    if not seq:
+        return []
+    n = min(int(limit or 0), len(seq)) if limit else len(seq)
+    if n <= 0:
+        return []
+    st = _hunt_state_get("cursor:" + source, {}) or {}
+    try: start = int(st.get("i", 0) or 0) % len(seq)
+    except Exception: start = 0
+    out = [seq[(start + i) % len(seq)] for i in range(n)]
+    _hunt_state_set("cursor:" + source, {"i": (start + n) % len(seq)})
+    return out
+
+
 def _uniq_keep(seq):
     out, seen = [], set()
     for x in seq:
@@ -1059,8 +1075,9 @@ def fetch_myjobmag():
     bases = [f"/jobs-by-title/{t}" for t in terms]
     pages2 = [b + "/2" for b in bases]
     paths = _uniq_keep(local_search_paths() +
-                       _rotate(bases, run_no, 4) + _rotate(pages2, run_no, 2) +
-                       _rotate(MYJOBMAG_FIELDS, run_no, 1))
+                       _rotate_persistent(bases, "myjobmag", 4) +
+                       _rotate_persistent(pages2, "myjobmag-pages", 2) +
+                       _rotate_persistent(MYJOBMAG_FIELDS, "myjobmag-fields", 1))
     for path in paths:
         try:
             for j in parse_myjobmag(_fetch_html(MYJOBMAG_BASE + path)):
@@ -1164,8 +1181,9 @@ def fetch_brightermonday():
     deep = [f"/jobs/accounting-auditing-finance?page={p}" for p in range(3, 11)]
     paths = _uniq_keep(["/jobs/accounting-auditing-finance",
                         "/jobs/accounting-auditing-finance?page=2"] +
-                       _rotate(deep, run_no, 2) + _rotate(_BM_SECONDARY_PATHS, run_no, 2) +
-                       _rotate(BRIGHTERMONDAY_PATHS, run_no, 1))
+                       _rotate_persistent(deep, "brightermonday-deep", 2) +
+                       _rotate_persistent(_BM_SECONDARY_PATHS, "brightermonday-secondary", 2) +
+                       _rotate_persistent(BRIGHTERMONDAY_PATHS, "brightermonday", 1))
     seen, last_err = {}, None
     for path in paths:
         try:
@@ -1662,12 +1680,164 @@ def fetch_career_pages():
     return list(seen.values())
 
 
+# --- Fuzu Kenya (public JSON-LD listings, no login) ------------------------
+FUZU_JOBS_URL = "https://www.fuzu.com/jobs"
+
+
+def _jsonld_item_lists(html_text):
+    out = []
+    for m in re.finditer(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+                         html_text or "", re.S | re.I):
+        raw = m.group(1).strip()
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            continue
+        stack = [obj]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, list):
+                stack.extend(cur)
+            elif isinstance(cur, dict):
+                typ = cur.get("@type", "")
+                if typ == "ItemList" or (isinstance(typ, list) and "ItemList" in typ):
+                    out.append(cur)
+                if "@graph" in cur:
+                    stack.append(cur["@graph"])
+    return out
+
+
+def parse_fuzu_listings(html_text):
+    """Fuzu publishes a fresh ItemList of public job cards in JSON-LD."""
+    out, seen = [], set()
+    for lst in _jsonld_item_lists(html_text):
+        for item in (lst.get("itemListElement") or []):
+            if not isinstance(item, dict):
+                continue
+            raw_title = strip_html(item.get("name") or "")
+            url = str(item.get("url") or "").strip()
+            if not raw_title or not url or url in seen:
+                continue
+            seen.add(url)
+            title, company = _split_title_company(raw_title, prefer_job_word=True)
+            out.append({"title": title or raw_title, "company": company,
+                        "description": "", "requirements": "",
+                        "location": _guess_location(raw_title, "Kenya"),
+                        "arrangement": "", "salary": "", "url": url, "apply_email": "",
+                        "source": "Fuzu", "published_at": ""})
+    return out
+
+
+def fuzu_detail(job, timeout=15):
+    """Enrich a Fuzu card from its own JSON-LD JobPosting (description,
+    employer, deadline, and any employer-listed email only)."""
+    url = (job.get("url") or "").strip()
+    if not url:
+        return job
+    try:
+        raw = _fetch_html_browser(url, timeout=timeout)
+    except Exception:
+        return job
+    jp = None
+    for candidate in _jsonld_job_postings(raw):
+        if str(candidate.get("url") or "").rstrip("/") == url.rstrip("/") or len(_jsonld_job_postings(raw)) == 1:
+            jp = candidate
+            break
+    if jp is None:
+        return job
+    desc = strip_html(jp.get("description") or "")[:12000]
+    email = find_apply_email(desc) or find_apply_email(strip_html(raw)) or extract_apply_email_from_html(raw)
+    org = jp.get("hiringOrganization")
+    if isinstance(org, dict): org = org.get("name") or ""
+    valid = str(jp.get("validThrough") or "")[:10]
+    if desc: job["description"] = desc
+    if org: job["company"] = str(org)  # JSON-LD employer beats the card suffix
+    if email: job["apply_email"] = email
+    if valid: job["closing_at"] = valid
+    loc = _jsonld_location(jp)
+    if loc and not (job.get("location") or "").strip(): job["location"] = loc
+    if jp.get("datePosted"): job["published_at"] = str(jp["datePosted"])[:10]
+    return job
+
+
+def fetch_fuzu():
+    """Persistent cursor over profile terms; the public listing is re-read
+    every scan (fresh cards always win) and rotated terms vary the query."""
+    terms = hunt_terms(current_profile())
+    queries = _rotate_persistent(terms, "fuzu", 2) or ["accountant"]
+    seen, last_err = {}, None
+    for term in queries:
+        url = FUZU_JOBS_URL + "?" + urllib.parse.urlencode({"keywords": term.replace("-", " ")})
+        try:
+            for j in parse_fuzu_listings(_fetch_html_browser(url, timeout=20)):
+                seen[j["url"]] = j
+        except Exception as e:
+            last_err = e
+    if not seen and last_err is not None:
+        raise last_err
+    return list(seen.values())
+
+
+# --- LinkedIn public guest jobs feed (no login/cookies) --------------------
+LINKEDIN_GUEST_JOBS = "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search"
+
+
+def parse_linkedin_jobs(html_text):
+    out, seen = [], set()
+    for chunk in re.split(r"<li[ >]", html_text or ""):
+        href = re.search(r'href="(https://www\.linkedin\.com/jobs/(?:view|view/)[\w\-]+[^"]*)"', chunk)
+        if not href:
+            continue
+        url = html.unescape(href.group(1)).split("?")[0]
+        if url in seen:
+            continue
+        def _pick(pattern):
+            m = re.search(pattern, chunk, re.S | re.I)
+            return strip_html(m.group(1)) if m else ""
+        title = _pick(r'<h3[^>]*base-search-card__title[^>]*>(.*?)</h3>')
+        if not title:
+            continue
+        company = _pick(r'<h4[^>]*base-search-card__subtitle[^>]*>(.*?)</h4>')
+        location = _pick(r'<span[^>]*job-search-card__location[^>]*>(.*?)</span>')
+        posted = ""
+        tm = re.search(r"<time[^>]+datetime=\"([^\"]+)\"", chunk, re.I)
+        if tm: posted = str(tm.group(1))[:10]
+        seen.add(url)
+        out.append({"title": title, "company": company, "description": "",
+                    "requirements": "", "location": location or "Kenya",
+                    "arrangement": "", "salary": "", "url": url, "apply_email": "",
+                    "source": "LinkedIn", "published_at": posted})
+    return out
+
+
+def fetch_linkedin():
+    """Logged-out guest endpoint; rotates profile terms with a persistent
+    cursor and treats rate limits as a source error, never an app failure."""
+    p = current_profile()
+    target = search_target(p)
+    location = target.get("city") or target.get("country") or "Kenya"
+    terms = _rotate_persistent(hunt_terms(p), "linkedin", 2) or ["accountant"]
+    seen, last_err = {}, None
+    for term in terms:
+        url = LINKEDIN_GUEST_JOBS + "?" + urllib.parse.urlencode(
+            {"keywords": term.replace("-", " "), "location": location, "start": 0})
+        try:
+            for j in parse_linkedin_jobs(_fetch_html_browser(url, timeout=20)):
+                seen[j["url"]] = j
+        except Exception as e:
+            last_err = e
+    if not seen and last_err is not None:
+        raise last_err
+    return list(seen.values())
+
+
 FETCHERS = {
     "remotive": fetch_remotive, "remoteok": fetch_remoteok, "arbeitnow": fetch_arbeitnow,
     "myjobmag": fetch_myjobmag, "brightermonday": fetch_brightermonday,
     "jobwebkenya": fetch_jobwebkenya, "careerpoint": fetch_careerpoint,
     "jobsinkenya": fetch_jobsinkenya, "careers": fetch_career_pages,
     "corporate_staffing": fetch_corporate_staffing, "ajiraplex": fetch_ajiraplex,
+    "fuzu": fetch_fuzu, "linkedin": fetch_linkedin,
 }
 
 

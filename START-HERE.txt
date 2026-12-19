@@ -1,4 +1,4 @@
-JobPilot AI v1.1.18 - quick start
+JobPilot AI v1.1.19 - quick start
 ================================
 
 1. Double-click JobPilotAI.exe
@@ -64,6 +64,11 @@ marking notifications read (local UI-only state), keeps tunnel logs outside
 the synced data folder so automatic pulls cannot be locked out, preserves
 local sync state if a pull fails, and background git helpers time out cleanly
 instead of hanging.
+
+v1.1.19 fixes the Cloud Hub "Pause schedule" button: GitHub needs PUT for
+enable/disable, and a POST produced a misleading 404. Daily cloud reports now
+cover only work since the last successful report, so yesterday's activity is
+not repeated today.
 
 v1.1.18 makes each scan surface fresh work instead of rescoring the same
 saturated listings: already-applied, closed, expired and no-email jobs now

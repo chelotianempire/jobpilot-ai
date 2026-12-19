@@ -253,7 +253,7 @@ try:
     cloudsync.guard_enabled = lambda: True
     _orig_gh2 = cloudsync._gh_request
     _gh_state = {"schedule": "active", "runs": []}
-    _calls = {"n": 0}
+    _calls = {"n": 0, "schedule_methods": []}
     def _fake_gh(method, path, body=None, timeout=60):
         _calls["n"] += 1
         if path.endswith("/runs?per_page=10"):
@@ -261,8 +261,10 @@ try:
         if path.endswith("/runs?per_page=1"):
             return {"workflow_runs": list(_gh_state["runs"][:1])}
         if path.endswith("/disable"):
+            _calls["schedule_methods"].append((method, "disable"))
             _gh_state["schedule"] = "disabled"; return {}
         if path.endswith("/enable"):
+            _calls["schedule_methods"].append((method, "enable"))
             _gh_state["schedule"] = "active"; return {}
         if path.endswith("/dispatches"):
             return {}
@@ -314,6 +316,7 @@ try:
             _AG.set_enabled(True)
             assert _gh_state["schedule"] == "disabled", _gh_state
             assert _AG.enabled()
+            assert ("PUT", "disable") in _calls["schedule_methods"], _calls["schedule_methods"]
         finally:
             _AG.scan_async = _AG_scan_async_orig
 
@@ -336,6 +339,7 @@ try:
             assert not _AG.enabled(), "cloud dispatch must pause the local agent"
             _r2 = cloudsync.set_schedule_enabled(True)
             assert _r2.get("enabled") is True and _gh_state["schedule"] == "active", _r2
+            assert ("PUT", "enable") in _calls["schedule_methods"], _calls["schedule_methods"]
         finally:
             _AG.scan_async = _AG_scan_async_orig
             _AG.set_enabled(False)

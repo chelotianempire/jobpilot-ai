@@ -2136,4 +2136,12 @@ try:
 finally:
     _rc_conn.close()
 
+# Cloud schedule pause/resume must use GitHub's PUT endpoints. POST is
+# unrouted and GitHub reports a misleading 404 ("workflow/repo not found").
+_root = Path(__file__).resolve().parents[1]
+_cs_src = (_root / "jobpilot" / "cloudsync.py").read_text(encoding="utf-8")
+_hub_src = (_root / "cloud-command" / "public" / "index.html").read_text(encoding="utf-8")
+assert '_gh_request("PUT", f"/repos/{repo_slug()}/actions/workflows/{WORKFLOW}/{verb}")' in _cs_src
+assert '${verb}`, {method: "PUT"}' in _hub_src
+
 print("ALL CORE TESTS PASSED")

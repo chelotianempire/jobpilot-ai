@@ -127,7 +127,10 @@ def dispatch_run():
 def set_schedule_enabled(enabled):
     prep = prepare_for_cloud() if enabled else {}
     verb = "enable" if enabled else "disable"
-    _gh_request("POST", f"/repos/{repo_slug()}/actions/workflows/{WORKFLOW}/{verb}")
+    # GitHub's enable/disable-workflow REST endpoints use PUT. Sending POST
+    # matches no route and GitHub answers 404 ("workflow/repository not found"),
+    # which made the Cloud Hub pause button look like a bad repo slug.
+    _gh_request("PUT", f"/repos/{repo_slug()}/actions/workflows/{WORKFLOW}/{verb}")
     _sched_cache.update(at=time.time(), state="active" if enabled else "disabled")
     return {"enabled": bool(enabled), **prep}
 

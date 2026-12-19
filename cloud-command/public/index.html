@@ -240,7 +240,7 @@ async function gh(path, opts = {}){
   });
   if(r.status === 401) throw new Error("GitHub rejected the token (401). Check it has Actions + Contents access to this repo and hasn't expired.");
   if(r.status === 403) throw new Error("GitHub forbids this (403) — the token likely lacks Actions/Contents write permission for this repo.");
-  if(r.status === 404) throw new Error("Workflow/repository not found (404) — check owner/repo names.");
+  if(r.status === 404) throw new Error("Workflow/repository not found (404) — check owner/repo above, or confirm the token has Actions write access to this repo.");
   if(r.status === 422) throw new Error("GitHub rejected the request (422) — check the workflow inputs or schedule.");
   if(!r.ok && r.status !== 204) throw new Error(`GitHub request failed (${r.status})`);
   if(r.status === 204) return null;
@@ -545,7 +545,9 @@ $("#togglePause").onclick = e => act(e.currentTarget, async () => {
   const verb = active ? "disable" : "enable";
   if(active && !confirm("Pause the cloud schedule? No scheduled scans will run until you resume.")) return;
   if(!active && !confirm("Resume the cloud schedule?")) return;
-  await gh(`${repoPath()}/actions/workflows/${WF}/${verb}`, {method: "POST"});
+  // GitHub's enable/disable-workflow endpoints use PUT, not POST; a POST is
+  // unrouted and comes back as a misleading 404 ("repository not found").
+  await gh(`${repoPath()}/actions/workflows/${WF}/${verb}`, {method: "PUT"});
   toast(active ? "Cloud schedule paused." : "Cloud schedule resumed.");
   await loadWorkflow();
 });

@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.1.19 - Cloud pause fixed and daily reports scoped to today
+
+### Fixes
+- **Cloud schedule pause/resume works:** GitHub's enable/disable-workflow
+  endpoints require `PUT`; the app and Cloud Command hub were sending `POST`,
+  which GitHub answers with a misleading `404 Not Found` that looked like a
+  wrong owner/repo. Both now use `PUT`, and the hub's 404 message names the
+  token permission as a possible cause.
+- **Daily cloud report window is timestamp-based:** after a successful daily
+  email, the next report starts from that exact timestamp rather than from
+  yesterday midnight. Upgrades without a timestamp report only today's
+  activity, so yesterday is never repeated.
+
 ## v1.1.18 - Fresh-only scans, persistent job lifecycle & AI-assisted review
 
 ### Highlights

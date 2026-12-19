@@ -238,15 +238,16 @@ async function gh(path, opts = {}){
               "Authorization":"Bearer " + token(), ...(opts.headers||{})},
     method: opts.method || "GET", body: opts.body
   });
-  if(r.status === 401) throw new Error("GitHub rejected the token (401). Check it has Actions + Contents access to this repo and hasn't expired.");
-  if(r.status === 403) throw new Error("GitHub forbids this (403) — the token likely lacks Actions/Contents write permission for this repo.");
-  if(r.status === 404) throw new Error("Workflow/repository not found (404) — check owner/repo above, or confirm the token has Actions write access to this repo.");
-  if(r.status === 422) throw new Error("GitHub rejected the request (422) — check the workflow inputs or schedule.");
-  if(!r.ok && r.status !== 204) throw new Error(`GitHub request failed (${r.status})`);
-  if(r.status === 204) return null;
-  const txt = await r.text();
-  if(!txt) return null;
-  try{ return JSON.parse(txt); }catch(e){ return null; }
+  const txt = (r.status === 204) ? "" : await r.text();
+  let body = null;
+  if(txt){ try{ body = JSON.parse(txt); }catch(e){ body = null; } }
+  const ghMsg = (body && body.message) ? ` GitHub: ${body.message}` : "";
+  if(r.status === 401) throw new Error("GitHub rejected the token (401)." + ghMsg + " Check it has Actions + Contents access to this repo and hasn't expired.");
+  if(r.status === 403) throw new Error("GitHub forbids this (403)." + ghMsg + " Token needs Actions (Read/write) and Contents (Read/write) on this repo, and must be authorized for this repository.");
+  if(r.status === 404) throw new Error("Workflow/repository not found (404)." + ghMsg + " Check owner/repo above, or confirm the token has Actions write access to this repo.");
+  if(r.status === 422) throw new Error("GitHub rejected the request (422)." + ghMsg);
+  if(!r.ok) throw new Error(`GitHub request failed (${r.status})${ghMsg}`);
+  return body;
 }
 function b64ToText(b64){
   const bin = atob(String(b64 || "").replace(/\s/g, ""));

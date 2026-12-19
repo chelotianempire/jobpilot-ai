@@ -2133,16 +2133,21 @@ def maybe_cloud_report(settings=None):
     now = datetime.now()
     if (now.hour, now.minute) < (hh, mm): return None
     today = now.date().isoformat()
-    last = (settings.get("last_report_date") or "").strip()
-    if last == today: return None
-    since_iso = f"{last}T00:00:00+00:00" if last else ""
+    last_date = (settings.get("last_report_date") or "").strip()
+    if last_date == today: return None
+    # Daily window = since the last successful report timestamp. Never fall
+    # back to yesterday midnight: a daily report should not repeat yesterday.
+    since_iso = (settings.get("last_cloud_report_at") or "").strip()
+    if not since_iso:
+        # First run / upgrade without a timestamp: cover today only.
+        since_iso = datetime(now.year, now.month, now.day).isoformat()
     out = send_report(settings, since_iso=since_iso)
     # Only mark the report as 'done for today' when it was actually emailed
     # (or there was no report recipient configured). If SMTP wasn't ready or
     # the send failed, keep it due so the next scan retries instead of
     # silently skipping the rest of the day.
     if out.get("sent") or (out.get("detail") or "").startswith("no report recipient configured"):
-        db.set_settings({"last_report_date": today})
+        db.set_settings({"last_report_date": today, "last_cloud_report_at": db.now_iso()})
     else:
         db.log_activity("cloud", "Cloud report NOT emailed (will retry)",
                         out.get("detail") or "email send failed; report saved to file")

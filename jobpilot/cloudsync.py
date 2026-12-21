@@ -619,6 +619,7 @@ def sync_up(source="manual"):
                     "last_push_at": _now, "last_sync_at": _now,
                     "last_action": "push", "last_error": "", "last_source": source})
         _save_sync_state(_st)
+        _record_sync_marker()
         return out
     finally:
         try: tmp.unlink(missing_ok=True)
@@ -742,6 +743,7 @@ def sync_down(source="manual"):
                             "last_pull_at": _now, "last_sync_at": _now,
                             "last_action": "pull", "last_error": "", "last_source": source})
                 _save_sync_state(_st)
+                _record_sync_marker()
             except Exception:
                 # Restore the pre-sync folder without deleting/overwriting a
                 # locked log file; preserve local sync state even on failure.
@@ -838,7 +840,73 @@ def sync_state_summary():
     st = load_sync_state()
     return {k: st.get(k) for k in (
         "last_cloud_updated_at", "dirty", "conflict", "dirty_since", "dirty_reason",
-        "last_sync_at", "last_pull_at", "last_push_at", "last_action", "last_error")}
+        "last_sync_at", "last_pull_at", "last_push_at", "last_action", "last_error",
+        "last_schedule_state", "last_schema", "last_counts")}
+
+
+def _local_counts():
+    """Row counts used to detect background (non-UI) data changes."""
+    out = {}
+    for t in ("jobs", "applications", "messages"):
+        try:
+            out[t] = int((db.row(f"SELECT COUNT(*) c FROM {t}") or {}).get("c") or 0)
+        except Exception:
+            out[t] = 0
+    return out
+
+
+def _local_content_ts():
+    """Newest DATA timestamp in the local DB (not file mtime — a freshly
+    touched old DB must never look newer than the cloud's actual work)."""
+    best = ""
+    for q in ("SELECT MAX(started_at) m FROM agent_runs",
+              "SELECT MAX(discovered_at) m FROM jobs",
+              "SELECT MAX(created_at) m FROM applications",
+              "SELECT MAX(created_at) m FROM messages"):
+        try:
+            v = str((db.row(q) or {}).get("m") or "")
+            if v > best:
+                best = v
+        except Exception:
+            continue
+    return best
+
+
+def _schema_fingerprint():
+    """Comparable schema generation of the local DB. Used to refuse an
+    automatic push that would overwrite a newer-schema cloud bundle with
+    an older-schema local copy (the Dec 18 bundle regression)."""
+    try:
+        cols = {str(r.get("name") or "") for r in db.rows("PRAGMA table_info(jobs)")}
+    except Exception:
+        cols = set()
+    def _set_int(k):
+        try:
+            r = db.row("SELECT v FROM settings WHERE k=?", (k,))
+            return int(str((r or {}).get("v") or 0) or 0)
+        except Exception:
+            return 0
+    return {"pipeline": 1 if "pipeline_state" in cols else 0,
+            "sources": _set_int("sources_version"),
+            "fresh": _set_int("freshness_state_version")}
+
+
+def _schema_older(a, b):
+    try:
+        ta = (int(a.get("pipeline") or 0), int(a.get("sources") or 0), int(a.get("fresh") or 0))
+        tb = (int(b.get("pipeline") or 0), int(b.get("sources") or 0), int(b.get("fresh") or 0))
+        return ta < tb
+    except Exception:
+        return False
+
+
+def _record_sync_marker(st=None):
+    """Persist schema fingerprint + row counts at a successful sync point."""
+    st = st if isinstance(st, dict) else load_sync_state()
+    st["last_schema"] = _schema_fingerprint()
+    st["last_counts"] = _local_counts()
+    _save_sync_state(st)
+    return st
 
 
 def mark_local_dirty(reason=""):
@@ -906,11 +974,15 @@ def _workflow_running():
 def auto_sync_tick(settings=None):
     """One safe auto-sync pass. Never raises in the background loop.
 
-    Only runs while the GitHub cloud schedule is ACTIVE (the cloud is the
-    executor, local agent paused):
+    Runs whenever the desktop app is running and auto-sync is enabled —
+    with the GitHub schedule active (cloud executor), disabled (local
+    executor; pushes mirror the local DB), or its state unknown (API
+    auth missing). Safety comes from the marker logic, not the schedule:
       - clean local copy + newer cloud bundle -> automatic pull (backup first)
       - local edit pending + cloud unchanged since last sync -> debounced push
       - local edit pending + cloud changed first -> conflict (no data loss)
+      - push of an older DB schema over a newer synced schema -> refused
+      - background row-count growth since last sync -> treated as a local edit
     """
     settings = settings if settings is not None else db.get_settings()
     if not auto_sync_enabled(settings):
@@ -929,8 +1001,16 @@ def auto_sync_tick(settings=None):
             return {"action": "busy"}
     except Exception:
         pass
-    if schedule_state_cached() != "active":
-        return {"action": "schedule-not-active"}
+    # NOTE: no hard GitHub-schedule gate any more. The schedule state API
+    # needs a token / signed-in gh CLI; when that is missing it answers
+    # "unknown" forever and auto-sync silently never ran even with the PC
+    # online. Safety comes from the marker/conflict logic below instead:
+    # push only when the cloud bundle is unchanged since the last sync,
+    # pull only a clean local copy, pause on any divergence, and refuse
+    # to push an older DB schema over a newer one. Works the same with
+    # the schedule active (cloud executor), disabled (local executor —
+    # pushes simply mirror the local DB), or unknown/offline-API.
+    _sched = schedule_state_cached()
     meta = remote_bundle_meta()
     remote_ts = str((meta or {}).get("updated_at") or "")
     if not remote_ts:
@@ -945,6 +1025,21 @@ def auto_sync_tick(settings=None):
         _save_sync_state(state)
     if state.get("conflict"):
         return {"action": "conflict", "detail": state.get("last_error", "")}
+    if _sched and _sched != "unknown" and state.get("last_schedule_state") != _sched:
+        state["last_schedule_state"] = _sched
+        _save_sync_state(state)
+    # Background writes (agent scans, inbox import) don't pass through the
+    # UI dirty-marker; detect them by row-count growth since the last sync
+    # so ANY local data change is pushed automatically, not just UI edits.
+    if not state.get("dirty"):
+        _pc = state.get("last_counts")
+        if isinstance(_pc, dict) and _pc:
+            _lc = _local_counts()
+            if any(_lc.get(k, 0) > int(_pc.get(k) or 0) for k in _lc):
+                state.update({"dirty": True, "dirty_reason": "background changes detected",
+                              "dirty_since": (datetime.now(timezone.utc)
+                                              - timedelta(seconds=20)).isoformat()})
+                _save_sync_state(state)
     if state.get("dirty"):
         try:
             ds = datetime.fromisoformat(str(state.get("dirty_since") or "").replace("Z", "+00:00"))
@@ -966,6 +1061,20 @@ def auto_sync_tick(settings=None):
             except Exception:
                 pass
             return {"action": "conflict", "detail": msg}
+        _prev_schema = state.get("last_schema")
+        if isinstance(_prev_schema, dict) and _prev_schema and _schema_older(_schema_fingerprint(), _prev_schema):
+            msg = ("Automatic push blocked: this PC's database schema is OLDER than the "
+                   "last synced cloud schema — update/reinstall JobPilot on this PC, then sync. "
+                   "Manual sync choices in Cloud Hub remain available.")
+            state.update({"conflict": True, "last_error": msg, "last_action": "push-blocked-downgrade"})
+            _save_sync_state(state)
+            db.log_activity("cloud", "Auto-sync push blocked (schema downgrade)", msg)
+            try:
+                from . import notify
+                notify.push("cloud", "Cloud sync paused: PC app is older than cloud data", msg, "cloud")
+            except Exception:
+                pass
+            return {"action": "conflict", "detail": msg}
         try:
             r = sync_up(source="auto")
             db.log_activity("cloud", "Auto-synced local changes -> cloud",
@@ -973,20 +1082,30 @@ def auto_sync_tick(settings=None):
             return {"action": "pushed", "result": r}
         except Exception as e:
             state = load_sync_state()
-            state["last_error"] = str(e)[:300]
+            _detail = str(e)[:300]
+            if state.get("last_error") != _detail:
+                db.log_activity("cloud", "Auto-sync push failed (will retry)",
+                                _detail + " — check the GitHub connection in Cloud Hub (token or signed-in gh CLI).")
+            state["last_error"] = _detail
             state["last_action"] = "push-error"
             _save_sync_state(state)
-            return {"action": "push-error", "detail": str(e)[:300]}
+            return {"action": "push-error", "detail": _detail}
     if not marker:
-        # First run: only pull when the cloud bundle is clearly newer than the
-        # local database; otherwise record the baseline and let local edits push.
+        # First run: pull when the cloud bundle's work is newer than the
+        # local DB's newest DATA timestamp; only then baseline. (The old
+        # file-mtime comparison blessed stale local DBs — a touched file
+        # looks "newer" than any bundle — and the next push overwrote the
+        # cloud with outdated schema/content.)
         try:
             remote_dt = datetime.fromisoformat(remote_ts.replace("Z", "+00:00"))
-            local_mtime = (Path(db.DATA_DIR) / "jobpilot.db").stat().st_mtime
-            if remote_dt.timestamp() > local_mtime + 30:
+            _content_ts = _local_content_ts()
+            _content_dt = (datetime.fromisoformat(_content_ts.replace("Z", "+00:00"))
+                           if _content_ts else None)
+            if _content_dt is None or remote_dt > _content_dt + timedelta(seconds=30):
                 if _workflow_running():
                     return {"action": "deferred-cloud-run"}
                 r = sync_down(source="auto")
+                _record_sync_marker()
                 db.log_activity("cloud", "Auto-synced PC <- cloud",
                                 f"{r.get('jobs')} jobs, {r.get('applications')} applications (backup: {r.get('backup')})")
                 return {"action": "pulled", "result": r}
@@ -995,21 +1114,27 @@ def auto_sync_tick(settings=None):
         state = load_sync_state()
         state.update({"last_cloud_updated_at": remote_ts, "last_action": "baseline", "last_error": ""})
         _save_sync_state(state)
+        _record_sync_marker()
         return {"action": "baseline", "updated_at": remote_ts}
     if remote_ts > marker:
         if _workflow_running():
             return {"action": "deferred-cloud-run"}
         try:
             r = sync_down(source="auto")
+            _record_sync_marker()
             db.log_activity("cloud", "Auto-synced PC <- cloud",
                             f"{r.get('jobs')} jobs, {r.get('applications')} applications (backup: {r.get('backup')})")
             return {"action": "pulled", "result": r}
         except Exception as e:
             state = load_sync_state()
-            state["last_error"] = str(e)[:300]
+            _detail = str(e)[:300]
+            if state.get("last_error") != _detail:
+                db.log_activity("cloud", "Auto-sync pull failed (will retry)",
+                                _detail + " — check the GitHub connection in Cloud Hub (token or signed-in gh CLI).")
+            state["last_error"] = _detail
             state["last_action"] = "pull-error"
             _save_sync_state(state)
-            return {"action": "pull-error", "detail": str(e)[:300]}
+            return {"action": "pull-error", "detail": _detail}
     return {"action": "up-to-date"}
 
 

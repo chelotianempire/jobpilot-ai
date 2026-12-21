@@ -351,6 +351,7 @@ try:
         assert cloudsync.auto_sync_enabled({"auto_cloud_sync": "false"}) is False
         _sync_calls = []
         _orig_meta, _orig_wfrun = cloudsync.remote_bundle_meta, cloudsync._workflow_running
+        _orig_sched_cached = cloudsync.schedule_state_cached
         _orig_up, _orig_down = cloudsync.sync_up, cloudsync.sync_down
         _remote = {"updated_at": "2026-06-01T10:00:00+00:00"}
         _AG.scanning = False
@@ -408,10 +409,33 @@ try:
             assert _tick4.get("action") == "pulled" and _sync_calls[-1] == "down", (_tick4, _sync_calls)
             _st4 = cloudsync.load_sync_state()
             assert not _st4.get("dirty") and not _st4.get("conflict"), _st4
+            # schedule state unknown (no GitHub API auth) must NOT starve
+            # auto-sync: marker logic alone keeps it safe -> still pulls
+            cloudsync.schedule_state_cached = lambda ttl=300: "unknown"
+            cloudsync._save_sync_state({"last_cloud_updated_at": "2026-06-01T09:00:00+00:00",
+                                        "dirty": False, "conflict": False})
+            _tick5 = cloudsync.auto_sync_tick({})
+            assert _tick5.get("action") == "pulled", (_tick5, _sync_calls)
+            # background row-count growth since last sync counts as a local
+            # edit and pushes without any UI dirty marker
+            db.upsert_job({"title": "SyncProbe Accountant", "company": "SyncProbeCo",
+                           "url": "https://probe.example/sync-probe",
+                           "description": "background write probe"})
+            _lc = cloudsync._local_counts()
+            assert _lc.get("jobs", 0) >= 1, _lc
+            cloudsync._save_sync_state({"last_cloud_updated_at": _remote["updated_at"],
+                                        "dirty": False, "conflict": False,
+                                        "last_counts": {"jobs": max(0, _lc.get("jobs", 0) - 1),
+                                                      "applications": _lc.get("applications", 0),
+                                                      "messages": _lc.get("messages", 0)}})
+            _before_calls = list(_sync_calls)
+            _tick6 = cloudsync.auto_sync_tick({})
+            assert _tick6.get("action") == "pushed" and _sync_calls == _before_calls + ["up"], (_tick6, _sync_calls)
             # disabled setting is a no-op
             assert cloudsync.auto_sync_tick({"auto_cloud_sync": "false"}) == {"action": "disabled"}
         finally:
             cloudsync.remote_bundle_meta, cloudsync._workflow_running = _orig_meta, _orig_wfrun
+            cloudsync.schedule_state_cached = _orig_sched_cached
             cloudsync.sync_up, cloudsync.sync_down = _orig_up, _orig_down
             cloudsync._save_sync_state({})
 

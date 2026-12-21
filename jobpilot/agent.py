@@ -1092,6 +1092,14 @@ class Agent:
             db.execute("UPDATE agent_runs SET finished_at=?,status=?,detail=?,jobs_found=?,jobs_new=? WHERE id=?",
                        (db.now_iso(), "done", detail, snap["fetched"], snap["new_jobs"], run_id))
             db.log_activity("scan", "Discovery Agent: pipeline scan complete", detail)
+            if snap["new_jobs"] > 0 or snap["applications_created"] > 0 or snap["sent"] > 0:
+                # Background writes must reach the cloud bundle too, not
+                # only UI edits (mark_local_dirty no-ops in cloud mode).
+                try:
+                    from . import cloudsync as _cs_mark
+                    _cs_mark.mark_local_dirty("local scan")
+                except Exception:
+                    pass
             if snap["applications_created"] > 0 or snap["sent"] > 0:
                 notify.push("scan",
                             f"Scan complete — {snap['applications_created']} application(s) ready to review",

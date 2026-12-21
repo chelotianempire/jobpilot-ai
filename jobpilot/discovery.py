@@ -452,6 +452,14 @@ def _fetch_json(url, timeout=20, headers=None):
         return json.loads(r.read().decode("utf-8", "ignore"))
 
 
+def _fetch_json_post(url, payload, timeout=25):
+    req = urllib.request.Request(
+        url, data=json.dumps(payload or {}).encode("utf-8"), method="POST",
+        headers={**_HTML_UA, "Content-Type": "application/json", "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", "ignore"))
+
+
 _MONTHS_FULL = {
     "january": 1, "february": 2, "march": 3, "april": 4, "may": 5, "june": 6,
     "july": 7, "august": 8, "september": 9, "october": 10, "november": 11, "december": 12,
@@ -838,6 +846,15 @@ def hunt_relevance(profile, job):
             score += 3
         elif root in text:
             score += 1
+    # Reply-driven learning: employers who replied/interviewed get a boost —
+    # hunt where this candidate demonstrably gets traction.
+    try:
+        _re = _hunt_state_get("reply_employers", []) or []
+        _comp = (job.get("company") or "").strip().lower()
+        if _comp and any(str(x).strip().lower() == _comp for x in _re if str(x).strip()):
+            score += 5
+    except Exception:
+        pass
     return score
 
 
@@ -1214,16 +1231,45 @@ def parse_brightermonday(html_text):
 
 
 def fetch_brightermonday():
-    """Fresh hunt per run: newest finance page every scan, plus rotated
-    deeper finance pages (3–10) and rotated secondary categories."""
+    """Finance pages sequentially with a published-date watermark: keep
+    paging while the newest items are at/after the watermark (fresh ads
+    may still be deeper), stop once a page is entirely older. Watermark
+    advances to the oldest date actually fetched on a full sweep, or the
+    newest date on an early stop — never past unseen ads. Rotated deeper
+    pages and secondary categories ride along as before."""
     run_no = _hunt_run_no("brightermonday")
-    deep = [f"/jobs/accounting-auditing-finance?page={p}" for p in range(3, 13)]
-    paths = _uniq_keep(["/jobs/accounting-auditing-finance",
-                        "/jobs/accounting-auditing-finance?page=2"] +
-                       _rotate_persistent(deep, "brightermonday-deep", 3) +
+    _wm_key = "wm:brightermonday:finance"
+    _wm = _hunt_state_get(_wm_key, "") or ""
+    if not re.fullmatch(r"20\d\d-\d\d-\d\d", _wm or ""):
+        _wm = ""
+    seen, last_err = {}, None
+    _all_dates, _stopped_early = [], False
+    for _p in range(1, 6):
+        _path = ("/jobs/accounting-auditing-finance" if _p == 1
+                 else f"/jobs/accounting-auditing-finance?page={_p}")
+        try:
+            _jobs = parse_brightermonday(_fetch_html_browser(BRIGHTERMONDAY_BASE + _path))
+        except Exception as e:
+            last_err = e
+            break
+        for j in _jobs:
+            if j.get("title"):
+                seen[j["url"]] = j
+        _dates = sorted(j.get("published_at") or "" for j in _jobs if j.get("published_at"))
+        _all_dates.extend(_dates)
+        if _wm and _p >= 2 and _dates and _dates[-1] < _wm:
+            _stopped_early = True
+            break
+    if _all_dates:
+        # Bounded loop: we may have missed ads older than the oldest fetched
+        # on the last page — advance only to that oldest date (they will be
+        # re-found while >= watermark); an early watermark stop advances to
+        # the newest date seen.
+        _hunt_state_set(_wm_key, max(_all_dates) if _stopped_early else min(_all_dates))
+    deep = [f"/jobs/accounting-auditing-finance?page={p}" for p in range(6, 13)]
+    paths = _uniq_keep(_rotate_persistent(deep, "brightermonday-deep", 2) +
                        _rotate_persistent(_BM_SECONDARY_PATHS, "brightermonday-secondary", 3) +
                        _rotate_persistent(BRIGHTERMONDAY_PATHS, "brightermonday", 1))
-    seen, last_err = {}, None
     for path in paths:
         try:
             for j in parse_brightermonday(_fetch_html_browser(BRIGHTERMONDAY_BASE + path)):
@@ -1317,16 +1363,41 @@ def parse_jobsinkenya_feed(xml_text):
 
 
 def fetch_jobsinkenya():
-    """Latest feed plus one rotated WordPress search feed slice (targeted
-    ads that rolled off the latest-N feed window between runs)."""
+    """Latest feed (page 2 only while the watermark says fresh ads may
+    still be deeper) plus one rotated WordPress search feed slice
+    (targeted ads that rolled off the latest-N window between runs)."""
     seen, last_err = {}, None
-    urls = [JOBSINKENYA_FEED]
-    for term in (_rotate_persistent(hunt_terms(current_profile()), "jobsinkenya-search", 1) or []):
-        urls.append("https://www.jobsinkenya.co.ke/?s="
-                    + urllib.parse.quote(term.replace("-", " ")) + "&feed=rss2")
-    for u in urls:
+    _wm_key = "wm:jobsinkenya:feed"
+    _wm = _hunt_state_get(_wm_key, "") or ""
+    if not re.fullmatch(r"20\d\d-\d\d-\d\d", _wm or ""):
+        _wm = ""
+    _all_dates = []
+    try:
+        _p1 = parse_jobsinkenya_feed(_fetch_html_browser(JOBSINKENYA_FEED, timeout=20))
+    except Exception as e:
+        _p1, last_err = [], e
+    for j in _p1:
+        if j.get("url"):
+            seen[j["url"]] = j
+    _d1 = sorted(j.get("published_at") or "" for j in _p1 if j.get("published_at"))
+    _all_dates.extend(_d1)
+    _quiet = bool(_wm and _d1 and _d1[-1] < _wm)
+    if not _quiet:
         try:
-            for j in parse_jobsinkenya_feed(_fetch_html_browser(u, timeout=20)):
+            for j in parse_jobsinkenya_feed(_fetch_html_browser(JOBSINKENYA_FEED + "?paged=2", timeout=20)):
+                if j.get("url"):
+                    seen[j["url"]] = j
+                if j.get("published_at"):
+                    _all_dates.append(j["published_at"])
+        except Exception as e:
+            last_err = e
+    if _all_dates:
+        _hunt_state_set(_wm_key, max(_all_dates) if _quiet else min(_all_dates))
+    for term in (_rotate_persistent(hunt_terms(current_profile()), "jobsinkenya-search", 1) or []):
+        _u = ("https://www.jobsinkenya.co.ke/?s="
+              + urllib.parse.quote(term.replace("-", " ")) + "&feed=rss2")
+        try:
+            for j in parse_jobsinkenya_feed(_fetch_html_browser(_u, timeout=20)):
                 if j.get("url"):
                     seen[j["url"]] = j
         except Exception as e:
@@ -1652,26 +1723,52 @@ def parse_career_page(html_text, page_url):
 
 
 def _ats_target(url):
-    """Identify public ATS JSON endpoints from a watchlist URL."""
+    """Identify public ATS JSON endpoints from a watchlist URL.
+    Returns (kind, token, extra): greenhouse/lever/ashby/recruitee/
+    smartrecruiters use token=board/company; workday token=tenant and
+    extra=(site, host). Falls back to ("", "", "") for generic pages."""
     try:
         p = urllib.parse.urlparse(url)
     except Exception:
-        return "", ""
+        return "", "", ""
     host = (p.hostname or "").lower()
+    segs = [s for s in p.path.split("/") if s]
     if "greenhouse.io" in host:
         qs = urllib.parse.parse_qs(p.query)
         tok = (qs.get("for") or qs.get("board") or qs.get("token") or [""])[0]
         if not tok:
-            segs = [s for s in p.path.split("/") if s and s not in
+            cand = [s for s in segs if s not in
                     ("embed", "job_board", "jobs", "v1", "boards", "board")]
-            tok = segs[0] if segs else ""
+            tok = cand[0] if cand else ""
         if tok:
-            return "greenhouse", tok
+            return "greenhouse", tok, ""
     if host == "jobs.lever.co" or host.endswith(".lever.co"):
-        segs = [s for s in p.path.split("/") if s and s != "jobs"]
-        if segs:
-            return "lever", segs[0]
-    return "", ""
+        cand = [s for s in segs if s != "jobs"]
+        if cand:
+            return "lever", cand[0], ""
+    if "ashbyhq.com" in host:
+        cand = [s for s in segs if s not in ("jobs",)]
+        if cand:
+            return "ashby", cand[0], ""
+    if host.endswith(".recruitee.com"):
+        tenant = host.split(".")[0]
+        if tenant and tenant not in ("www", "boards"):
+            return "recruitee", tenant, ""
+    if "smartrecruiters.com" in host:
+        cand = [s for s in segs if s not in ("jobs", "postings", "careers")]
+        if cand:
+            return "smartrecruiters", cand[0], ""
+    if host.endswith(".myworkdayjobs.com"):
+        tenant = host.split(".")[0]
+        site = ""
+        # /en-US/<Site>/jobs, /<locale>/<Site>/jobs, /<Site>/jobs patterns
+        if "jobs" in segs:
+            _ji = segs.index("jobs")
+            if _ji >= 1:
+                site = segs[_ji - 1]
+        if tenant:
+            return "workday", tenant, (site, host)
+    return "", "", ""
 
 
 def parse_greenhouse_json(data, company_fallback=""):
@@ -1726,6 +1823,150 @@ def parse_lever_json(data, company_fallback=""):
     return out
 
 
+def _mk_job(title, company, desc, location, arrangement, url, source="Company careers", published=""):
+    desc = strip_html(desc or "")
+    return {"title": strip_html(title or ""), "company": strip_html(company or ""),
+            "description": desc[:12000], "requirements": "", "location": location or "",
+            "arrangement": arrangement or "", "salary": "", "url": url or "",
+            "apply_email": find_apply_email(desc), "source": source,
+            "published_at": str(published or "")[:10]}
+
+
+def parse_ashby_json(data, company_fallback=""):
+    """Ashby public posting API: GET /posting-api/job-board/<board> -> {jobs:[...]}."""
+    out = []
+    for j in ((data or {}).get("jobs") or []):
+        if not isinstance(j, dict) or not (j.get("title") or ""):
+            continue
+        out.append(_mk_job(j.get("title"), j.get("companyName") or company_fallback,
+                           j.get("descriptionHtml") or j.get("description") or "",
+                           j.get("locationName") or j.get("location") or "",
+                           j.get("employmentType") or "",
+                           j.get("applyUrl") or j.get("jobUrl") or "",
+                           published=j.get("publishedAt") or ""))
+    return out
+
+
+def parse_recruitee_json(data, company_fallback=""):
+    """Recruitee public offers API: GET https://<company>.recruitee.com/api/offers/."""
+    out = []
+    for j in ((data or {}).get("offers") or []):
+        if not isinstance(j, dict) or not (j.get("title") or ""):
+            continue
+        loc = j.get("location") or ""
+        if isinstance(loc, dict):
+            loc = ", ".join(str(loc.get(k) or "") for k in ("city", "country") if loc.get(k))
+        out.append(_mk_job(j.get("title"), j.get("company") or company_fallback,
+                           j.get("description") or "",
+                           loc, j.get("employment_type") or j.get("type") or "",
+                           j.get("careers_url") or j.get("apply_url") or j.get("url") or "",
+                           published=j.get("created_at") or ""))
+    return out
+
+
+def _sr_description(item):
+    """SmartRecruiters description text wherever the API nests it."""
+    texts = []
+    def _walk(node, depth=0):
+        if depth > 4 or len(texts) >= 6:
+            return
+        if isinstance(node, str):
+            if len(node) > 20:
+                texts.append(node)
+        elif isinstance(node, dict):
+            for k in ("content", "text", "description"):
+                if isinstance(node.get(k), str):
+                    _walk(node[k], depth + 1)
+            for v in node.values():
+                _walk(v, depth + 1)
+        elif isinstance(node, list):
+            for v in node:
+                _walk(v, depth + 1)
+    _walk((item.get("jobAd") or {}).get("sections") if isinstance(item.get("jobAd"), dict) else None)
+    if not texts:
+        _walk(item.get("jobAd"))
+    return " ".join(texts)
+
+
+def parse_smartrecruiters_json(data, company_fallback=""):
+    """SmartRecruiters postings API: GET /v1/companies/<id>/postings."""
+    out = []
+    for j in ((data or {}).get("content") or []):
+        if not isinstance(j, dict):
+            continue
+        title = j.get("name") or j.get("title") or ""
+        if not title:
+            continue
+        comp = j.get("company") if isinstance(j.get("company"), dict) else {}
+        loc = j.get("location") if isinstance(j.get("location"), dict) else {}
+        loc_txt = loc.get("fullLocation") or ", ".join(
+            str(x) for x in (loc.get("city"), loc.get("region"), loc.get("country")) if x)
+        desc = _sr_description(j)
+        out.append(_mk_job(title, comp.get("name") or company_fallback, desc,
+                           loc_txt, j.get("typeOfEmployment") or j.get("employmentType") or "",
+                           j.get("applyUrl") or j.get("ref") or "",
+                           published=j.get("releasedDate") or j.get("createdOn") or ""))
+    return out
+
+
+def parse_workday_list_json(data, company_fallback="", base_url=""):
+    """Workday CXS job-list response: {jobPostings:[{title, externalPath, bulletFields}]}."""
+    out = []
+    for j in ((data or {}).get("jobPostings") or []):
+        if not isinstance(j, dict) or not (j.get("title") or ""):
+            continue
+        ext = str(j.get("externalPath") or "")
+        url = (base_url.rstrip("/") + ext) if ext and base_url else ext
+        bullets = j.get("bulletFields") or []
+        loc = ""
+        for b in (bullets if isinstance(bullets, list) else []):
+            if isinstance(b, str) and any(c.isalpha() for c in b):
+                loc = b
+                break
+        out.append(_mk_job(j.get("title"), company_fallback, "", loc, "", url))
+    return out
+
+
+def _workday_detail(base_url, tenant, site, job, timeout=20):
+    """Enrich one Workday posting from its CXS detail payload (description,
+    location, posted date) — list responses carry none of them."""
+    ext = ""
+    try:
+        ext = urllib.parse.urlparse(job.get("url") or "").path or ""
+    except Exception:
+        pass
+    if not ext or not site:
+        return job
+    try:
+        data = _fetch_json(f"{base_url.rstrip('/')}/wday/cxs/{urllib.parse.quote(tenant)}/"
+                           f"{urllib.parse.quote(site)}{ext}", timeout=timeout)
+    except Exception:
+        return job
+    info = (data or {}).get("jobPostingInfo") if isinstance(data, dict) else None
+    if not isinstance(info, dict):
+        return job
+    desc = strip_html(info.get("jobDescription") or "")
+    if desc and len(desc) > len(job.get("description") or ""):
+        job = {**job, "description": desc[:12000],
+               "apply_email": find_apply_email(desc) or job.get("apply_email", "")}
+    loc = info.get("location") if isinstance(info.get("location"), dict) else None
+    if loc:
+        loc_txt = loc.get("text") or ", ".join(
+            str(x) for x in (loc.get("country", {}).get("descriptor") if isinstance(loc.get("country"), dict) else "",
+                             loc.get("subregion") or loc.get("region") or "") if x)
+        if loc_txt:
+            job = {**job, "location": loc_txt}
+    if info.get("postedOn"):
+        try:
+            _po = datetime.datetime.strptime(str(info["postedOn"])[:10], "%Y-%m-%d").date()
+            job = {**job, "published_at": _po.isoformat()}
+        except Exception:
+            pass
+    if info.get("jobFamily") or info.get("jobReqId"):
+        pass
+    return job
+
+
 def fetch_career_pages():
     """Watchlist fetcher: Settings career_pages (one URL per line/comma)."""
     try:
@@ -1742,20 +1983,59 @@ def fetch_career_pages():
         if time.time() - started > 90:
             break
         try:
-            ats, tok = _ats_target(u)
+            ats, tok, extra = _ats_target(u)
             jobs = []
+            _company = _company_from_host(u)
             if ats == "greenhouse":
                 try:
                     data = _fetch_json("https://boards-api.greenhouse.io/v1/boards/" +
                                        urllib.parse.quote(tok) + "/jobs?content=true", timeout=20)
-                    jobs = parse_greenhouse_json(data, _company_from_host(u))
+                    jobs = parse_greenhouse_json(data, _company)
                 except Exception as e:
                     last_err = e
             elif ats == "lever":
                 try:
                     data = _fetch_json("https://api.lever.co/v0/postings/" +
                                        urllib.parse.quote(tok) + "?mode=json", timeout=20)
-                    jobs = parse_lever_json(data, _company_from_host(u))
+                    jobs = parse_lever_json(data, _company)
+                except Exception as e:
+                    last_err = e
+            elif ats == "ashby":
+                try:
+                    data = _fetch_json("https://api.ashbyhq.com/posting-api/job-board/" +
+                                       urllib.parse.quote(tok), timeout=20)
+                    jobs = parse_ashby_json(data, _company)
+                except Exception as e:
+                    last_err = e
+            elif ats == "recruitee":
+                try:
+                    data = _fetch_json(f"https://{urllib.parse.quote(tok)}.recruitee.com/api/offers/", timeout=20)
+                    jobs = parse_recruitee_json(data, _company)
+                except Exception as e:
+                    last_err = e
+            elif ats == "smartrecruiters":
+                try:
+                    data = _fetch_json("https://api.smartrecruiters.com/v1/companies/" +
+                                       urllib.parse.quote(tok) + "/postings?limit=100", timeout=20)
+                    jobs = parse_smartrecruiters_json(data, _company)
+                except Exception as e:
+                    last_err = e
+            elif ats == "workday":
+                try:
+                    _site, _host = extra if isinstance(extra, tuple) else ("", "")
+                    _base = f"https://{_host or (urllib.parse.urlparse(u).hostname or '')}"
+                    if _site:
+                        _data = _fetch_json_post(
+                            f"{_base}/wday/cxs/{urllib.parse.quote(tok)}/{urllib.parse.quote(_site)}/jobs",
+                            {"appliedFacets": {}, "limit": 20, "offset": 0, "searchText": ""}, timeout=25)
+                        jobs = parse_workday_list_json(_data, _company, _base)
+                        if jobs:
+                            _prof = current_profile()
+                            _ranked = sorted(jobs, key=lambda j: -hunt_relevance(_prof, j))[:10]
+                            _done = {}
+                            for _j in _ranked:
+                                _done[_j["url"]] = _workday_detail(_base, tok, _site, dict(_j))
+                            jobs = [_done.get(j["url"]) or j for j in jobs]
                 except Exception as e:
                     last_err = e
             if not jobs:
@@ -1988,6 +2268,99 @@ def fetch_reliefweb():
     return ke or jobs
 
 
+# --- SerpApi Google Jobs + Adzuna (optional keys, inert without) ------------
+def _api_keys():
+    try:
+        from . import db as _db
+        if getattr(_db, "_conn", None) is None:
+            return {}
+        return _db.get_settings()
+    except Exception:
+        return {}
+
+
+def parse_serpapi_json(data):
+    out, seen = [], set()
+    for j in ((data or {}).get("jobs_results") or []):
+        if not isinstance(j, dict) or not (j.get("title") or ""):
+            continue
+        url = j.get("share_link") or ""
+        opts = j.get("apply_options") or []
+        if not url and isinstance(opts, list) and opts and isinstance(opts[0], dict):
+            url = opts[0].get("link") or ""
+        if url in seen:
+            continue
+        seen.add(url)
+        desc = strip_html(j.get("description") or "")
+        det = j.get("detect_extensions") or {}
+        out.append({"title": strip_html(j.get("title") or ""),
+                    "company": strip_html(j.get("company_name") or ""),
+                    "description": desc[:12000], "requirements": "",
+                    "location": j.get("location") or "", "arrangement": "",
+                    "salary": "", "url": url, "apply_email": find_apply_email(desc),
+                    "source": "Google Jobs", "published_at": "",
+                    "closing_at": find_deadline(desc)})
+    return out
+
+
+def fetch_serpapi():
+    """Google Jobs via SerpApi (free tier key in Settings). One rotated
+    profile search per scan keeps quota tiny; no key -> no network call."""
+    key = (_api_keys().get("serpapi_key") or "").strip()
+    if not key:
+        return []
+    _prof = current_profile()
+    _tgt = search_target(_prof)
+    _loc = _tgt.get("city") or _tgt.get("country") or "Kenya"
+    terms = _rotate_persistent(hunt_terms(_prof), "serpapi", 1) or ["accountant"]
+    _qs = urllib.parse.urlencode({
+        "engine": "google_jobs", "q": terms[0].replace("-", " ") + " " + _loc,
+        "num": 20, "api_key": key})
+    return parse_serpapi_json(_fetch_json("https://serpapi.com/search.json?" + _qs, timeout=25))
+
+
+def parse_adzuna_json(data):
+    out, seen = [], set()
+    for j in ((data or {}).get("results") or []):
+        if not isinstance(j, dict) or not (j.get("title") or ""):
+            continue
+        url = j.get("redirect_url") or ""
+        if url in seen:
+            continue
+        seen.add(url)
+        comp = j.get("company") if isinstance(j.get("company"), dict) else {}
+        loc = j.get("location") if isinstance(j.get("location"), dict) else {}
+        desc = strip_html(j.get("description") or "")
+        sal = j.get("salary_min")
+        out.append({"title": strip_html(j.get("title") or ""),
+                    "company": strip_html(comp.get("display_name") or ""),
+                    "description": desc[:12000], "requirements": "",
+                    "location": loc.get("display_name") or "", "arrangement": j.get("contract_type") or "",
+                    "salary": str(int(sal)) if isinstance(sal, (int, float)) and sal else "",
+                    "url": url, "apply_email": find_apply_email(desc),
+                    "source": "Adzuna", "published_at": str(j.get("created") or "")[:10],
+                    "closing_at": find_deadline(desc)})
+    return out
+
+
+def fetch_adzuna():
+    """Adzuna jobs API (app id+key in Settings). No credentials -> []."""
+    _s = _api_keys()
+    _aid = (_s.get("adzuna_app_id") or "").strip()
+    _akey = (_s.get("adzuna_app_key") or "").strip()
+    if not _aid or not _akey:
+        return []
+    _prof = current_profile()
+    _tgt = search_target(_prof)
+    _country = "ke" if (_tgt.get("country") or "Kenya").lower().startswith("kenya") else "ke"
+    terms = _rotate_persistent(hunt_terms(_prof), "adzuna", 1) or ["accountant"]
+    _qs = urllib.parse.urlencode({
+        "app_id": _aid, "app_key": _akey, "results_per_page": 50,
+        "what": terms[0].replace("-", " "), "content-type": "application/json"})
+    return parse_adzuna_json(_fetch_json(
+        f"https://api.adzuna.com/v1/api/jobs/{_country}/search/1?" + _qs, timeout=25))
+
+
 FETCHERS = {
     "remotive": fetch_remotive, "remoteok": fetch_remoteok, "arbeitnow": fetch_arbeitnow,
     "myjobmag": fetch_myjobmag, "brightermonday": fetch_brightermonday,
@@ -1995,6 +2368,7 @@ FETCHERS = {
     "jobsinkenya": fetch_jobsinkenya, "careers": fetch_career_pages,
     "corporate_staffing": fetch_corporate_staffing, "ajiraplex": fetch_ajiraplex,
     "fuzu": fetch_fuzu, "linkedin": fetch_linkedin, "reliefweb": fetch_reliefweb,
+    "serpapi": fetch_serpapi, "adzuna": fetch_adzuna,
 }
 
 

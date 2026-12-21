@@ -160,6 +160,7 @@ def init_schema(c):
         try: c.execute(stmt)
         except sqlite3.OperationalError: pass
     _migrate_sources(c)
+    _migrate_career_pages(c)
     _migrate_target_titles(c)
     _migrate_freshness_state(c)
     _migrate_secrets(c)
@@ -234,6 +235,37 @@ def _migrate_freshness_state(c):
         pass
 
 
+# Employer-direct watchlist seeded for fresh installs (banks, telco, brewer,
+# public sector). Users can replace/extend it in Settings — the migration
+# runs once (career_pages_version marker) and never overwrites user edits.
+DEFAULT_CAREER_PAGES = [
+    "https://www.safaricom.co.ke/careers",
+    "https://www.kcbgroup.com/careers",
+    "https://equitygroupholdings.com/careers",
+    "https://www.ncbagroup.com/careers",
+    "https://www.absakenya.co.ke/careers",
+    "https://www.stanbicbank.co.ke/careers",
+    "https://www.co-opbank.co.ke/careers",
+    "https://www.eabl.com/careers",
+    "https://www.publicservice.go.ke/careers",
+    "https://www.kra.go.ke/careers",
+]
+
+
+def _migrate_career_pages(c):
+    try:
+        marker = c.execute("SELECT v FROM settings WHERE k='career_pages_version'").fetchone()
+        if marker and str(marker[0]).strip() == "1":
+            return
+        r = c.execute("SELECT v FROM settings WHERE k='career_pages'").fetchone()
+        if not (r and str(r[0] or "").strip()):
+            c.execute("INSERT OR REPLACE INTO settings(k,v) VALUES('career_pages',?)",
+                      ("\n".join(DEFAULT_CAREER_PAGES),))
+        c.execute("INSERT OR REPLACE INTO settings(k,v) VALUES('career_pages_version','1')")
+    except Exception:
+        pass
+
+
 def _migrate_sources(c):
     """Upgrade an existing install's old default source list to include the
     newer Kenyan boards without overwriting a genuinely customised list."""
@@ -270,6 +302,13 @@ def _migrate_sources(c):
             if "reliefweb" not in cur:
                 cur.append("reliefweb")
             version = 4
+        if version < 5 and any(x in cur for x in ("myjobmag", "brightermonday", "careerpoint")):
+            # Key-gated search APIs (SerpApi Google Jobs, Adzuna): inert
+            # without keys in Settings, active the moment keys are added.
+            for extra in ("serpapi", "adzuna"):
+                if extra not in cur:
+                    cur.append(extra)
+            version = 5
         if version:
             c.execute("INSERT OR REPLACE INTO settings(k,v) VALUES('sources_version',?)", (str(version),))
         seen = []
@@ -301,8 +340,11 @@ def execute(sql, args=()):
 # settings -----------------------------------------------------------------
 DEFAULT_SETTINGS = {
     "agent_enabled": "false", "agent_interval": "300", "automation_mode": "hybrid",
-    "match_threshold": "70", "sources": "remotive,remoteok,arbeitnow,myjobmag,brightermonday,jobwebkenya,careerpoint,jobsinkenya,careers,corporate_staffing,ajiraplex,fuzu,linkedin,reliefweb",
-    "career_pages": "", "report_email": "", "daily_report_time": "18:00",
+    "match_threshold": "70", "sources": "remotive,remoteok,arbeitnow,myjobmag,brightermonday,jobwebkenya,careerpoint,jobsinkenya,careers,corporate_staffing,ajiraplex,fuzu,linkedin,reliefweb,serpapi,adzuna",
+    "career_pages": "\n".join(DEFAULT_CAREER_PAGES),
+    "serpapi_key": "", "adzuna_app_id": "", "adzuna_app_key": "",
+    "form_autosubmit_enabled": "false", "form_daily_cap": "3",
+    "report_email": "", "daily_report_time": "18:00",
     "last_report_date": "", "last_cloud_report_at": "", "cloud_report_enabled": "true",
     "smtp_host": "", "smtp_port": "587", "smtp_user": "", "smtp_pass": "", "smtp_from": "",
     "smtp_tls": "true", "imap_host": "", "imap_port": "993", "imap_user": "", "imap_pass": "",

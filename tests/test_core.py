@@ -1596,6 +1596,69 @@ assert not _disc._job_is_fresh({"published_at": _tday.isoformat(),
                                 "closing_at": (_tday - _dtmod.timedelta(days=1)).isoformat()})
 assert _disc._job_is_fresh({"published_at": ""})  # undated kept; no guessed dates
 
+# Two-lane source cadence: fast email-rich boards always due; slow lane alternates.
+_disc._hunt_state_set("due:careerpoint", 7)
+assert _agent_mod._source_due("careerpoint") is True
+_disc._hunt_state_set("due:remoteok", 1)
+assert _agent_mod._source_due("remoteok") is True   # tick 2 -> due
+_disc._hunt_state_set("due:remoteok", 2)
+assert _agent_mod._source_due("remoteok") is False  # tick 3 -> slow lane rests
+
+# ATS parsers (Ashby / Recruitee / SmartRecruiters / Workday list)
+_ash = _disc.parse_ashby_json({"jobs": [{"title": "Accountant", "companyName": "AshCo",
+    "descriptionHtml": "<p>Send CV to jobs@ashco.com</p>", "locationName": "Nairobi",
+    "applyUrl": "https://jobs.ashbyhq.com/ashco/1", "publishedAt": "2026-12-01T00:00:00Z"}]}, "AshCo")
+assert _ash and _ash[0]["title"] == "Accountant" and _ash[0]["apply_email"] == "jobs@ashco.com", _ash
+_rec = _disc.parse_recruitee_json({"offers": [{"title": "Finance Officer", "company": "RecCo",
+    "description": "<p>Excel role</p>", "location": {"city": "Nairobi", "country": "Kenya"},
+    "careers_url": "https://recco.recruitee.com/o/1", "created_at": "2026-12-02"}]}, "RecCo")
+assert _rec and _rec[0]["location"] == "Nairobi, Kenya" and _rec[0]["url"].endswith("/o/1"), _rec
+_sr = _disc.parse_smartrecruiters_json({"content": [{"name": "Treasury Analyst",
+    "company": {"name": "SrCo"}, "location": {"fullLocation": "Nairobi, Kenya"},
+    "applyUrl": "https://jobs.smartrecruiters.com/SrCo/1",
+    "jobAd": {"sections": {"description": {"content": "<p>Reconciliations and Excel.</p>"}}}}]}, "SrCo")
+assert _sr and _sr[0]["company"] == "SrCo" and "Reconciliations" in _sr[0]["description"], _sr
+_wd = _disc.parse_workday_list_json({"jobPostings": [{"title": "Accounts Assistant",
+    "externalPath": "/job/Nairobi/Accounts-Assistant_R-1",
+    "bulletFields": ["Nairobi, Kenya", "Full time"]}]}, "WdCo", "https://wdco.wd1.myworkdayjobs.com")
+assert _wd and _wd[0]["location"] == "Nairobi, Kenya" and _wd[0]["url"].endswith("Accounts-Assistant_R-1"), _wd
+assert _disc._ats_target("https://jobs.ashbyhq.com/acme")[0] == "ashby"
+assert _disc._ats_target("https://acme.recruitee.com/careers")[0] == "recruitee"
+assert _disc._ats_target("https://jobs.smartrecruiters.com/Acme")[0] == "smartrecruiters"
+_wdt = _disc._ats_target("https://acme.wd1.myworkdayjobs.com/en-US/Careers/jobs")
+assert _wdt[0] == "workday" and _wdt[2][0] == "Careers", _wdt
+
+# Key-gated search parsers (inert fetchers return [] without keys — no network)
+_sp = _disc.parse_serpapi_json({"jobs_results": [{"title": "Accountant", "company_name": "SpCo",
+    "description": "Nairobi", "location": "Nairobi", "share_link": "https://example.com/sp1"}]})
+assert _sp and _sp[0]["source"] == "Google Jobs" and _sp[0]["url"] == "https://example.com/sp1", _sp
+_az = _disc.parse_adzuna_json({"results": [{"title": "Finance Officer",
+    "company": {"display_name": "AzCo"}, "description": "Excel", "location": {"display_name": "Nairobi"},
+    "redirect_url": "https://example.com/az1", "created": "2026-12-03T00:00:00Z"}]})
+assert _az and _az[0]["company"] == "AzCo" and _az[0]["published_at"] == "2026-12-03", _az
+assert _disc.fetch_serpapi() == [] and _disc.fetch_adzuna() == []  # no keys in test settings
+
+# Reply-driven learning boosts hunt relevance for employers who replied
+_agent_mod._note_reply_employer("ReplyBoostCo")
+assert _disc.hunt_relevance({}, {"title": "Zzzzz Role", "company": "ReplyBoostCo",
+                                 "description": "", "category": ""}) >= 5
+
+# Guarded form-submit helpers: required-field safety (pure, no browser)
+from jobpilot import formsubmit as _fs
+assert _fs.enabled({"form_autosubmit_enabled": "true"}) is True
+assert _fs.enabled({}) is False and _fs.daily_cap({}) == 3
+_prof_fs = {"full_name": "Jane Doe", "email": "jane@example.com", "phone": "0700000000"}
+_fields_fs = [
+    {"required": True, "type": "email", "name": "email", "label": "Email", "value": "", "tag": "input"},
+    {"required": True, "type": "select", "name": "country", "label": "Country", "value": "", "tag": "select"},
+    {"required": True, "type": "text", "name": "salary", "label": "Expected salary", "value": "", "tag": "input"},
+    {"required": False, "type": "text", "name": "notes", "label": "Notes", "value": "", "tag": "input"},
+]
+_bad_fs = _fs.required_unmapped(_fields_fs, _prof_fs, {})
+assert "Country" in _bad_fs and "Expected salary" in _bad_fs and "Email" not in _bad_fs, _bad_fs
+_ok_fs, _why_fs, _shot_fs = _fs.attempt({}, _prof_fs, {}, {"form_autosubmit_enabled": "false"})
+assert not _ok_fs and "disabled" in _why_fs, (_ok_fs, _why_fs)
+
 # Source migration adds the new email-rich local boards to existing installs.
 import sqlite3 as _sqlite3
 _mc = _sqlite3.connect(":memory:")
@@ -1604,8 +1667,18 @@ _mc.execute("INSERT INTO settings(k,v) VALUES('sources','myjobmag,brightermonday
 db._migrate_sources(_mc)
 _msrc = _mc.execute("SELECT v FROM settings WHERE k='sources'").fetchone()[0]
 assert all(x in _msrc.split(",") for x in ("careerpoint", "jobsinkenya", "corporate_staffing",
-                                             "ajiraplex", "fuzu", "linkedin", "reliefweb")), _msrc
-assert _mc.execute("SELECT v FROM settings WHERE k='sources_version'").fetchone()[0] == "4"
+                                             "ajiraplex", "fuzu", "linkedin", "reliefweb",
+                                             "serpapi", "adzuna")), _msrc
+assert _mc.execute("SELECT v FROM settings WHERE k='sources_version'").fetchone()[0] == "5"
+# Seeded employer watchlist: fills an empty career_pages once, never overwrites user edits
+_mc.execute("CREATE TABLE IF NOT EXISTS settings2(k TEXT PRIMARY KEY, v TEXT)")
+_cp = _mc.execute("SELECT v FROM settings WHERE k='career_pages'").fetchone()
+db._migrate_career_pages(_mc)
+_cp2 = _mc.execute("SELECT v FROM settings WHERE k='career_pages'").fetchone()[0]
+assert "safaricom.co.ke/careers" in _cp2 and "kcbgroup.com/careers" in _cp2, _cp2
+_mc.execute("UPDATE settings SET v='https://custom.example/careers' WHERE k='career_pages'")
+db._migrate_career_pages(_mc)
+assert _mc.execute("SELECT v FROM settings WHERE k='career_pages'").fetchone()[0] == "https://custom.example/careers"
 _mc.close()
 
 # Stored employer emails survive detail pages that omit/fail the email, and
@@ -2038,6 +2111,7 @@ _skip_calls.clear()
 _skip_calls.update({"global": 0, "local": 0})
 _agent_mod.discovery.FETCHERS["remotive"] = lambda: (_skip_calls.__setitem__("global", _skip_calls["global"] + 1) or [])
 _agent_mod.discovery.FETCHERS["myjobmag"] = lambda: (_skip_calls.__setitem__("local", _skip_calls["local"] + 1) or [])
+_disc._hunt_state_set("due:remotive", 1)  # slow lane: next tick (2) is due
 try:
     _intl_scan = _agent_mod.AGENT.scan_once("test-intl-source-skip")
 finally:

@@ -1096,6 +1096,7 @@ async function loadSettings(){
   });
   const nc = document.querySelector('[name="notifications"]'); if(nc) nc.checked = s.notifications !== "false";
   const acs = document.querySelector('[name="auto_cloud_sync"]'); if(acs) acs.checked = s.auto_cloud_sync !== "false";
+  const fas = document.querySelector('[name="form_autosubmit_enabled"]'); if(fas) fas.checked = s.form_autosubmit_enabled === "true";
   const cs = $("#cloudStatus");
   if(cs){ const d = state.dash||{}; if(d.cloud_ready){ cs.className="pill green"; cs.textContent="Cloud-ready (Docker)"; }
     else { cs.className="pill grey"; cs.textContent="Local only — Dockerfile included"; } }
@@ -1270,11 +1271,12 @@ async function uploadAvatarFile(file){
 }
 async function saveSettingsForm(form){
   const fd = new FormData(form); const body = {};
-  for(const [k,v] of fd.entries()){ if(v!=="" || ["smtp_host","imap_host","ai_base_url","cloud_url","update_manifest_url","update_local_installer","tesseract_cmd","form_browser_path","career_pages","email_signature"].includes(k)) body[k]=v; }
+  for(const [k,v] of fd.entries()){ if(v!=="" || ["smtp_host","imap_host","ai_base_url","cloud_url","update_manifest_url","update_local_installer","tesseract_cmd","form_browser_path","career_pages","email_signature","serpapi_key","adzuna_app_id","adzuna_app_key"].includes(k)) body[k]=v; }
   form.querySelectorAll('input[name^="agent_ai_"]').forEach(c=>{ body[c.name] = c.checked ? "true" : "false"; });
   if(form.dataset.group === "AI agents") body.ai_models_pool = JSON.stringify(collectAiPool());
   const nc = form.querySelector('[name="notifications"]'); if(nc) body.notifications = nc.checked ? "true" : "false";
   const acs = form.querySelector('[name="auto_cloud_sync"]'); if(acs) body.auto_cloud_sync = acs.checked ? "true" : "false";
+  const fas = form.querySelector('[name="form_autosubmit_enabled"]'); if(fas) body.form_autosubmit_enabled = fas.checked ? "true" : "false";
   const btn = form.querySelector('button[type="submit"]');
   const old = btn ? btn.innerHTML : "";
   if(btn){ btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Saving…'; }

@@ -119,6 +119,14 @@ jobs:
       - name: Install document parsers + encryption
         run: pip install --no-cache-dir pymupdf python-docx cryptography
 
+      # Guarded cloud form-submit is OFF unless both the repo variable below
+      # and the in-app Settings toggle are on; only then pay the browser cost.
+      - name: Install Playwright Chromium (form auto-submit only)
+        if: ${{ vars.JOBPILOT_FORM_SUBMIT == 'true' }}
+        run: |
+          pip install --no-cache-dir playwright
+          python -m playwright install --with-deps chromium
+
       - name: Restore cloud data (encrypted bundle from cloud-data branch)
         run: python tools/cloud_data.py pull --data data
 

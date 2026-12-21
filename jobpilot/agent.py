@@ -27,7 +27,7 @@ def _cloud_mode():
     auto-approve + send with no human queue, and a daily report is due."""
     return os.environ.get("JOBPILOT_CLOUD", "").strip().lower() in ("1", "true", "yes")
 
-from . import cleanup, db, discovery, generator, llm, mailer, notify, places
+from . import cleanup, db, discovery, formsubmit, generator, llm, mailer, notify, places
 from .matching import (KNOWN_SKILLS, _required_years, _skill_present, _years,
                        profile_covers_skill, score_job)
 
@@ -75,20 +75,35 @@ def _parse_utc(value):
         return None
 
 
+# Two-lane cadence: email-rich fast-lane boards run EVERY scan (new ads
+# roll off their latest-N windows quickly); slow-lane sources run every
+# second due scan so the shared detail-enrichment budget stays focused.
+_FAST_SOURCES = {"careerpoint", "corporate_staffing", "jobsinkenya", "myjobmag"}
+_SLOW_SOURCES = {"remotive", "remoteok", "arbeitnow", "linkedin", "reliefweb", "serpapi", "adzuna"}
+
+
 def _source_due(name):
     """Low-yield/blocked sources run less often, so every scan spends its
     fetch budget on boards actually producing fresh work. State lives in the
     encrypted DB and is shared by desktop + cloud."""
     try:
+        # Per-source tick counter: incremented on every _source_due call so
+        # lane cadence works for fetchers that never bump runs:<name>.
+        _tick_no = int(discovery._hunt_state_get("due:" + name, 0) or 0) + 1
+        discovery._hunt_state_set("due:" + name, _tick_no)
         health = discovery._hunt_state_get("health", {}) or {}
         h = health.get(name) or {}
         run = int(discovery._hunt_state_get("runs:" + name, 0) or 0) + 1
         failures = int(h.get("failures") or 0)
         if failures >= 3:
-            return run % 4 == 0
+            return _tick_no % 4 == 0
+        if name in _FAST_SOURCES:
+            return True  # fast lane: every scan, regardless of last yield
+        if name in _SLOW_SOURCES:
+            return _tick_no % 2 == 0
         if int(h.get("runs") or 0) >= 3 and not int(h.get("last_new") or 0) \
                 and int(h.get("last_fetched") or 0) >= 20:
-            return run % 3 == 0
+            return _tick_no % 3 == 0
     except Exception:
         pass
     return True
@@ -188,6 +203,24 @@ def _profile_fingerprint(profile):
                      "home_country", "apply_scope", "restrict_city", "match_threshold"))
     import hashlib
     return hashlib.sha256(blob.encode("utf-8", "ignore")).hexdigest()[:16]
+
+
+def _note_reply_employer(company):
+    """Reply-driven learning: remember employers who actually replied /
+    interviewed so hunting relevance (and future detail enrichment)
+    favours companies where this candidate gets traction."""
+    company = (company or "").strip()
+    if not company:
+        return
+    try:
+        cur = discovery._hunt_state_get("reply_employers", []) or []
+        if not isinstance(cur, list):
+            cur = []
+        if company.lower() not in {str(x).strip().lower() for x in cur}:
+            cur.append(company)
+            discovery._hunt_state_set("reply_employers", cur[-50:])
+    except Exception:
+        pass
 
 
 def _ai_review_ok(settings, profile, job, res):
@@ -986,8 +1019,9 @@ class Agent:
                                     pass  # time budget hit: remaining listings stay no-email this scan
                             finally:
                                 _pool.shutdown(wait=False, cancel_futures=True)
+                    _form_on = formsubmit.enabled(settings)
                     for _bidx, j in enumerate(batch):
-                        if _cloud_mode():
+                        if _cloud_mode() and not _form_on:
                             _em = _usable_board_email((j.get("apply_email") or "").strip())
                             if not _em:
                                 self._pipe_inc("cloud_skipped_no_email")
@@ -1168,13 +1202,17 @@ class Agent:
                 # employer email first; no email -> skip entirely (no handoff).
                 # A board service address stored from the listing excerpt is
                 # NOT the employer's listed email — treat it as missing.
+                _form_on = formsubmit.enabled(settings)
                 if not _usable_board_email((job.get("apply_email") or "").strip()):
                     _em, _closing, _quote = _enrich_job_listing(job)
-                    if not _em:
+                    if not _em and not _form_on:
                         self._pipe_inc("cloud_skipped_no_email")
                         _mark_fresh_state(job_id, "no_email", "no employer-listed email on posting", 72)
                         return res
-                    job = {**job, "apply_email": _em}
+                    if _em:
+                        job = {**job, "apply_email": _em}
+                    # else: form channel (opt-in) — prepare creates a manual
+                    # handoff and the guarded form attempt happens below.
                 _jr = db.row("SELECT closing_at FROM jobs WHERE id=?", (job_id,)) or {}
                 _cl = (_jr.get("closing_at") or "")[:10]
                 if _cl and _cl < datetime.now(timezone.utc).date().isoformat():
@@ -1207,6 +1245,45 @@ class Agent:
                 db.log_activity("apply",
                                 f"{'Auto-approved + queued to send' if _auto_ok else ('Prepared for review — auto-approval withheld by checklist' if auto_approve else 'Auto-prepared')}: {job.get('title','')} at {job.get('company','')}",
                                 f"Score {res['score']} ({res['band']}) · mode {mode} · {app.get('status')}")
+                if cloud and app.get("method") == "manual" and formsubmit.enabled(settings):
+                    # Guarded cloud form channel (opt-in settings): the strict
+                    # gate above already passed; formsubmit re-checks enabled
+                    # + daily cap + blockers + required fields before clicking.
+                    try:
+                        _cv_doc = (db.row("SELECT storage_path FROM documents WHERE category='CV / Resume' "
+                                          "ORDER BY created_at DESC LIMIT 1")
+                                   or db.row("SELECT storage_path FROM documents ORDER BY created_at DESC LIMIT 1") or {})
+                        _cv_path = ""
+                        try:
+                            _p = db.resolve_document_path(_cv_doc) if _cv_doc else None
+                            _cv_path = str(_p) if _p else ""
+                        except Exception:
+                            _cv_path = ""
+                        _fok, _fwhy, _shot = formsubmit.attempt(
+                            job, db.get_profile(), app, settings, cv_path=_cv_path)
+                    except Exception as _fe:
+                        _fok, _fwhy, _shot = False, f"form-fill error: {type(_fe).__name__}: {str(_fe)[:160]}", ""
+                    if _fok:
+                        _ts = db.now_iso()
+                        db.execute("""UPDATE applications SET status='Submitted', submitted_at=?,
+                                      updated_at=?, provider_ref=? WHERE id=?""",
+                                   (_ts, _ts, f"cloud-form:{Path(_shot).name}" if _shot else "cloud-form", app["id"]))
+                        db.execute("UPDATE handoffs SET status='closed', remaining=? WHERE application_id=?",
+                                   (f"Submitted via guarded cloud form-fill ({_fwhy})"
+                                    + (f" · evidence screenshot: {_shot}" if _shot else ""), app["id"]))
+                        db.add_event(app["id"], "Submitted via cloud form-fill",
+                                     f"{_fwhy}" + (f" · screenshot: {_shot}" if _shot else ""))
+                        db.log_activity("apply",
+                                        f"Cloud form-fill submitted: {job.get('title','')} at {job.get('company','')}",
+                                        _fwhy + (f" · {_shot}" if _shot else ""))
+                        res["_form_submitted"] = True
+                    else:
+                        db.add_event(app["id"], "Cloud form-fill not submitted",
+                                     str(_fwhy)[:400] + (f" · screenshot: {_shot}" if _shot else "")
+                                     + " — handoff remains for manual completion.")
+                        db.log_activity("apply",
+                                        f"Cloud form-fill skipped: {job.get('title','')} at {job.get('company','')}",
+                                        str(_fwhy)[:300])
         elif cloud:
             self._pipe_inc("cloud_skipped_below")  # below eligible/threshold: skipped unattended, never queued for a human
             _mark_fresh_state(job_id, "reviewed", "below unattended threshold", 24)
@@ -1297,6 +1374,10 @@ class Agent:
             if cat in ("Interview", "Offer", "Assessment"):
                 db.log_activity("inbox", f"{cat} detected", m["subject"])
                 notify.push("inbox", f"{cat} detected", m["subject"], "inbox")
+                if app_id:
+                    _jr = db.row("SELECT j.company FROM applications a JOIN jobs j "
+                                 "ON j.id=a.job_id WHERE a.id=?", (app_id,)) or {}
+                    _note_reply_employer(_jr.get("company") or "")
             if app_id and cat not in ("Other",):
                 db.execute("UPDATE applications SET status=?,updated_at=? WHERE id=?",
                            ({"Interview":"Interview","Assessment":"Assessment requested","Offer":"Offer received",

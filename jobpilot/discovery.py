@@ -1270,18 +1270,33 @@ def fetch_careerpoint():
     WordPress REST search slices per run — searching reaches targeted ads
     that have already rolled off the latest-60 window between slow runs."""
     seen, last_err = {}, None
-    urls = [CAREERPOINT_API]
+    # Per-term published-date watermark (WP REST `after=`): search slices
+    # only re-download postings newer than the last slice saw, instead of
+    # re-fetching the same 30 every run. A full page advances the watermark
+    # only to its OLDEST item so truncated slices never skip unseen ads.
+    requests = [(CAREERPOINT_API, None)]
     for term in (_rotate_persistent(hunt_terms(current_profile()), "careerpoint", 2) or []):
-        urls.append("https://www.careerpointkenya.co.ke/wp-json/wp/v2/posts?per_page=30"
-                    "&_fields=id,link,title,date,content,excerpt&search="
-                    + urllib.parse.quote(term.replace("-", " ")))
-    for u in urls:
+        _wm_key = "wm:careerpoint:" + term
+        _wm = _hunt_state_get(_wm_key, "") or ""
+        _u = ("https://www.careerpointkenya.co.ke/wp-json/wp/v2/posts?per_page=30"
+              "&_fields=id,link,title,date,content,excerpt&search="
+              + urllib.parse.quote(term.replace("-", " ")))
+        if re.fullmatch(r"20\d\d-\d\d-\d\d", _wm or ""):
+            _u += "&after=" + urllib.parse.quote(_wm + "T00:00:00")
+        requests.append((_u, _wm_key))
+    for u, _wm_key in requests:
         try:
-            for j in parse_careerpoint_json(_fetch_json(u, timeout=25)):
-                if j.get("url"):
-                    seen[j["url"]] = j
+            got = parse_careerpoint_json(_fetch_json(u, timeout=25))
         except Exception as e:
             last_err = e
+            continue
+        if _wm_key and got:
+            _dates = sorted(j.get("published_at") or "" for j in got if j.get("published_at"))
+            if _dates:
+                _hunt_state_set(_wm_key, _dates[0] if len(got) >= 30 else _dates[-1])
+        for j in got:
+            if j.get("url"):
+                seen[j["url"]] = j
     if seen:
         return list(seen.values())
     try:
@@ -1302,7 +1317,23 @@ def parse_jobsinkenya_feed(xml_text):
 
 
 def fetch_jobsinkenya():
-    return parse_jobsinkenya_feed(_fetch_html_browser(JOBSINKENYA_FEED, timeout=20))
+    """Latest feed plus one rotated WordPress search feed slice (targeted
+    ads that rolled off the latest-N feed window between runs)."""
+    seen, last_err = {}, None
+    urls = [JOBSINKENYA_FEED]
+    for term in (_rotate_persistent(hunt_terms(current_profile()), "jobsinkenya-search", 1) or []):
+        urls.append("https://www.jobsinkenya.co.ke/?s="
+                    + urllib.parse.quote(term.replace("-", " ")) + "&feed=rss2")
+    for u in urls:
+        try:
+            for j in parse_jobsinkenya_feed(_fetch_html_browser(u, timeout=20)):
+                if j.get("url"):
+                    seen[j["url"]] = j
+        except Exception as e:
+            last_err = e
+    if not seen and last_err is not None:
+        raise last_err
+    return list(seen.values())
 
 
 # --- JobWebKenya -------------------------------------------------------------
@@ -1357,8 +1388,18 @@ def parse_jobwebkenya(html_text):
 
 
 def fetch_jobwebkenya():
+    # ONE request per scan (robots Crawl-delay: 60): every third scan spends
+    # that single request on a rotated profile search feed instead of the
+    # latest feed, reaching targeted ads outside the latest-N window.
+    _run_no = _hunt_run_no("jobwebkenya")
+    _url = JOBWEBKENYA_FEED
+    if _run_no % 3 == 0:
+        _terms = _rotate_persistent(hunt_terms(current_profile()), "jobwebkenya-search", 1) or []
+        if _terms:
+            _url = ("https://jobwebkenya.com/?s="
+                    + urllib.parse.quote(_terms[0].replace("-", " ")) + "&feed=rss2")
     try:
-        jobs = parse_feed_jobs(_fetch_html_browser(JOBWEBKENYA_FEED, timeout=20),
+        jobs = parse_feed_jobs(_fetch_html_browser(_url, timeout=20),
                                "JobWebKenya", default_location="Kenya")
         if jobs:
             return jobs

@@ -423,6 +423,20 @@ def update_profile(patch):
         execute(f"UPDATE profile SET {','.join(cols)},updated_at=? WHERE id=1", args)
     return get_profile()
 
+def get_cv_text(limit=12000):
+    """Extracted text of the newest CV/resume in Career Vault ('' if none).
+    Matching uses it as evidence — a CV in the vault shouldn't be invisible
+    to skills/years scoring just because profile fields weren't re-filled."""
+    try:
+        r = row("SELECT extracted_text FROM documents WHERE category='CV / Resume' "
+                "ORDER BY created_at DESC LIMIT 1")
+        if not r:
+            r = row("SELECT extracted_text FROM documents ORDER BY created_at DESC LIMIT 1")
+        return ((r or {}).get("extracted_text") or "")[:limit]
+    except Exception:
+        return ""
+
+
 # activity -----------------------------------------------------------------
 def log_activity(kind, title, detail=""):
     execute("INSERT INTO activity(id,kind,title,detail,created_at) VALUES(?,?,?,?,?)",

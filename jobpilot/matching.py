@@ -70,7 +70,7 @@ def profile_covers_skill(skill, profile):
     """True when the candidate's profile demonstrably has `skill` — exact
     (word-boundary) or via an employer-side synonym in skills/summary/CV text."""
     text = " ".join(str((profile or {}).get(k) or "") for k in (
-        "skills", "summary", "experience", "education", "certifications"))
+        "skills", "summary", "experience", "education", "certifications", "cv_text"))
     if _skill_present(skill, text):
         return True
     for syn in SKILL_SYNONYMS.get((skill or "").strip().lower(), ()):
@@ -478,7 +478,7 @@ def score_job(profile, job):
     skills_pts = min(25, skills_pts)
 
     # Experience (20)
-    need_y = _required_years(job_text); have_y = _years(profile.get("experience","") + " " + profile.get("summary",""))
+    need_y = _required_years(job_text); have_y = _years(profile.get("experience","") + " " + profile.get("summary","") + " " + (profile.get("cv_text") or ""))
     try: _maxy = int(re.sub(r"[^0-9]", "", profile.get("max_years_exp", "") or "") or 0) or None
     except Exception: _maxy = None
     if _maxy and need_y is not None and need_y > _maxy + 2:

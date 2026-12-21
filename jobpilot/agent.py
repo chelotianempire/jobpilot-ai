@@ -45,7 +45,8 @@ def _cloud_requirements_met(job, res, profile):
         reasons.append("senior-level title")
     text = ((job.get("title") or "") + " " + (job.get("description") or "") + " " + (job.get("requirements") or "")).lower()
     need = _required_years(text)
-    have = _years((profile.get("experience", "") or "") + " " + (profile.get("summary", "") or "")) or 0
+    have = _years((profile.get("experience", "") or "") + " " + (profile.get("summary", "") or "")
+                  + " " + (profile.get("cv_text") or "")) or 0
     try:
         _maxy = int(_re.sub(r"[^0-9]", "", str(profile.get("max_years_exp", "") or "")) or 0) or None
     except Exception:
@@ -256,7 +257,7 @@ def regenerate_application(app_id, style="standard"):
     job = db.row("SELECT * FROM jobs WHERE id=?", (app["job_id"],))
     if not job: return None, "job not found"
     if (job.get("status") or "") == "discarded": return None, "job was discarded — restore it first"
-    settings = db.get_settings(); profile = db.get_profile()
+    settings = db.get_settings(); profile = db.get_profile(); profile["cv_text"] = db.get_cv_text()
     att_bytes, att_names = _cv_attachments()
     try: atts = json.loads(app.get("attachments") or "[]")
     except Exception: atts = []
@@ -477,7 +478,7 @@ class Agent:
         the strict unattended gate and, when it passes, marked Prepared and
         queued to send immediately. This is how manual handoffs already in the
         account become real cloud sends instead of blocking forever."""
-        settings = db.get_settings(); profile = db.get_profile()
+        settings = db.get_settings(); profile = db.get_profile(); profile["cv_text"] = db.get_cv_text()
         converted = expired = still = blocked = queued = closed_no_email = 0
         threshold = int(settings.get("match_threshold") or profile.get("match_threshold") or 70)
         apps = db.rows("""SELECT a.id, a.job_id FROM applications a
@@ -660,7 +661,7 @@ class Agent:
             return self._correct_failed_sends_locked(limit=limit)
 
     def _correct_failed_sends_locked(self, limit=50):
-        settings = db.get_settings(); profile = db.get_profile()
+        settings = db.get_settings(); profile = db.get_profile(); profile["cv_text"] = db.get_cv_text()
         att_bytes, att_names = _cv_attachments()
         rows = db.rows("""SELECT * FROM applications a
                           WHERE a.method='email' AND a.status='Submitted' AND a.origin='cloud'
@@ -810,7 +811,7 @@ class Agent:
         job_q = queue.Queue()
         try:
             if places.cache_stale(): places.refresh_async()
-            settings = db.get_settings(); profile = db.get_profile()
+            settings = db.get_settings(); profile = db.get_profile(); profile["cv_text"] = db.get_cv_text()
             if _cloud_mode():
                 _email_missing = mailer.smtp_missing(settings)
                 if _email_missing:
@@ -879,10 +880,14 @@ class Agent:
                         job_q.task_done()
             workers = [threading.Thread(target=worker, daemon=True, name=f"convert-{i}") for i in range(2)]
             for w in workers: w.start()
+            # Global detail-enrichment deadline for this scan: producers run
+            # in parallel, so per-source budgets must share one wall clock
+            # (the GitHub Actions job timeout is 20 minutes end-to-end).
+            self._enrich_deadline = time.time() + 540
             # --- producers: one fetch thread per source, streaming into the bucket ---
             def produce(name):
                 _key = name.strip().lower()
-                _fetched = _emails = _new = 0
+                _fetched = _emails = _new = _raw_fetched = 0
                 try:
                     fn = discovery.FETCHERS.get(_key)
                     if not fn: return
@@ -891,6 +896,7 @@ class Agent:
                         return
                     _limit = 300
                     batch = [j for j in fn()[:_limit] if (j.get("title") or "").strip()]
+                    _raw_fetched = len(batch)  # honest health counts (pre-filter)
                     # Freshness: drop stale postings unless a stated deadline
                     # is still open (undated listings are kept).
                     _fresh = []
@@ -920,6 +926,7 @@ class Agent:
                             _fresh2.append(j)
                     batch = _fresh2
                     _fetched = len(batch)
+                    _enriched_idx = set()
                     if _cloud_mode() and batch:
                         # Cloud runs exist to SEND applications: pull ONLY
                         # listings with a usable LISTED application email.
@@ -941,6 +948,9 @@ class Agent:
                                 continue
                             if discovery.hunt_target(profile, j):
                                 _need.append(idx)
+                        _enrich_remain = getattr(self, "_enrich_deadline", 0) - time.time()
+                        if _need and _enrich_remain < 30:
+                            _need = []  # scan-wide enrichment budget spent
                         if _need:
                             _need.sort(key=lambda i: (-discovery.hunt_relevance(profile, batch[i]),
                                                       -(1 if batch[i].get("published_at") else 0)))
@@ -954,13 +964,15 @@ class Agent:
                             try:
                                 _futs = {_pool.submit(_one, i): i for i in _need}
                                 try:
-                                    for _fut in as_completed(_futs, timeout=150):
+                                    _budget = max(30, min(150, int(_enrich_remain)))
+                                    for _fut in as_completed(_futs, timeout=_budget):
                                         try:
                                             idx, (_em2, _cl, _q, _txt, _fetched_d) = _fut.result()
                                         except Exception:
                                             continue
                                         if idx < 0 or idx >= len(batch):
                                             continue
+                                        _enriched_idx.add(idx)
                                         _em2 = _usable_board_email((_em2 or "").strip())
                                         if _em2:
                                             batch[idx]["apply_email"] = _em2
@@ -974,11 +986,25 @@ class Agent:
                                     pass  # time budget hit: remaining listings stay no-email this scan
                             finally:
                                 _pool.shutdown(wait=False, cancel_futures=True)
-                    for j in batch:
+                    for _bidx, j in enumerate(batch):
                         if _cloud_mode():
                             _em = _usable_board_email((j.get("apply_email") or "").strip())
                             if not _em:
                                 self._pipe_inc("cloud_skipped_no_email")
+                                if _bidx in _enriched_idx:
+                                    # Persist detail-checked no-email listings (with
+                                    # the enriched description) under a 72h cooldown
+                                    # instead of dropping them pre-database and
+                                    # re-enriching the same posting every run.
+                                    try:
+                                        _jid2, _isnew2 = db.upsert_job(j)
+                                        _row2 = db.row("SELECT apply_email FROM jobs WHERE id=?", (_jid2,)) or {}
+                                        if not _usable_board_email((_row2.get("apply_email") or "").strip()):
+                                            _mark_fresh_state(_jid2, "no_email",
+                                                              "detail page lists no employer email", 72)
+                                        if _isnew2: _new += 1
+                                    except Exception:
+                                        pass
                                 continue
                             j = {**j, "apply_email": _em}
                             _emails += 1
@@ -999,9 +1025,9 @@ class Agent:
                             pass
                         with self._pipe_lock: self.pipeline["in_bucket"] += 1
                         job_q.put((jid, is_new))
-                    discovery.record_source_health(_key, fetched=_fetched, emails=_emails, new=_new)
+                    discovery.record_source_health(_key, fetched=_raw_fetched, emails=_emails, new=_new)
                 except Exception as e:
-                    discovery.record_source_health(_key, fetched=_fetched, emails=_emails, new=_new,
+                    discovery.record_source_health(_key, fetched=_raw_fetched, emails=_emails, new=_new,
                                                    error=f"{type(e).__name__}: {e}")
                     with self._pipe_lock: self.pipeline["errors"].append(f"{name}: {type(e).__name__}: {e}")
             producers = [threading.Thread(target=produce, args=(n,), daemon=True, name=f"fetch-{n}") for n in names]
@@ -2088,6 +2114,22 @@ def build_report(since_iso="", cloud_only=None):
             lines.append(f"  - {r.get('title','')} at {r.get('company','')}: {r.get('detail','')}")
         lines.append("")
     lines.append("Employer replies by category: " + (", ".join(f"{r['category']}={r['c']}" for r in replies) or "none"))
+    # Per-source funnel (raw fetched -> with-email -> new) from hunt health,
+    # so a dead/quiet source is visible in the daily report, not just totals.
+    try:
+        _health = discovery._hunt_state_get("health", {}) or {}
+        if isinstance(_health, dict) and _health:
+            lines.append("")
+            lines.append("Source funnel (last run per source):")
+            for _sname in sorted(_health):
+                _h = _health.get(_sname) or {}
+                if not isinstance(_h, dict):
+                    continue
+                lines.append(f"  - {_sname}: fetched={_h.get('last_fetched', 0)} "
+                             f"with-email={_h.get('last_with_email', 0)} new={_h.get('last_new', 0)}"
+                             + (f" error={_h.get('last_error')}" if _h.get("last_error") else ""))
+    except Exception:
+        pass
     lines.append("")
     lines.append("Recent scan details:")
     for r in runs[-5:]:
@@ -2202,7 +2244,7 @@ def _hub_app_row(r, profile, att_bytes, att_names, has_cv_doc):
 def build_hub_status(last_mode="", last_result=None):
     """Safe snapshot of cloud state for the remote command hub. Never contains
     SMTP/AI credentials; the cloud bundle remains encrypted at rest."""
-    settings = db.get_settings(); profile = db.get_profile()
+    settings = db.get_settings(); profile = db.get_profile(); profile["cv_text"] = db.get_cv_text()
     now = db.now_iso()
     since24 = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
     def cnt(sql, args=()):

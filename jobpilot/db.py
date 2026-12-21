@@ -265,6 +265,11 @@ def _migrate_sources(c):
                 if extra not in cur:
                     cur.append(extra)
             version = 3
+        if version < 4 and any(x in cur for x in ("myjobmag", "brightermonday", "careerpoint")):
+            # ReliefWeb (UN/NGO) is a major Kenya hiring channel.
+            if "reliefweb" not in cur:
+                cur.append("reliefweb")
+            version = 4
         if version:
             c.execute("INSERT OR REPLACE INTO settings(k,v) VALUES('sources_version',?)", (str(version),))
         seen = []
@@ -296,7 +301,7 @@ def execute(sql, args=()):
 # settings -----------------------------------------------------------------
 DEFAULT_SETTINGS = {
     "agent_enabled": "false", "agent_interval": "300", "automation_mode": "hybrid",
-    "match_threshold": "70", "sources": "remotive,remoteok,arbeitnow,myjobmag,brightermonday,jobwebkenya,careerpoint,jobsinkenya,careers,corporate_staffing,ajiraplex,fuzu,linkedin",
+    "match_threshold": "70", "sources": "remotive,remoteok,arbeitnow,myjobmag,brightermonday,jobwebkenya,careerpoint,jobsinkenya,careers,corporate_staffing,ajiraplex,fuzu,linkedin,reliefweb",
     "career_pages": "", "report_email": "", "daily_report_time": "18:00",
     "last_report_date": "", "last_cloud_report_at": "", "cloud_report_enabled": "true",
     "smtp_host": "", "smtp_port": "587", "smtp_user": "", "smtp_pass": "", "smtp_from": "",

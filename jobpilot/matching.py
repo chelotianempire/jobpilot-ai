@@ -79,6 +79,20 @@ def profile_covers_skill(skill, profile):
     return False
 
 def _words(s): return set(re.findall(r"[a-z0-9][a-z0-9+#.-]*", (s or "").lower()))
+
+def _role_stem(w):
+    """Coarse stem so accountant/accounts/accounting and finance/financial
+    align as the same role word (exact-word sets missed 'Accounts Assistant'
+    against an 'Accountant' target)."""
+    w = (w or "").lower()
+    for pref, stem in (("account", "account"), ("finan", "finance"), ("treasur", "treasur"),
+                       ("bookkeep", "bookkeep"), ("analy", "analy"), ("receiv", "receiv"),
+                       ("payab", "payable"), ("reconcil", "reconcil"), ("audit", "audit")):
+        if w.startswith(pref):
+            return stem
+    if len(w) > 4 and w.endswith("s"):
+        w = w[:-1]
+    return w
 def _has(text, needle): return needle.lower() in (text or "").lower()
 
 _MON = {"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
@@ -368,6 +382,21 @@ def _restrict_verdict(job, profile):
     for t in toks:
         if _contains_token(primary, t):
             return True, False, f"Restricted mode: listing location includes {t.title()} — passes"
+    # A restrict token naming a COUNTRY (e.g. "Kenya" in "Nairobi, Kenya")
+    # also passes listings in any known town/city of that country — boards
+    # usually print only the town ("Mombasa", "Thika"), never "Kenya".
+    # A city-only restriction ("Nairobi") does NOT widen this way.
+    _pmap = _place_map()
+    _allowed = {t.lower() for t in toks if t.lower() in _pmap}
+    if _allowed:
+        _words_primary = set(re.findall(r"[a-zà-ÿ]+", primary))
+        for _w in _words_primary:
+            _ctry = (_TOKEN_INDEX or {}).get(_w)
+            if _ctry in _allowed:
+                return True, False, f"Restricted mode: listing is in {_ctry.title()} — passes"
+        for _tok, _ctry in _MULTI_TOKENS:
+            if _ctry in _allowed and _tok in primary:
+                return True, False, f"Restricted mode: listing is in {_ctry.title()} — passes"
     label = ", ".join(t.title() for t in toks)
     return False, True, f"Restricted mode: listing location does not include {label} — excluded"
 
@@ -437,7 +466,7 @@ def score_job(profile, job):
         _ratio = len(skill_hits) / max(1, len(prof_skills))
         if job_skills:
             _job_hits = [s for s in job_skills if profile_covers_skill(s, profile)]
-            skills_pts = 25 * (0.5 * _ratio + 0.5 * (len(_job_hits) / max(1, len(job_skills))))
+            skills_pts = 25 * (0.35 * _ratio + 0.65 * (len(_job_hits) / max(1, len(job_skills))))
         else:
             skills_pts = 25 * _ratio
         # If the job mentions none of your skills, that's a signal, not neutral-perfect:
@@ -452,8 +481,12 @@ def score_job(profile, job):
     need_y = _required_years(job_text); have_y = _years(profile.get("experience","") + " " + profile.get("summary",""))
     try: _maxy = int(re.sub(r"[^0-9]", "", profile.get("max_years_exp", "") or "") or 0) or None
     except Exception: _maxy = None
-    if _maxy and need_y is not None and need_y > _maxy:
+    if _maxy and need_y is not None and need_y > _maxy + 2:
         hard_fail.append(f"Role asks for about {need_y}+ years — above your {_maxy}-year experience limit")
+    elif _maxy and need_y is not None and need_y > _maxy:
+        # Stretch band (maxy+1 .. maxy+2): common "3-5 years" idealised ads for
+        # a 1-3y candidate — penalise via experience points, never hard-cap.
+        missing.append(f"Listing asks ~{need_y}+ years, above your {_maxy}-year experience limit (stretch role)")
     _closing = (job.get("closing_at") or "")[:10]
     if _closing and re.fullmatch(r"20\d\d-\d\d-\d\d", _closing or "") and _closing < datetime.date.today().isoformat():
         hard_fail.append(f"Application deadline {_closing} has passed")
@@ -492,18 +525,29 @@ def score_job(profile, job):
                      "general","deputy","the","and","of"}
     _phrases = [re.sub(r"\s+", " ", s.strip().lower().replace("-", " "))
                 for s in re.split(r"[,;]", profile.get("target_titles", "")) if s.strip()]
+    # Hunting expands the profile titles into a cluster (Accounts Clerk,
+    # Audit Assistant, ...); scoring must credit the same cluster or hunted
+    # jobs can never pass the role gate.
+    try:
+        from .discovery import hunt_terms as _hunt_terms
+        for _ht in _hunt_terms(profile):
+            _hp = re.sub(r"\s+", " ", (_ht or "").strip().lower().replace("-", " "))
+            if _hp and _hp not in _phrases:
+                _phrases.append(_hp)
+    except Exception:
+        pass
     _title_l = re.sub(r"\s+", " ", (job.get("title", "") or "").lower().replace("-", " "))
-    _title_words = _words(job.get("title", ""))
+    _title_words = {_role_stem(w) for w in _words(job.get("title", ""))}
     _sig_targets = set()
     for _ph in _phrases:
-        _sig_targets |= {w for w in _words(_ph) if len(w) > 2 and w not in _GENERIC_ROLE}
+        _sig_targets |= {_role_stem(w) for w in _words(_ph) if len(w) > 2 and w not in _GENERIC_ROLE}
     if not _phrases:
         role_pts = 7; missing.append("Add target job titles to score role alignment")
     elif any(re.search(r"(?<![a-z])" + re.escape(_ph) + r"(?![a-z])", _title_l) for _ph in _phrases):
         role_pts = 15; evidence.append("Role title aligns with your target titles")
     elif _sig_targets & _title_words:
         role_pts = 9; evidence.append("Role title shares your target keywords")
-    elif _sig_targets & _words(job_text):
+    elif _sig_targets & {_role_stem(w) for w in _words(job_text)}:
         role_pts = 6; missing.append("Target keywords appear in the text but not the job title")
     else:
         role_pts = 3; missing.append("Role text does not overlap your target titles")

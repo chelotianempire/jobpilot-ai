@@ -573,8 +573,11 @@ def start_local_lock_heartbeat():
                         from .agent import AGENT
                         enabled = bool(AGENT.enabled())
                         scanning = bool(AGENT.scanning)
+                        # Only an actual local scan holds the lease; an
+                        # idle-enabled agent heartbeats an INACTIVE lease so
+                        # scheduled cloud runs are not skipped all day.
                         if enabled or scanning or _LOCAL_STATE.get("active"):
-                            publish_local_executor_state(enabled, scanning, force=False)
+                            publish_local_executor_state(enabled and scanning, scanning, force=False)
             except Exception:
                 pass
             if _HEARTBEAT_STOP.wait(30):

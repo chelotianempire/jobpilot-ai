@@ -50,7 +50,7 @@ def _cloud_requirements_met(job, res, profile):
         _maxy = int(_re.sub(r"[^0-9]", "", str(profile.get("max_years_exp", "") or "")) or 0) or None
     except Exception:
         _maxy = None
-    allowed = max(have + 1, _maxy or 0)
+    allowed = max(have + 2, (_maxy or 0) + 1)
     if need is not None and need > allowed:
         reasons.append(f"asks ~{need}+ years (you have ~{have}, limit {allowed})")
     job_skills = [s for s in KNOWN_SKILLS if _skill_present(s, text)]
@@ -60,7 +60,7 @@ def _cloud_requirements_met(job, res, profile):
         if cov < 0.6:
             reasons.append(f"skills coverage {cov:.0%} < 60%")
     comps = res.get("components") or {}
-    if comps.get("role", 0) < 9:
+    if comps.get("role", 0) < 9 and not discovery.hunt_title_match(profile, job):
         reasons.append("title does not match your target roles")
     if comps.get("education", 0) < 10 and any(w in text for w in ("bachelor", "master", "phd", "degree required", "qualification required")):
         reasons.append("education requirement unmet")
@@ -377,9 +377,14 @@ class Agent:
             from . import account as _acct
             from . import cloudsync as _cs
             if _acct.server_exposed() or not _cs.guard_enabled(): return
+            _scanning = bool(self.scanning if scanning is None else scanning)
+            # Lease blocks the cloud executor only while a LOCAL SCAN is
+            # actually running — an idle-but-enabled agent must not starve
+            # scheduled cloud runs all day (local scans still refuse to
+            # start while a cloud run is active, via the fresh GH check).
             _cs.publish_local_executor_state(
-                bool(self.enabled()),
-                bool(self.scanning if scanning is None else scanning), force=True)
+                bool(self.enabled() and _scanning),
+                _scanning, force=True)
         except Exception:
             pass
 
@@ -884,13 +889,13 @@ class Agent:
                     if not _source_due(_key):
                         self._pipe_inc("source_deferred")
                         return
-                    _limit = 180 if _key in _LOCAL_BOARDS else 120
+                    _limit = 300
                     batch = [j for j in fn()[:_limit] if (j.get("title") or "").strip()]
                     # Freshness: drop stale postings unless a stated deadline
                     # is still open (undated listings are kept).
                     _fresh = []
                     for j in batch:
-                        if not discovery._job_is_fresh(j, 14):
+                        if not discovery._job_is_fresh(j, 30):
                             self._pipe_inc("stale_skipped")
                         elif not discovery.job_matches_search(profile, j):
                             self._pipe_inc("search_skipped")
@@ -1875,6 +1880,8 @@ def _prepare_application_impl(job_id, profile, auto_approve=False):
           (aid, job_id, status, "email", email, gen["subject"], gen["body"],
            gen["cover_letter"], json.dumps(att_names), ts, _origin, ts, ts))
         app = db.row("SELECT * FROM applications WHERE job_id=?", (job_id,))
+        if not app:
+            return None  # INSERT OR IGNORE lost a race — never crash the worker
         db.add_event(app["id"], "Prepared",
                      f"Draft prepared for {email} · attachments: {', '.join(att_names) or 'none'} · checklist {checklist_summary(checks)}"
                      + (" · AUTO-APPROVED by agent (approval policy)" if _approved

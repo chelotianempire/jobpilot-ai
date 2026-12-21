@@ -589,6 +589,10 @@ _HUNT_CLUSTER_TITLES = [
     "financial-analyst", "treasury-analyst", "credit-officer", "credit-control-officer",
     "payments-officer", "reconciliation-officer", "internal-auditor", "audit-assistant",
     "bookkeeper", "tax-officer", "cashier", "loans-officer",
+    # Adjacent/entry-level titles a 1-3y accountant/treasury profile also fits
+    "accounts-clerk", "finance-associate", "credit-analyst", "payroll-officer",
+    "collections-officer", "banking-officer", "finance-intern", "trainee-accountant",
+    "accountant-intern", "finance-trainee", "accounts-officer", "finance-clerk",
 ]
 
 
@@ -922,16 +926,32 @@ def parse_feed_jobs(xml_text, source, prefer_job_word=False, default_location="K
 
 # --- Global public APIs -----------------------------------------------------
 def fetch_remotive():
-    data = _fetch("https://remotive.com/api/remote-jobs?limit=60")
-    out = []
-    for j in data.get("jobs", []):
-        desc = strip_html(j.get("description", ""))
-        out.append({"title": j.get("title", ""), "company": j.get("company_name", ""),
-                    "description": desc, "requirements": "", "location": j.get("candidate_required_location", "") or "Remote",
-                    "arrangement": "Remote", "salary": _salary(j.get("salary")),
-                    "url": j.get("url", ""), "apply_email": find_apply_email(desc),
-                    "source": "Remotive", "published_at": (j.get("publication_date", "") or "")[:10]})
-    return out
+    """Latest 60 plus two rotated profile-search slices (the API's search
+    parameter) — page-1-only missed every targeted finance/data posting."""
+    seen, last_err = {}, None
+    queries = [""] + (_rotate_persistent(hunt_terms(current_profile()), "remotive", 2) or [])
+    for q in queries:
+        url = "https://remotive.com/api/remote-jobs?limit=60"
+        if q:
+            url += "&search=" + urllib.parse.quote(q.replace("-", " "))
+        try:
+            data = _fetch(url)
+        except Exception as e:
+            last_err = e
+            continue
+        for j in data.get("jobs", []):
+            u = j.get("url", "")
+            if not u or u in seen:
+                continue
+            desc = strip_html(j.get("description", ""))
+            seen[u] = {"title": j.get("title", ""), "company": j.get("company_name", ""),
+                       "description": desc, "requirements": "", "location": j.get("candidate_required_location", "") or "Remote",
+                       "arrangement": "Remote", "salary": _salary(j.get("salary")),
+                       "url": u, "apply_email": find_apply_email(desc),
+                       "source": "Remotive", "published_at": (j.get("publication_date", "") or "")[:10]}
+    if not seen and last_err is not None:
+        raise last_err
+    return list(seen.values())
 
 
 def fetch_remoteok():
@@ -962,17 +982,36 @@ def _date_iso(v):
 
 
 def fetch_arbeitnow():
-    data = _fetch("https://www.arbeitnow.com/api/job-board-api?page=1")
-    out = []
-    for j in data.get("data", []):
-        desc = strip_html(j.get("description", ""))
-        remote = "Remote" if j.get("remote") else "On-site / hybrid"
-        out.append({"title": j.get("title", ""), "company": j.get("company_name", ""),
-                    "description": desc, "requirements": ", ".join(j.get("tags", []) or []),
-                    "location": j.get("location", ""), "arrangement": remote, "salary": "",
-                    "url": j.get("url", ""), "apply_email": find_apply_email(desc),
-                    "source": "Arbeitnow", "published_at": _date_iso(j.get("created_at"))})
-    return out
+    """First three board pages merged (page 1 alone re-scanned the same
+    ~100 listings every run)."""
+    seen, last_err = {}, None
+    _profile = current_profile()
+    for page in (1, 2, 3):
+        try:
+            data = _fetch(f"https://www.arbeitnow.com/api/job-board-api?page={page}")
+        except Exception as e:
+            last_err = e
+            continue
+        for j in data.get("data", []):
+            u = j.get("url", "")
+            if not u or u in seen:
+                continue
+            desc = strip_html(j.get("description", ""))
+            remote = "Remote" if j.get("remote") else "On-site / hybrid"
+            job = {"title": j.get("title", ""), "company": j.get("company_name", ""),
+                   "description": desc, "requirements": ", ".join(j.get("tags", []) or []),
+                   "location": j.get("location", ""), "arrangement": remote, "salary": "",
+                   "url": u, "apply_email": find_apply_email(desc),
+                   "source": "Arbeitnow", "published_at": _date_iso(j.get("created_at"))}
+            # Pages 2-3 are ~300 listings each; keep only profile-target hits
+            # from deeper pages so the agent's per-source cap can't slice
+            # them away unseen.
+            if page > 1 and not hunt_target(_profile, job):
+                continue
+            seen[u] = job
+    if not seen and last_err is not None:
+        raise last_err
+    return list(seen.values())
 
 
 # --- MyJobMag Kenya (myjobmag.co.ke) -------------------------------------
@@ -1075,9 +1114,9 @@ def fetch_myjobmag():
     bases = [f"/jobs-by-title/{t}" for t in terms]
     pages2 = [b + "/2" for b in bases]
     paths = _uniq_keep(local_search_paths() +
-                       _rotate_persistent(bases, "myjobmag", 4) +
-                       _rotate_persistent(pages2, "myjobmag-pages", 2) +
-                       _rotate_persistent(MYJOBMAG_FIELDS, "myjobmag-fields", 1))
+                       _rotate_persistent(bases, "myjobmag", 6) +
+                       _rotate_persistent(pages2, "myjobmag-pages", 3) +
+                       _rotate_persistent(MYJOBMAG_FIELDS, "myjobmag-fields", 2))
     for path in paths:
         try:
             for j in parse_myjobmag(_fetch_html(MYJOBMAG_BASE + path)):
@@ -1178,11 +1217,11 @@ def fetch_brightermonday():
     """Fresh hunt per run: newest finance page every scan, plus rotated
     deeper finance pages (3–10) and rotated secondary categories."""
     run_no = _hunt_run_no("brightermonday")
-    deep = [f"/jobs/accounting-auditing-finance?page={p}" for p in range(3, 11)]
+    deep = [f"/jobs/accounting-auditing-finance?page={p}" for p in range(3, 13)]
     paths = _uniq_keep(["/jobs/accounting-auditing-finance",
                         "/jobs/accounting-auditing-finance?page=2"] +
-                       _rotate_persistent(deep, "brightermonday-deep", 2) +
-                       _rotate_persistent(_BM_SECONDARY_PATHS, "brightermonday-secondary", 2) +
+                       _rotate_persistent(deep, "brightermonday-deep", 3) +
+                       _rotate_persistent(_BM_SECONDARY_PATHS, "brightermonday-secondary", 3) +
                        _rotate_persistent(BRIGHTERMONDAY_PATHS, "brightermonday", 1))
     seen, last_err = {}, None
     for path in paths:
@@ -1227,14 +1266,24 @@ def parse_careerpoint_json(posts):
 
 
 def fetch_careerpoint():
-    last_err = None
-    try:
-        data = _fetch_json(CAREERPOINT_API, timeout=25)
-        jobs = parse_careerpoint_json(data)
-        if jobs:
-            return jobs
-    except Exception as e:
-        last_err = e
+    """Latest 60 (full content incl. employer email) plus two rotated
+    WordPress REST search slices per run — searching reaches targeted ads
+    that have already rolled off the latest-60 window between slow runs."""
+    seen, last_err = {}, None
+    urls = [CAREERPOINT_API]
+    for term in (_rotate_persistent(hunt_terms(current_profile()), "careerpoint", 2) or []):
+        urls.append("https://www.careerpointkenya.co.ke/wp-json/wp/v2/posts?per_page=30"
+                    "&_fields=id,link,title,date,content,excerpt&search="
+                    + urllib.parse.quote(term.replace("-", " ")))
+    for u in urls:
+        try:
+            for j in parse_careerpoint_json(_fetch_json(u, timeout=25)):
+                if j.get("url"):
+                    seen[j["url"]] = j
+        except Exception as e:
+            last_err = e
+    if seen:
+        return list(seen.values())
     try:
         return parse_feed_jobs(_fetch_html_browser(CAREERPOINT_FEED, timeout=20),
                                "CareerPoint Kenya", prefer_job_word=True, default_location="Kenya")
@@ -1819,16 +1868,83 @@ def fetch_linkedin():
     terms = _rotate_persistent(hunt_terms(p), "linkedin", 2) or ["accountant"]
     seen, last_err = {}, None
     for term in terms:
-        url = LINKEDIN_GUEST_JOBS + "?" + urllib.parse.urlencode(
-            {"keywords": term.replace("-", " "), "location": location, "start": 0})
-        try:
-            for j in parse_linkedin_jobs(_fetch_html_browser(url, timeout=20)):
-                seen[j["url"]] = j
-        except Exception as e:
-            last_err = e
+        for _start in (0, 25):
+            url = LINKEDIN_GUEST_JOBS + "?" + urllib.parse.urlencode(
+                {"keywords": term.replace("-", " "), "location": location, "start": _start})
+            try:
+                for j in parse_linkedin_jobs(_fetch_html_browser(url, timeout=20)):
+                    seen[j["url"]] = j
+            except Exception as e:
+                last_err = e
     if not seen and last_err is not None:
         raise last_err
     return list(seen.values())
+
+
+# --- ReliefWeb (UN/NGO jobs — a major Kenya hiring channel) -------------------
+RELIEFWEB_API = "https://api.reliefweb.int/v2/jobs"
+
+
+def parse_reliefweb_json(data):
+    out, seen = [], set()
+    for item in ((data or {}).get("data") or []):
+        if not isinstance(item, dict):
+            continue
+        f = item.get("fields") if isinstance(item.get("fields"), dict) else item
+        title = strip_html(f.get("title") or "")
+        url = str(f.get("url") or "").strip()
+        if not title or not url or url in seen:
+            continue
+        seen.add(url)
+        company = ""
+        src = f.get("source") or f.get("company") or ""
+        if isinstance(src, list) and src and isinstance(src[0], dict):
+            company = str(src[0].get("shortname") or src[0].get("name") or "")
+        elif isinstance(src, dict):
+            company = str(src.get("shortname") or src.get("name") or "")
+        elif isinstance(src, str):
+            company = src
+        countries = f.get("country") or []
+        loc_parts = []
+        if isinstance(countries, list):
+            loc_parts = [str(c.get("name")) for c in countries if isinstance(c, dict) and c.get("name")]
+        elif isinstance(countries, dict) and countries.get("name"):
+            loc_parts = [str(countries["name"])]
+        _date = f.get("date") or {}
+        pub = (_date.get("first-posted") or _date.get("created") or "") if isinstance(_date, dict) else str(_date or "")
+        desc = strip_html(f.get("body") or f.get("description") or f.get("summary") or "")
+        out.append({"title": title, "company": strip_html(company),
+                    "description": desc[:12000], "requirements": "",
+                    "location": ", ".join(loc_parts), "arrangement": "", "salary": "",
+                    "url": url, "apply_email": find_apply_email(desc),
+                    "source": "ReliefWeb", "published_at": str(pub)[:10],
+                    "closing_at": find_deadline(desc)})
+    return out
+
+
+def fetch_reliefweb():
+    """Rotated profile searches against ReliefWeb's public API. Kenya hits
+    win; if a slice has none, its jobs are still returned (the agent's
+    scope/scoring decides) rather than discarded blind."""
+    terms = _rotate_persistent(hunt_terms(current_profile()), "reliefweb", 2) or ["accountant"]
+    seen, last_err = {}, None
+    for term in terms:
+        qs = urllib.parse.urlencode({
+            "appname": "jobpilot-ai", "profile": "list", "limit": 50,
+            "query[value]": term.replace("-", " "), "query[operator]": "OR"})
+        try:
+            got = parse_reliefweb_json(_fetch_json(RELIEFWEB_API + "?" + qs, timeout=25))
+        except Exception as e:
+            last_err = e
+            continue
+        for j in got:
+            seen[j["url"]] = j
+    if not seen and last_err is not None:
+        raise last_err
+    jobs = list(seen.values())
+    ke = [j for j in jobs if "kenya" in " ".join(
+        [(j.get("location") or ""), (j.get("title") or ""), (j.get("description") or "")[:300]]).lower()]
+    return ke or jobs
 
 
 FETCHERS = {
@@ -1837,7 +1953,7 @@ FETCHERS = {
     "jobwebkenya": fetch_jobwebkenya, "careerpoint": fetch_careerpoint,
     "jobsinkenya": fetch_jobsinkenya, "careers": fetch_career_pages,
     "corporate_staffing": fetch_corporate_staffing, "ajiraplex": fetch_ajiraplex,
-    "fuzu": fetch_fuzu, "linkedin": fetch_linkedin,
+    "fuzu": fetch_fuzu, "linkedin": fetch_linkedin, "reliefweb": fetch_reliefweb,
 }
 
 

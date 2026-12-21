@@ -1604,8 +1604,8 @@ _mc.execute("INSERT INTO settings(k,v) VALUES('sources','myjobmag,brightermonday
 db._migrate_sources(_mc)
 _msrc = _mc.execute("SELECT v FROM settings WHERE k='sources'").fetchone()[0]
 assert all(x in _msrc.split(",") for x in ("careerpoint", "jobsinkenya", "corporate_staffing",
-                                             "ajiraplex", "fuzu", "linkedin")), _msrc
-assert _mc.execute("SELECT v FROM settings WHERE k='sources_version'").fetchone()[0] == "3"
+                                             "ajiraplex", "fuzu", "linkedin", "reliefweb")), _msrc
+assert _mc.execute("SELECT v FROM settings WHERE k='sources_version'").fetchone()[0] == "4"
 _mc.close()
 
 # Stored employer emails survive detail pages that omit/fail the email, and

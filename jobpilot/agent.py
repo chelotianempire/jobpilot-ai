@@ -578,7 +578,7 @@ class Agent:
                     still += 1; continue
                 if time.time() - _t0 > 240:
                     still += 1; continue  # enrichment budget: next run picks up the rest
-                email, _closing, _quote = _enrich_job_listing(job, force=True)
+                email, _closing, _quote, _fetched = _enrich_job_listing_ex(job, force=True)
                 _fresh_job = db.row("SELECT * FROM jobs WHERE id=?", (a["job_id"],))
                 if _fresh_job: job = _fresh_job
                 if _closing: closing = _closing
@@ -586,6 +586,10 @@ class Agent:
                 email = (_usable_board_email((email or "").strip()) or
                          _usable_board_email((job.get("apply_email") or "").strip()))
                 if not email:
+                    if not _fetched:
+                        # Network failure, not a checked page: retry on the
+                        # next recheck instead of cooling down/closing.
+                        still += 1; continue
                     if _no_email_age() >= 7 or not (job.get("url") or "").strip():
                         _close_no_email()
                         closed_no_email += 1
@@ -1134,7 +1138,11 @@ class Agent:
                                             continue
                                         if idx < 0 or idx >= len(batch):
                                             continue
-                                        _enriched_idx.add(idx)
+                                        # Only truly-fetched pages earn the
+                                        # persist+72h-cooldown treatment below;
+                                        # network failures retry next scan.
+                                        if _fetched_d:
+                                            _enriched_idx.add(idx)
                                         _em2 = _usable_board_email((_em2 or "").strip())
                                         if _em2:
                                             batch[idx]["apply_email"] = _em2
@@ -1331,6 +1339,26 @@ class Agent:
         if existing:
             _mark_fresh_state(job_id, "applied", "application already exists")
             return res
+        # Already SENT for this employer+position (by the cloud schedule into
+        # a since-diverged synced DB, or via another board's copy of the same
+        # posting): show it as applied, never prepare a second draft. The
+        # submit-time duplicate guard remains the last line of defence.
+        _sent_dup = _find_sent_duplicate_by_company(
+            job.get("company") or "", job.get("title") or "",
+            location=(job.get("location") or ""))
+        if not _sent_dup:
+            _rec_dup = _usable_board_email((job.get("apply_email") or "").strip())
+            if _rec_dup:
+                _sent_dup = _find_sent_duplicate(
+                    _rec_dup, job.get("title") or "",
+                    location=(job.get("location") or ""), exclude_job_id=job_id)
+        if _sent_dup:
+            _mark_fresh_state(job_id, "applied",
+                              f"same position already sent (application {_sent_dup.get('id','')})", 0)
+            db.log_activity("apply",
+                            f"Skipped already-sent job: {job.get('title','')} at {job.get('company','')}",
+                            "Same employer + position already submitted — duplicate draft suppressed.")
+            return res
         if (job.get("status") or "") == "discarded":
             _mark_fresh_state(job_id, "closed", "discarded by user")
             return res  # tombstoned by the user — never re-prepare
@@ -1360,10 +1388,14 @@ class Agent:
                 # NOT the employer's listed email — treat it as missing.
                 _form_on = formsubmit.enabled(settings)
                 if not _usable_board_email((job.get("apply_email") or "").strip()):
-                    _em, _closing, _quote = _enrich_job_listing(job)
+                    _em, _closing, _quote, _fetched = _enrich_job_listing_ex(job)
                     if not _em and not _form_on:
                         self._pipe_inc("cloud_skipped_no_email")
-                        _mark_fresh_state(job_id, "no_email", "no employer-listed email on posting", 72)
+                        # Cooldown only when the page was actually fetched and
+                        # lists no email. A network failure leaves the job
+                        # active so the next scan retries (self-healing).
+                        if _fetched:
+                            _mark_fresh_state(job_id, "no_email", "no employer-listed email on posting", 72)
                         return res
                     if _em:
                         job = {**job, "apply_email": _em}
@@ -2151,6 +2183,14 @@ def _detail_enrich(job, force=False):
         _detail_cache_put(url, email, closing, quote)
     return email, closing, quote, fuller, True
 
+def _enrich_job_listing_ex(job, force=False):
+    """(email, closing, quote, fetched): fetched=True only when the detail
+    page was actually retrieved this call. Callers must not apply no-email
+    cooldowns on fetched=False caused by a network failure — the next scan
+    should simply retry (self-healing after wifi/internet disruptions)."""
+    _em, _cl, _q, _txt, _fetched = _detail_enrich(job, force=force)
+    return _em, _cl, _q, _fetched
+
 def _enrich_job_listing(job, force=False):
     """Backwards-compatible wrapper: (email, closing, quote)."""
     email, closing, quote, _txt, _fetched = _detail_enrich(job, force=force)
@@ -2167,6 +2207,24 @@ def _prepare_application_impl(job_id, profile, auto_approve=False):
     if (job.get("status") or "") == "discarded": return None  # user threw this listing away — stays thrown away
     existing = db.row("SELECT * FROM applications WHERE job_id=?", (job_id,))
     if existing: return existing  # idempotent: no duplicate drafts/handoffs/events
+    # Sent-duplicate guard (same rule as the scan path): never prepare a
+    # second draft for a position already submitted to this employer.
+    _sent_dup = _find_sent_duplicate_by_company(
+        job.get("company") or "", job.get("title") or "",
+        location=(job.get("location") or ""))
+    if not _sent_dup:
+        _rec_dup = _usable_board_email((job.get("apply_email") or "").strip())
+        if _rec_dup:
+            _sent_dup = _find_sent_duplicate(
+                _rec_dup, job.get("title") or "",
+                location=(job.get("location") or ""), exclude_job_id=job_id)
+    if _sent_dup:
+        _mark_fresh_state(job_id, "applied",
+                          f"same position already sent (application {_sent_dup.get('id','')})", 0)
+        db.log_activity("apply",
+                        f"Skipped already-sent job: {job.get('title','')} at {job.get('company','')}",
+                        "Same employer + position already submitted — duplicate draft suppressed.")
+        return None
     settings = db.get_settings()
     att_bytes, att_names = _cv_attachments()
     # Only the employer's LISTED email may be a recipient: a board service

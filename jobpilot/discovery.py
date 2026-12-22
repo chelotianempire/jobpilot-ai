@@ -1134,13 +1134,18 @@ def fetch_myjobmag():
                        _rotate_persistent(bases, "myjobmag", 6) +
                        _rotate_persistent(pages2, "myjobmag-pages", 3) +
                        _rotate_persistent(MYJOBMAG_FIELDS, "myjobmag-fields", 2))
+    _consec_fail = 0
     for path in paths:
         try:
             for j in parse_myjobmag(_fetch_html(MYJOBMAG_BASE + path)):
                 if j.get("title"):
                     seen[j["url"]] = j
+            _consec_fail = 0
         except Exception as e:  # one blocked/gone page must not kill the source
             last_err = e
+            _consec_fail += 1
+            if _consec_fail >= 3:
+                break  # network/source down: stop dragging the scan; retry next run
     if not seen and last_err is not None:
         raise last_err
     return list(seen.values())

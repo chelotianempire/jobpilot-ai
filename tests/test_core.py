@@ -1251,6 +1251,32 @@ finally:
     if _cloud_prev is None: _osmod.environ.pop("JOBPILOT_CLOUD", None)
     else: _osmod.environ["JOBPILOT_CLOUD"] = _cloud_prev
 
+# Sent-duplicate guard: a listing whose employer+position was already
+# submitted (another board's copy) is marked applied and gets no 2nd draft —
+# from the scan path or from prepare_application directly.
+_gja, _ = db.upsert_job({"title": "Accountant", "company": "GuardCo",
+    "url": "https://probe.example/guard-a", "description": _cloud_desc, "requirements": "",
+    "location": "Nairobi, Kenya", "arrangement": "On-site", "salary": "$6,000",
+    "apply_email": "hr@guard.co.ke", "source": "ProbeGuard", "published_at": ""})
+_now_g = db.now_iso()
+db.execute("INSERT INTO applications(id,job_id,status,method,recipient,subject,body,cover_letter,attachments,prepared_at,origin,created_at,updated_at,submitted_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+           (db.new_id(), _gja, "Submitted", "email", "hr@guard.co.ke", "Application for Accountant",
+            "body", "cover", "[]", _now_g, "local", _now_g, _now_g, _now_g))
+# Bypasses upsert's cross-board merge on purpose: this simulates the
+# diverged-DB copy (same listing, separate row) once the sent record from
+# the other side is present in this database.
+_gjb = db.new_id()
+db.execute("INSERT INTO jobs(id,title,company,description,requirements,location,arrangement,salary,url,apply_email,source,published_at,dedupe_key,fingerprint,pipeline_state) "
+           "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+           (_gjb, "Accountant", "GuardCo", _cloud_desc, "", "Nairobi, Kenya", "On-site", "$6,000",
+            "https://probe.example/guard-b", "hr@guard.co.ke", "ProbeGuard", "",
+            "https://probe.example/guard-b", "accountant|guardco", "active"))
+_gres = _agent_mod.AGENT._score_and_maybe_apply(_gjb, _prof_full, db.get_settings())
+assert not (_gres or {}).get("_app"), _gres
+assert db.row("SELECT pipeline_state FROM jobs WHERE id=?", (_gjb,))["pipeline_state"] == "applied"
+assert db.row("SELECT id FROM applications WHERE job_id=?", (_gjb,)) is None
+assert _agent_mod.prepare_application(_gjb, db.get_profile(), auto_approve=False) is None
+
 # Source pacing/credentials: LinkedIn asks once per run and stops on 429;
 # ReliefWeb's unapproved-appname 403 parks the source quietly for 7 days
 # (retrying immediately once an approved appname is configured).
@@ -1517,14 +1543,21 @@ _agent_mod.mailer.send_email = lambda settings, prof, application, attachments: 
     _dup_calls.append(application["id"]), "smtp:test:dup")[1]
 try:
     _ok_da1, _det_da1 = _agent_mod.submit_application(_da1["id"])
-    # Second listing of the same role for the same recipient: the checklist
-    # withholds auto-approval...
+    # Second listing of the same role for the same recipient: preparation is
+    # suppressed entirely (marked already-applied) instead of drafting a
+    # duplicate for approval.
     _da2 = _agent_mod.prepare_application(_dj2, db.get_profile(), auto_approve=True)
-    assert _da2 and _da2["status"] == "Awaiting approval", _da2
+    assert _da2 is None, _da2
+    assert db.row("SELECT pipeline_state FROM jobs WHERE id=?", (_dj2,))["pipeline_state"] == "applied"
+    # A legacy already-approved Prepared draft is still blocked before SMTP:
+    _now_dup = db.now_iso()
+    db.execute("INSERT INTO applications(id,job_id,status,method,recipient,subject,body,cover_letter,attachments,prepared_at,origin,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+               (db.new_id(), _dj2, "Prepared", "email", _dup_rec, _da1["subject"], _da1["body"],
+                _da1["cover_letter"], "[]", _now_dup, "local", _now_dup, _now_dup))
+    _da2 = db.row("SELECT * FROM applications WHERE job_id=? AND status='Prepared'", (_dj2,))
+    assert _da2 and _da2["status"] == "Prepared", _da2
     _chk2 = _agent_mod.application_checklist_for(_da2)
     assert any("No duplicate email" in f for f in _agent_mod.checklist_failures(_chk2)), _chk2
-    # ...and even a legacy already-approved Prepared draft is blocked before SMTP
-    db.execute("UPDATE applications SET status='Prepared' WHERE id=?", (_da2["id"],))
     _ok_da2, _det_da2 = _agent_mod.submit_application(_da2["id"])
     # Same recipient + a genuinely different position IS allowed.
     _dj3, _ = db.upsert_job({"title": "Finance Officer", "company": "DupProbe KAFU",
@@ -2373,5 +2406,100 @@ try:
 finally:
     _cs_mod._gh_request = _orig_gh3
     _cs_mod._sched_cache.update(at=0.0, state="unknown")
+
+# SMTP blocker: only the LATEST send outcome matters — a transient failure
+# followed by a successful send must not flag forever (wifi-drop regression).
+_sub_app = db.row("SELECT id, submitted_at FROM applications WHERE COALESCE(submitted_at,'')<>'' "
+                  "ORDER BY submitted_at DESC LIMIT 1")
+assert _sub_app, "need a submitted application for the blocker test"
+def _smtp_blocker_ids():
+    return {b["id"] for b in blockers_mod.compute() if b["id"] == "smtp-send-failing"}
+try:
+    db.execute("INSERT INTO app_events(id,application_id,event,detail,created_at) VALUES(?,?,?,?,?)",
+               (db.new_id(), _sub_app["id"], "Send failed",
+                "SMTPServerDisconnected: Server not connected (stale probe)", "2000-01-01T00:00:00+00:00"))
+    assert "smtp-send-failing" not in _smtp_blocker_ids(), "later success must clear the blocker"
+    db.execute("INSERT INTO app_events(id,application_id,event,detail,created_at) VALUES(?,?,?,?,?)",
+               (db.new_id(), _sub_app["id"], "Send failed",
+                "SMTPServerDisconnected: Server not connected (fresh probe)", "2999-01-01T00:00:00+00:00"))
+    _sb = [b for b in blockers_mod.compute() if b["id"] == "smtp-send-failing"]
+    assert _sb and "1 failed attempt" in _sb[0]["title"] and "fresh probe" in _sb[0]["detail"], _sb
+finally:
+    db.execute("DELETE FROM app_events WHERE detail LIKE '%probe)'")
+
+# SMTP send: transient disconnect retries once on a fresh connection;
+# authentication failure does not retry.
+_mailer_mod = _agent_mod.mailer
+class _FakeSMTP:
+    attempts = 0; logins = 0; mode = "disconnect"
+    def __init__(self, host, port, timeout=25): _FakeSMTP.attempts += 1
+    def starttls(self): pass
+    def login(self, user, pw):
+        _FakeSMTP.logins += 1
+        if _FakeSMTP.mode == "auth":
+            raise _mailer_mod.smtplib.SMTPAuthenticationError(535, b"5.7.8 Username and Password not accepted")
+    def send_message(self, msg):
+        if _FakeSMTP.mode == "disconnect" and _FakeSMTP.attempts < 2:
+            raise _mailer_mod.smtplib.SMTPServerDisconnected("Server not connected")
+    def quit(self): pass
+_orig_smtp_cls = _mailer_mod.smtplib.SMTP
+_mailer_mod.smtplib.SMTP = _FakeSMTP
+try:
+    _smtp_settings = {"smtp_host": "smtp.gmail.com", "smtp_port": "587", "smtp_tls": "true",
+                      "smtp_user": "me@example.com", "smtp_pass": "app-password", "smtp_from": "me@example.com"}
+    _smtp_profile = {"full_name": "Jane Doe", "email": "me@example.com", "phone": "+254700000000",
+                     "location": "Nairobi"}
+    _smtp_app = {"recipient": "hr@example.com", "subject": "Application for Accountant - Jane Doe",
+                 "body": "Dear Hiring Team,\n\nI am applying for the Accountant role.\n\nThank you.",
+                 "cover_letter": "Dear Hiring Team,\n\nI am applying.\n\nKind regards,\nJane Doe"}
+    _FakeSMTP.attempts = 0; _FakeSMTP.logins = 0; _FakeSMTP.mode = "disconnect"
+    _ref = _mailer_mod.send_email(_smtp_settings, _smtp_profile, _smtp_app, [])
+    assert _ref.startswith("smtp:smtp.gmail.com:") and _FakeSMTP.attempts == 2 and _FakeSMTP.logins == 2, (_ref, _FakeSMTP.attempts, _FakeSMTP.logins)
+    _FakeSMTP.attempts = 0; _FakeSMTP.logins = 0; _FakeSMTP.mode = "auth"
+    _auth_raised = False
+    try:
+        _mailer_mod.send_email(_smtp_settings, _smtp_profile, _smtp_app, [])
+    except _mailer_mod.smtplib.SMTPAuthenticationError:
+        _auth_raised = True
+    assert _auth_raised and _FakeSMTP.attempts == 1 and _FakeSMTP.logins == 1, (_auth_raised, _FakeSMTP.attempts)
+finally:
+    _mailer_mod.smtplib.SMTP = _orig_smtp_cls
+
+# Network healing: a failed detail fetch must not earn a no-email cooldown
+# (fetched=False), while a fetched page with no email reports fetched=True.
+_orig_det_fetch = _agent_mod.discovery._fetch_html_browser
+_enrich_job = {"id": "", "url": "https://probe.example/net-fail", "source": "MyJobMag",
+               "description": "Accountant role in Nairobi.", "apply_email": ""}
+try:
+    def _net_fail(url, timeout=15):
+        raise _ue_mod.URLError("network unreachable (probe)")
+    _agent_mod.discovery._fetch_html_browser = _net_fail
+    _em_x, _cl_x, _q_x, _fetched_x = _agent_mod._enrich_job_listing_ex(_enrich_job)
+    assert _fetched_x is False and not _em_x, (_em_x, _fetched_x)
+    _enrich_job2 = dict(_enrich_job, url="https://probe.example/net-ok")
+    _agent_mod.discovery._fetch_html_browser = \
+        lambda url, timeout=15: "<html><body><p>Accountant role. Apply on our careers page.</p></body></html>"
+    _em_y, _cl_y, _q_y, _fetched_y = _agent_mod._enrich_job_listing_ex(_enrich_job2)
+    assert _fetched_y is True and not _em_y, (_em_y, _fetched_y)
+finally:
+    _agent_mod.discovery._fetch_html_browser = _orig_det_fetch
+
+# MyJobMag fetcher bails after 3 consecutive page failures (dead network
+# must not drag the scan through every rotated path at 20s timeouts).
+_mj_calls = []
+_orig_fetch_html = _agent_mod.discovery._fetch_html
+def _mj_down(url, timeout=20):
+    _mj_calls.append(url)
+    raise _ue_mod.URLError("network unreachable (probe)")
+_agent_mod.discovery._fetch_html = _mj_down
+try:
+    _mj_raised = False
+    try:
+        _agent_mod.discovery.fetch_myjobmag()
+    except _ue_mod.URLError:
+        _mj_raised = True
+    assert _mj_raised and len(_mj_calls) == 4, (_mj_raised, _mj_calls)  # feed + 3 pages, then bail
+finally:
+    _agent_mod.discovery._fetch_html = _orig_fetch_html
 
 print("ALL CORE TESTS PASSED")

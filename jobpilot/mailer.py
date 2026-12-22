@@ -126,23 +126,43 @@ def send_email(settings, profile, application, attachments):
     user = settings.get("smtp_user","") or (settings.get("smtp_from","") if oauth else "")
     pw = settings.get("smtp_pass","")
     tls = (settings.get("smtp_tls") or "true").lower() == "true"
-    if tls and port == 465:
-        srv = smtplib.SMTP_SSL(host, port, timeout=25)
-    else:
-        srv = smtplib.SMTP(host, port, timeout=25)
-        if tls: srv.starttls()
-    try:
-        if oauth:
-            token = xoauth2_string(user, gmail_access_token(settings))
-            code, resp = srv.docmd("AUTH XOAUTH2 " + token)
-            if code != 235:
-                raise smtplib.SMTPAuthenticationError(code, resp)
-        elif user:
-            srv.login(user, pw)
-        srv.send_message(msg)
-    finally:
-        try: srv.quit()
-        except Exception: pass
+    def _once():
+        srv = None
+        try:
+            if tls and port == 465:
+                srv = smtplib.SMTP_SSL(host, port, timeout=25)
+            else:
+                srv = smtplib.SMTP(host, port, timeout=25)
+                if tls: srv.starttls()
+            if oauth:
+                token = xoauth2_string(user, gmail_access_token(settings))
+                code, resp = srv.docmd("AUTH XOAUTH2 " + token)
+                if code != 235:
+                    raise smtplib.SMTPAuthenticationError(code, resp)
+            elif user:
+                srv.login(user, pw)
+            srv.send_message(msg)
+        finally:
+            if srv is not None:
+                try: srv.quit()
+                except Exception: pass
+    # One retry on a fresh connection for transient transport failures
+    # (server disconnect, connection reset/timeout — e.g. wifi drops).
+    # Auth and permanent SMTP rejections are not transient: fail fast.
+    # NOTE: every smtplib exception inherits OSError, so permanent SMTP
+    # responses (auth 535, data/recipient rejections) must be excluded
+    # explicitly — only transport-level failures are transient.
+    _transient = (smtplib.SMTPServerDisconnected, ConnectionError, TimeoutError, OSError)
+    for _attempt in range(2):
+        try:
+            _once()
+            break
+        except smtplib.SMTPResponseException:
+            raise  # auth/permanent rejection: retrying cannot help
+        except _transient:
+            if _attempt:
+                raise
+            time.sleep(2)
     return f"{'gmail-oauth' if oauth else 'smtp'}:{host}:{application.get('recipient','')}"
 
 # --- Inbox -----------------------------------------------------------------

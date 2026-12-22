@@ -1,5 +1,25 @@
 # Changelog
 
+## v1.1.21 - Network healing: SMTP retry, honest blocker, no cooldown on outages
+
+### Fixes
+- **SMTP send retries once on a fresh connection** after transport failures
+  (server disconnect, connection reset/timeout — e.g. wifi drops). Permanent
+  SMTP responses (auth, recipient/data rejections) still fail fast; note every
+  smtplib exception inherits OSError, so response exceptions are excluded
+  explicitly.
+- **"SMTP send failing" blocker clears after a later success:** it now flags
+  only when the latest send outcome is a failure (counting attempts since the
+  last successful submission), mirroring the IMAP blocker. A transient
+  disconnect that sends fine seconds later no longer warns forever.
+- **No no-email cooldown on network failure:** detail enrichment reports
+  whether the page was actually fetched; the 72-hour no-email cooldown (cloud
+  producer, unattended gate, manual-handoff recheck) now applies only on a
+  successful fetch with no listed email. Outages simply retry next scan.
+- **MyJobMag fetcher bails after 3 consecutive page failures**, returning
+  whatever the feed already produced instead of dragging the scan through
+  sequential timeouts while the network is down.
+
 ## v1.1.20 - Per-run production safety net, paced LinkedIn, graceful ReliefWeb
 
 ### Highlights

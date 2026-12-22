@@ -43,13 +43,23 @@ def compute(settings=None, profile=None):
                     "title": "Profile incomplete — matching is only a preview",
                     "detail": "Missing: " + ", ".join(missing_p) + ".",
                     "view": "profile", "fix": "profile_from_cv"})
-    failed_sends = n("SELECT COUNT(*) FROM app_events WHERE event='Send failed'")
-    if failed_sends:
-        ev = db.row("SELECT detail FROM app_events WHERE event='Send failed' ORDER BY created_at DESC LIMIT 1") or {}
-        out.append({"id": "smtp-send-failing", "severity": "warning",
-                    "title": f"SMTP send failing ({failed_sends} failed attempt{'s' if failed_sends>1 else ''})",
-                    "detail": (ev.get("detail") or "")[:220],
-                    "view": "settings", "fix": "diagnose"})
+    # Only warn when the LATEST send outcome is a failure: a transient
+    # disconnect (wifi drop) that later sends fine must not flag forever.
+    # Mirrors the IMAP blocker below.
+    _last_fail = db.row("SELECT created_at, detail FROM app_events WHERE event='Send failed' "
+                        "ORDER BY created_at DESC LIMIT 1")
+    if _last_fail:
+        _ok_row = db.row("SELECT MAX(created_at) AS mx FROM app_events "
+                         "WHERE event IN ('Submitted by email', 'Corrected resend sent')") or {}
+        _ok_at = _ok_row.get("mx") or ""
+        if not _ok_at or (_last_fail.get("created_at") or "") > _ok_at:
+            _cnt_row = db.row("SELECT COUNT(*) AS c FROM app_events WHERE event='Send failed' "
+                              "AND created_at>?", (_ok_at,))
+            failed_sends = int((_cnt_row or {}).get("c") or 0) or 1
+            out.append({"id": "smtp-send-failing", "severity": "warning",
+                        "title": f"SMTP send failing ({failed_sends} failed attempt{'s' if failed_sends>1 else ''} since last successful send)",
+                        "detail": (_last_fail.get("detail") or "")[:220],
+                        "view": "settings", "fix": "diagnose"})
     last_run = db.row("SELECT detail FROM agent_runs ORDER BY started_at DESC LIMIT 1") or {}
     if last_run.get("detail") and "errors:" in (last_run.get("detail") or ""):
         out.append({"id": "source-errors", "severity": "warning",

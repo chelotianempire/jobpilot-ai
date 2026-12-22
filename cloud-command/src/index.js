@@ -230,6 +230,33 @@ export default {
         return json({ ok: false, error: e.message || String(e) }, 500);
       }
     }
+    if (url.pathname === "/api/schedule") {
+      // Pause/resume via the Worker secret GITHUB_TOKEN (a classic token
+      // with repo+workflow scopes): fine-grained browser tokens 403 on
+      // the enable/disable endpoint ("Resource not accessible by
+      // personal access token") even with Actions granted, while a
+      // workflow-scoped token succeeds. Caller auth = same repo-write
+      // verification as /api/hub.
+      if (request.method !== "POST") return json({ ok: false, error: "Method not allowed" }, 405);
+      const token = bearerToken(request);
+      const auth = await verifyRepoWrite(env, token);
+      if (!auth.ok) return json({ ok: false, error: auth.error }, auth.status);
+      if (!env.GITHUB_TOKEN) {
+        return json({ ok: false, error: "Worker secret GITHUB_TOKEN is not configured (npx wrangler secret put GITHUB_TOKEN)." }, 501);
+      }
+      let body = {};
+      try { body = await request.json(); } catch { body = {}; }
+      const enabled = body.enabled !== false;
+      const { owner, repo } = repoVars(env);
+      const verb = enabled ? "enable" : "disable";
+      const r = await ghFetch(env, `/repos/${owner}/${repo}/actions/workflows/jobpilot-agent.yml/${verb}`, env.GITHUB_TOKEN, { method: "PUT" });
+      if (!r.ok) {
+        let msg = "";
+        try { msg = (await r.json())?.message || ""; } catch { msg = ""; }
+        return json({ ok: false, error: `GitHub enable/disable failed (${r.status}). ${msg}`.trim() }, 502);
+      }
+      return json({ ok: true, enabled });
+    }
     if (url.pathname.startsWith("/api/")) {
       return json({ ok: false, error: "Not found" }, 404);
     }

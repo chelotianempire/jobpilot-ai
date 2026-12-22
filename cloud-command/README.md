@@ -53,6 +53,14 @@ Live at: **https://jobpilot-command.quickserviceslqs.workers.dev**
 2. Worker secret (uses the same key as GitHub's `JOBPILOT_DATA_KEY`):
    `cd cloud-command && npx wrangler secret put JOBPILOT_DATA_KEY`
    (paste the contents of `%LOCALAPPDATA%\JobPilotAI\data\cloud-data.key`).
+   Also set `GITHUB_TOKEN` (server-side pause/resume): fine-grained
+   browser tokens are rejected (403) by GitHub's workflow
+   enable/disable endpoint, so `/api/schedule` performs it with this
+   secret instead — a classic token / `gh` OAuth token with `repo` +
+   `workflow` scopes works:
+   `gh auth token | npx wrangler secret put GITHUB_TOKEN`
+   (rotate by re-setting the secret; the endpoint still requires the
+   caller's own repo-write token).
 3. Deploy: `cd cloud-command && npx wrangler deploy`
    (`wrangler.jsonc`: Worker `src/index.js` + assets `public/`).
 4. Open the URL, paste the token, Save & connect.

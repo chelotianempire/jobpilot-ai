@@ -75,6 +75,7 @@
   <div class="row between">
     <h1>JobPilot Cloud Command</h1>
     <span id="hubBadge" class="pill idle">not connected</span>
+    <span class="hint" id="hubBuild"></span>
   </div>
   <div class="sub">Remote command hub for scheduled cloud runs, reports, applications and the encrypted cloud data bundle — your PC can be off.</div>
 </header>
@@ -200,6 +201,7 @@ const $ = s => document.querySelector(s);
 const WF = "jobpilot-agent.yml";
 const KEY = {owner:"jpcc_owner", repo:"jpcc_repo", token:"jpcc_token"};
 const state = {timer:null, hub:null, meta:null, sha:"", runs:[], reports:[], reportName:null, activeRunId:null};
+const HUB_BUILD = "build 2026-12-22 pause-ladder v2";
 
 function esc(v){
   return String(v == null ? "" : v).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -589,25 +591,32 @@ $("#togglePause").onclick = e => act(e.currentTarget, async () => {
     return;
   }
   const verb = active ? "disable" : "enable";
-  // GitHub's enable/disable-workflow endpoints use PUT, not POST; a POST is
-  // unrouted and comes back as a misleading 404 ("repository not found").
-  // Some tokens also 404/403 the filename form — retry with the numeric id,
-  // then fall back to the repo-variable kill switch the workflow guard
-  // honours, then to parking the cron via a Contents commit (needs only
-  // Contents write, which every hub token already has).
-  try{
-    await gh(`${repoPath()}/actions/workflows/${WF}/${verb}`, {method: "PUT"});
-  }catch(e1){
-    let done = false;
-    if(state.workflowId){
-      try{ await gh(`${repoPath()}/actions/workflows/${state.workflowId}/${verb}`, {method: "PUT"}); done = true; }
-      catch(e2){ /* fall through */ }
-    }
-    if(!done){
-      try{ await setScheduleVar(active ? "false" : "true"); done = true; }
-      catch(e3){ await setCronPaused(active); done = true; }
-    }
-  }
+  // Ladder (each step labelled so the final error says where it failed):
+  //  1. Worker endpoint /api/schedule (server-side workflow-scoped token —
+  //     fine-grained browser tokens 403 on enable/disable by design)
+  //  2. Direct PUT by filename, then by numeric workflow id
+  //  3. Repo-variable kill switch the workflow guard honours
+  //  4. Cron-park via a Contents commit (needs only Contents write)
+  let done = false, lastErr = null;
+  const step = async (label, fn) => {
+    if(done) return;
+    try{ await fn(); done = true; }
+    catch(e){ lastErr = new Error(`${label}: ${e.message || e}`); }
+  };
+  await step("worker", async () => {
+    const r = await fetch("/api/schedule", {
+      method: "POST",
+      headers: {"Accept":"application/json", "Authorization":"Bearer " + token(), "Content-Type":"application/json"},
+      body: JSON.stringify({enabled: !active}),
+    });
+    const d = await r.json().catch(() => null);
+    if(!r.ok || !d || !d.ok) throw new Error((d && d.error) || `HTTP ${r.status}`);
+  });
+  await step("direct-filename", () => gh(`${repoPath()}/actions/workflows/${WF}/${verb}`, {method: "PUT"}));
+  if(state.workflowId) await step("direct-id", () => gh(`${repoPath()}/actions/workflows/${state.workflowId}/${verb}`, {method: "PUT"}));
+  await step("repo-variable", () => setScheduleVar(active ? "false" : "true"));
+  await step("cron-park", () => setCronPaused(active));
+  if(!done) throw lastErr || new Error("Pause/resume failed at every step.");
   toast(active ? "Cloud schedule paused." : "Cloud schedule resumed.");
   await loadWorkflow();
 });
@@ -667,6 +676,7 @@ async function checkHealth(){
 }
 
 loadPrefs();
+{ const hb = $("#hubBuild"); if(hb) hb.textContent = "· " + HUB_BUILD; }
 checkHealth();
 if(token()){
   refreshAll();

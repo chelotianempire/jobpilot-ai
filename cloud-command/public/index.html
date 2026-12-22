@@ -277,7 +277,9 @@ async function hubFetch(){
 async function loadWorkflow(){
   const wf = await gh(`${repoPath()}/actions/workflows/${WF}`);
   const pill = $("#wfState") || null;
-  const active = wf.state === "active";
+  const cronPaused = localStorage.getItem("jpcc_cron_paused") === "1";
+  state.cronPaused = cronPaused;
+  const active = wf.state === "active" && !cronPaused;
   state.workflowActive = active;
   state.workflowId = wf.id || null;
   $("#ovSchedule").innerHTML = `<span class="pill ${active ? "on" : "off"}">${active ? "Schedule ACTIVE" : "Schedule PAUSED"}</span>`;
@@ -546,19 +548,65 @@ $("#repairNow").onclick = e => act(e.currentTarget, async () => {
   toast("Repair & resend dispatched ✓ — check the run log for counts.");
   setTimeout(refreshAll, 8000);
 });
+async function setScheduleVar(value){
+  const path = `${repoPath()}/actions/variables/JOBPILOT_ACTIONS_SCHEDULE`;
+  const body = JSON.stringify({name:"JOBPILOT_ACTIONS_SCHEDULE", value});
+  try{ await gh(path, {method:"POST", body}); }
+  catch(e){
+    if(/422/.test(e.message || "")) await gh(path, {method:"PATCH", body});
+    else throw e;
+  }
+}
+async function setCronPaused(pausing){
+  // Last-resort pause that only needs Contents write: park the cron on
+  // Feb 29 (effectively never) and restore the saved cron on resume.
+  const {sha, text} = await loadCron();
+  const m = text.match(/cron:\s*"([^"]+)"/);
+  if(!m) throw new Error("No cron line found in the workflow file — cannot park the schedule.");
+  let next;
+  if(pausing){
+    localStorage.setItem("jpcc_saved_cron", m[1]);
+    next = text.replace(/cron:\s*"[^"]+"/, `cron: "0 0 29 2 *"`);
+  }else{
+    const saved = localStorage.getItem("jpcc_saved_cron") || "*/30 * * * *";
+    next = text.replace(/cron:\s*"[^"]+"/, `cron: "${saved}"`);
+  }
+  await gh(`${repoPath()}/contents/.github/workflows/${WF}`, {method: "PUT", body: JSON.stringify({
+    message: pausing ? "Cloud Command: pause schedule (cron parked)" : "Cloud Command: resume schedule (cron restored)",
+    content: textToB64(next), sha, branch: "main"})});
+  localStorage.setItem("jpcc_cron_paused", pausing ? "1" : "0");
+  if(!pausing) localStorage.removeItem("jpcc_saved_cron");
+}
 $("#togglePause").onclick = e => act(e.currentTarget, async () => {
-  const active = !!state.workflowActive;
-  const verb = active ? "disable" : "enable";
+  const cronPaused = localStorage.getItem("jpcc_cron_paused") === "1";
+  const active = !cronPaused && !!state.workflowActive;
   if(active && !confirm("Pause the cloud schedule? No scheduled scans will run until you resume.")) return;
   if(!active && !confirm("Resume the cloud schedule?")) return;
+  if(cronPaused){
+    await setCronPaused(false);
+    toast("Cloud schedule resumed (cron restored).");
+    await loadWorkflow();
+    return;
+  }
+  const verb = active ? "disable" : "enable";
   // GitHub's enable/disable-workflow endpoints use PUT, not POST; a POST is
   // unrouted and comes back as a misleading 404 ("repository not found").
-  // Some tokens also 404 the filename form — retry once with the numeric id.
+  // Some tokens also 404/403 the filename form — retry with the numeric id,
+  // then fall back to the repo-variable kill switch the workflow guard
+  // honours, then to parking the cron via a Contents commit (needs only
+  // Contents write, which every hub token already has).
   try{
     await gh(`${repoPath()}/actions/workflows/${WF}/${verb}`, {method: "PUT"});
-  }catch(e){
-    if(!state.workflowId || !/404/.test(e.message || "")) throw e;
-    await gh(`${repoPath()}/actions/workflows/${state.workflowId}/${verb}`, {method: "PUT"});
+  }catch(e1){
+    let done = false;
+    if(state.workflowId){
+      try{ await gh(`${repoPath()}/actions/workflows/${state.workflowId}/${verb}`, {method: "PUT"}); done = true; }
+      catch(e2){ /* fall through */ }
+    }
+    if(!done){
+      try{ await setScheduleVar(active ? "false" : "true"); done = true; }
+      catch(e3){ await setCronPaused(active); done = true; }
+    }
   }
   toast(active ? "Cloud schedule paused." : "Cloud schedule resumed.");
   await loadWorkflow();

@@ -1,5 +1,30 @@
 # Changelog
 
+## v1.1.20 - Per-run production safety net, paced LinkedIn, graceful ReliefWeb
+
+### Highlights
+- **Cloud runs always produce something:** after a 0-conversion scan, stored
+  gate-passing emailed jobs are drained through the existing unattended gates
+  until one queues to send; if none pass, the best eligible emailed job is
+  prepared as an approval-only fallback draft. No standards lowered, no
+  duplicate sends, and a run with no eligible job anywhere still honestly
+  produces nothing.
+- **LinkedIn paced:** one rotated term × one past-week page per run, stopping
+  at the first 403/429 (source-health backoff defers later runs) instead of
+  bursting 4 requests into HTTP 429.
+- **ReliefWeb appname:** the jobs API now requires a pre-approved appname.
+  Settings → Automation gains a ReliefWeb API appname field (persisted via
+  DEFAULT_SETTINGS); an unapproved-appname 403 parks the source quietly for
+  7 days instead of erroring every run, and saving an approved appname
+  retries immediately.
+- **Confirmed schedule pause:** the in-app backend polls GitHub until the
+  workflow state actually flips and reports confirmed vs pending. Pausing
+  never cancels an in-flight run — it finishes, and scheduled work picks up
+  on resume (wording made explicit in both hubs).
+- **Local boards stay fresh:** BrighterMonday joins MyJobMag, CareerPoint,
+  Corporate Staffing and Jobs in Kenya on the every-scan fast lane, so a
+  high-fetch/zero-new run no longer defers the source for later scans.
+
 ## v1.1.19 - Cloud pause fixed and daily reports scoped to today
 
 ### Fixes

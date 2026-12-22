@@ -78,7 +78,7 @@ def _parse_utc(value):
 # Two-lane cadence: email-rich fast-lane boards run EVERY scan (new ads
 # roll off their latest-N windows quickly); slow-lane sources run every
 # second due scan so the shared detail-enrichment budget stays focused.
-_FAST_SOURCES = {"careerpoint", "corporate_staffing", "jobsinkenya", "myjobmag"}
+_FAST_SOURCES = {"careerpoint", "corporate_staffing", "jobsinkenya", "myjobmag", "brightermonday"}
 _SLOW_SOURCES = {"remotive", "remoteok", "arbeitnow", "linkedin", "reliefweb",
                  "jobicy", "himalayas", "wwr"}
 

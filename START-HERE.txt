@@ -1,4 +1,4 @@
-JobPilot AI v1.1.19 - quick start
+JobPilot AI v1.1.20 - quick start
 ================================
 
 1. Double-click JobPilotAI.exe
@@ -69,6 +69,18 @@ v1.1.19 fixes the Cloud Hub "Pause schedule" button: GitHub needs PUT for
 enable/disable, and a POST produced a misleading 404. Daily cloud reports now
 cover only work since the last successful report, so yesterday's activity is
 not repeated today.
+
+v1.1.20 adds a per-run production safety net for cloud runs (stored
+gate-passing backlog is drained after a 0-conversion scan, else the best
+eligible job becomes an approval-only fallback draft — never an unattended
+send outside the existing gates), paced LinkedIn fetching (one search per
+run, stops on rate limits instead of bursting into 429s), graceful
+ReliefWeb handling (paste an approved ReliefWeb appname in Settings →
+Automation to re-enable it; unapproved stays quietly off), and confirmed
+cloud-schedule pause (the backend waits for GitHub to confirm the flipped
+state; pausing never cancels an in-flight run — it finishes and scheduled
+work picks up on resume). BrighterMonday joins MyJobMag on the every-scan
+fast lane so fresh local boards are not deferred after an all-known run.
 
 v1.1.18 makes each scan surface fresh work instead of rescoring the same
 saturated listings: already-applied, closed, expired and no-email jobs now

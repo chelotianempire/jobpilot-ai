@@ -2408,6 +2408,7 @@ assert '${verb}`, {method: "PUT"}' in _hub_src
 # the backend waits for GitHub to confirm the flipped state before reporting.
 _pause_src = _cs_src.split("def set_schedule_enabled(enabled):", 1)[1].split("\ndef ", 1)[0]
 assert "/cancel" not in _pause_src, "pause must never cancel a run"
+assert "_auth_ts" in _cs_src and "stale meta.json" in _cs_src, "sync tick must re-check bundle ts authoritatively"
 assert "confirmed" in _pause_src and "schedule_state(timeout=10)" in _pause_src, _pause_src[-800:]
 _app_src2 = (_root / "static" / "app.js").read_text(encoding="utf-8")
 assert "does NOT cancel" in _app_src2 and "does NOT cancel" in _hub_src

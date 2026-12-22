@@ -1077,6 +1077,16 @@ def auto_sync_tick(settings=None):
         if _workflow_running():
             return {"action": "deferred-cloud-run"}
         if marker and remote_ts != marker:
+            # raw.githubusercontent can serve a stale meta.json right after
+            # our own push (CDN lag), which would latch a false conflict.
+            # Re-check authoritatively via the GitHub contents API first.
+            try:
+                _auth_ts = str((bundle_meta() or {}).get("updated_at") or "")
+            except Exception:
+                _auth_ts = ""
+            if _auth_ts:
+                remote_ts = _auth_ts
+        if marker and remote_ts != marker:
             msg = ("Cloud bundle changed while local edits were unsynced - automatic sync paused. "
                    "Use Sync PC from cloud or Sync cloud from PC to resolve.")
             state.update({"conflict": True, "last_error": msg, "last_action": "conflict"})

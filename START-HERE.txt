@@ -1,4 +1,4 @@
-JobPilot AI v1.1.22 - quick start
+JobPilot AI v1.1.23 - quick start
 ================================
 
 1. Double-click JobPilotAI.exe
@@ -69,6 +69,10 @@ v1.1.19 fixes the Cloud Hub "Pause schedule" button: GitHub needs PUT for
 enable/disable, and a POST produced a misleading 404. Daily cloud reports now
 cover only work since the last successful report, so yesterday's activity is
 not repeated today.
+
+v1.1.23 fixes auto-sync latching a false conflict after its own push: the
+bundle timestamp is re-checked via the GitHub contents API (not the CDN)
+before declaring divergence, so local/cloud sync resumes cleanly.
 
 v1.1.22 hardens cloud-bundle save-back: the encrypted push now retries
 transient rejections (e.g. GH013 push races) up to 3 times instead of losing

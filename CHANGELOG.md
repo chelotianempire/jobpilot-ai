@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.1.23 - Auto-sync no longer latches false conflicts after its own push
+
+### Fixes
+- **Stale CDN meta caused false divergence:** the auto-sync tick compared the
+  local marker against `meta.json` fetched from raw.githubusercontent, which
+  can serve the pre-push timestamp for a while after our own push — latching
+  a conflict on the next tick. On any marker mismatch the tick now re-checks
+  the timestamp authoritatively via the GitHub contents API (`bundle_meta`)
+  before declaring divergence.
+
 ## v1.1.22 - Bundle save-back retries transient push rejections
 
 ### Fixes

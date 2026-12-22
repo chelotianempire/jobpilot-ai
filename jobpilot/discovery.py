@@ -2181,22 +2181,28 @@ def parse_linkedin_jobs(html_text):
 
 
 def fetch_linkedin():
-    """Logged-out guest endpoint; rotates profile terms with a persistent
-    cursor and treats rate limits as a source error, never an app failure."""
+    """Logged-out guest endpoint, deliberately paced: ONE rotated term, ONE
+    page (past week) per run. LinkedIn rate-limits bursts (HTTP 429) from
+    shared/cloud egress IPs, so this fetcher asks for little each run and
+    stops at the first 403/429 instead of hammering — the agent's
+    source-health backoff then defers LinkedIn for later runs. Terms rotate
+    via the persistent cursor, so coverage accumulates across runs."""
     p = current_profile()
     target = search_target(p)
     location = target.get("city") or target.get("country") or "Kenya"
-    terms = _rotate_persistent(hunt_terms(p), "linkedin", 2) or ["accountant"]
+    terms = _rotate_persistent(hunt_terms(p), "linkedin", 1) or ["accountant"]
     seen, last_err = {}, None
     for term in terms:
-        for _start in (0, 25):
-            url = LINKEDIN_GUEST_JOBS + "?" + urllib.parse.urlencode(
-                {"keywords": term.replace("-", " "), "location": location, "start": _start})
-            try:
-                for j in parse_linkedin_jobs(_fetch_html_browser(url, timeout=20)):
-                    seen[j["url"]] = j
-            except Exception as e:
-                last_err = e
+        url = LINKEDIN_GUEST_JOBS + "?" + urllib.parse.urlencode(
+            {"keywords": term.replace("-", " "), "location": location,
+             "start": 0, "f_TPR": "r604800"})
+        try:
+            for j in parse_linkedin_jobs(_fetch_html_browser(url, timeout=20)):
+                seen[j["url"]] = j
+        except Exception as e:
+            last_err = e
+            if isinstance(e, urllib.error.HTTPError) and e.code in (403, 429):
+                break  # rate-limited/blocked: stop now, back off next runs
     if not seen and last_err is not None:
         raise last_err
     return list(seen.values())
@@ -2243,18 +2249,71 @@ def parse_reliefweb_json(data):
     return out
 
 
+def _reliefweb_appname():
+    """ReliefWeb requires a PRE-APPROVED appname on every API request
+    (AccessDenied 403 otherwise). Set reliefweb_appname in Settings once
+    ReliefWeb approves one (request form: docs.google.com/forms — see
+    apidoc.reliefweb.int). The unapproved default keeps the source quietly
+    off via _reliefweb_blocked instead of erroring on every run."""
+    try:
+        from . import db as _db
+        v = str((_db.get_settings() or {}).get("reliefweb_appname") or "").strip()
+        if v:
+            return v
+    except Exception:
+        pass
+    return "jobpilot-ai"
+
+
+def _reliefweb_blocked(appname):
+    """True when this appname was rejected as unapproved within the last
+    7 days — retrying sooner only earns more 403s. Saving a different
+    appname in Settings retries immediately."""
+    try:
+        st = _hunt_state_get("reliefweb_blocked", {}) or {}
+        if not isinstance(st, dict) or st.get("appname") != appname:
+            return False
+        at = datetime.datetime.fromisoformat(str(st.get("at") or "").replace("Z", "+00:00"))
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=datetime.timezone.utc)
+        return (datetime.datetime.now(datetime.timezone.utc) - at).days < 7
+    except Exception:
+        return False
+
+
 def fetch_reliefweb():
     """Rotated profile searches against ReliefWeb's public API. Kenya hits
     win; if a slice has none, its jobs are still returned (the agent's
-    scope/scoring decides) rather than discarded blind."""
+    scope/scoring decides) rather than discarded blind. An unapproved
+    appname (403) marks the source blocked for 7 days and returns quietly
+    — no error spam on every scheduled run."""
+    appname = _reliefweb_appname()
+    if _reliefweb_blocked(appname):
+        return []
     terms = _rotate_persistent(hunt_terms(current_profile()), "reliefweb", 2) or ["accountant"]
     seen, last_err = {}, None
     for term in terms:
         qs = urllib.parse.urlencode({
-            "appname": "jobpilot-ai", "profile": "list", "limit": 50,
+            "appname": appname, "profile": "list", "limit": 50,
             "query[value]": term.replace("-", " "), "query[operator]": "OR"})
         try:
             got = parse_reliefweb_json(_fetch_json(RELIEFWEB_API + "?" + qs, timeout=25))
+        except urllib.error.HTTPError as e:
+            _body = ""
+            try:
+                _body = e.read().decode("utf-8", "ignore")
+            except Exception:
+                pass
+            if e.code == 403 and "approved appname" in _body:
+                try:
+                    _hunt_state_set("reliefweb_blocked", {
+                        "appname": appname,
+                        "at": datetime.datetime.now(datetime.timezone.utc).isoformat()})
+                except Exception:
+                    pass
+                return []
+            last_err = e
+            continue
         except Exception as e:
             last_err = e
             continue

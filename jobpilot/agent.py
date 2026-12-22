@@ -350,6 +350,7 @@ class Agent:
                  "fresh_skipped_seen": 0, "fresh_skipped_no_email": 0, "fresh_skipped_applied": 0,
                  "fresh_skipped_closed": 0, "fresh_skipped_expired": 0, "source_deferred": 0,
                  "ai_review_skipped": 0, "handoffs_closed": 0,
+                 "backlog_tried": 0, "backlog_created": 0, "fallback_draft": 0,
                 "errors": []}
 
     def _pipe_inc(self, key, by=1):
@@ -671,6 +672,128 @@ class Agent:
         return {"ok": True, "converted": converted, "queued": queued, "blocked": blocked,
                 "expired": expired, "closed_no_email": closed_no_email, "handoffs_closed": closed_no_email,
                 "still_manual": still, "checked": len(apps)}
+
+    # -- cloud per-run production safety net ------------------------------------
+    # A scheduled run that fetches only ineligible/no-email listings would
+    # otherwise produce nothing, while gate-passing jobs discovered by earlier
+    # runs sit stored forever (runs only score jobs fetched in that run). The
+    # drain below revisits that stored backlog through the SAME unattended
+    # gates; the fallback draft guarantees the run still produces one reviewed
+    # application when no gate-passing backlog exists. Nothing is ever sent
+    # unattended outside the existing gates/dedupe/checklist.
+
+    def _backlog_candidates(self, fresh_only=True, limit=300):
+        """Stored jobs with a usable employer email and no application yet,
+        best stored match first. fresh_only=True drops terminal states and
+        jobs still inside a reviewed/no-email/seen cooldown (mirrors
+        _job_fresh_skip for stored rows, whose own email must not count as
+        'freshly listed')."""
+        rows = db.rows("""SELECT j.*, COALESCE(m.score,0) AS _mscore
+                          FROM jobs j LEFT JOIN matches m ON m.job_id=j.id
+                          LEFT JOIN applications a ON a.job_id=j.id
+                          WHERE a.id IS NULL AND COALESCE(j.apply_email,'')<>''
+                          ORDER BY _mscore DESC, j.discovered_at DESC LIMIT ?""", (limit,))
+        _terminal = {"applied", "closed", "expired", "discarded", "prepared", "manual"}
+        _now = datetime.now(timezone.utc)
+        out = []
+        for j in rows:
+            if (j.get("status") or "") == "discarded":
+                continue
+            if not _usable_board_email((j.get("apply_email") or "").strip()):
+                continue
+            st = (j.get("pipeline_state") or "active").strip().lower()
+            if st in _terminal:
+                continue
+            if fresh_only and st in ("no_email", "seen", "reviewed"):
+                nxt = _parse_utc(j.get("next_check_at") or "")
+                if nxt and nxt > _now:
+                    continue
+            cl = (j.get("closing_at") or "")[:10]
+            if cl and cl < _now.date().isoformat():
+                continue
+            out.append(j)
+        return out
+
+    def _backlog_drain(self, profile, settings):
+        """Cloud only: after a 0-conversion scan, rescore stored backlog jobs
+        (best first) through the normal _score_and_maybe_apply path — same
+        threshold, requirements gate, AI review, dedupe and checklist — until
+        one application is actually queued to send (bounded attempts/drafts).
+        Returns {tried, created, queued}."""
+        stats = {"tried": 0, "created": 0, "queued": 0}
+        if not _cloud_mode():
+            return stats
+        for job in self._backlog_candidates(fresh_only=True):
+            if stats["queued"] >= 1 or stats["created"] >= 3 or stats["tried"] >= 25:
+                break
+            stats["tried"] += 1
+            self._pipe_inc("backlog_tried")
+            try:
+                res = self._score_and_maybe_apply(job["id"], profile, settings)
+            except Exception as e:
+                with self._pipe_lock:
+                    self.pipeline["errors"].append(f"backlog-drain: {type(e).__name__}: {e}")
+                continue
+            app = (res or {}).get("_app") if res else None
+            if not app:
+                continue
+            stats["created"] += 1
+            self._pipe_inc("applications_created")
+            self._pipe_inc("backlog_created")
+            if app.get("method") == "manual":
+                self._pipe_inc("handoffs")
+            if res.get("_auto_approved"):
+                self._pipe_inc("auto_approved")
+            if res.get("_queued_send"):
+                self.enqueue_send(app["id"])
+                stats["queued"] += 1
+        if stats["created"]:
+            db.log_activity("apply",
+                            f"Backlog drain: {stats['created']} application(s) from stored jobs ({stats['queued']} queued to send)",
+                            f"Tried {stats['tried']} stored emailed job(s) after a 0-conversion scan — same unattended gates, no standards lowered.")
+        return stats
+
+    def _fallback_draft(self, profile):
+        """Cloud only: if a run still produced nothing, prepare the single
+        best stored emailed job that passes scoring hard constraints
+        (eligible/review band, deadline open) as an Awaiting-approval draft.
+        It is NEVER auto-approved or queued here — the user approves it in
+        the UI, and only then can it send. Returns {created, ...}."""
+        if not _cloud_mode():
+            return {"created": 0}
+        _tried = 0
+        for job in self._backlog_candidates(fresh_only=False):
+            if _tried >= 100:
+                break
+            _tried += 1
+            try:
+                res = score_job(profile, job)
+            except Exception:
+                continue
+            if res.get("recommendation") not in ("eligible", "review") or int(res.get("score") or 0) < 55:
+                continue
+            try:
+                app = prepare_application(job["id"], db.get_profile(), auto_approve=False)
+            except Exception as e:
+                with self._pipe_lock:
+                    self.pipeline["errors"].append(f"fallback-draft: {type(e).__name__}: {e}")
+                continue
+            if not app or app.get("method") != "email":
+                continue
+            if not _usable_board_email((app.get("recipient") or "").strip()):
+                continue
+            self._pipe_inc("applications_created")
+            self._pipe_inc("fallback_draft")
+            _mark_fresh_state(job["id"], "prepared",
+                              "fallback draft: run produced no sent application", 0)
+            db.add_event(app["id"], "Fallback draft (cloud)",
+                         "This run sent no application through the unattended gate, so the best eligible emailed job was prepared as a draft for your approval. It was NOT sent unattended.")
+            db.log_activity("apply",
+                            f"Fallback draft prepared: {job.get('title','')} at {job.get('company','')}",
+                            f"Score {res.get('score')} — awaiting your approval (not sent).")
+            return {"created": 1, "job_id": job["id"], "title": job.get("title", ""),
+                    "score": res.get("score")}
+        return {"created": 0}
 
     def send_pending(self, limit=25):
         """Send already-approved email drafts (status Prepared) right now.
@@ -1088,6 +1211,29 @@ class Agent:
                 except Exception as _e:
                     with self._pipe_lock:
                         self.pipeline["errors"].append(f"handoff-convert: {type(_e).__name__}: {_e}")
+            # Per-run production safety net (cloud): a run whose fresh fetch
+            # converted nothing first drains the stored gate-passing backlog
+            # (same gates, until one sends); if still nothing was produced,
+            # the best eligible emailed job becomes a fallback draft for the
+            # user's approval — never an unattended send outside the gates.
+            _bd = None; _fb = None
+            if _cloud_mode():
+                with self._pipe_lock:
+                    _created0 = self.pipeline.get("applications_created", 0)
+                _produced0 = bool(_created0 or (_ho and (_ho.get("queued") or _ho.get("converted"))))
+                if not _produced0:
+                    try: _bd = self._backlog_drain(profile, settings)
+                    except Exception as _e:
+                        with self._pipe_lock:
+                            self.pipeline["errors"].append(f"backlog-drain: {type(_e).__name__}: {_e}")
+                    with self._pipe_lock:
+                        _created0 = self.pipeline.get("applications_created", 0)
+                    _produced0 = bool(_created0 or (_ho and (_ho.get("queued") or _ho.get("converted"))))
+                if not _produced0:
+                    try: _fb = self._fallback_draft(profile)
+                    except Exception as _e:
+                        with self._pipe_lock:
+                            self.pipeline["errors"].append(f"fallback-draft: {type(_e).__name__}: {_e}")
             # drain the Email Agent queue for this scan's auto-approved sends
             if not (self._send_thread and self._send_thread.is_alive()):
                 self._send_thread = threading.Thread(target=self._send_loop, daemon=True, name="jobpilot-email-agent")
@@ -1127,6 +1273,10 @@ class Agent:
                       + (f"; corrected resends: {_rs.get('resent', 0)} sent, {_rs.get('failed', 0)} failed, {_rs.get('blocked', 0)} blocked" if _rs and (_rs.get('resent') or _rs.get('failed') or _rs.get('blocked')) else "")
                       + (f"; handoff queue: {_ho.get('converted', 0)} converted ({_ho.get('queued', 0)} queued to send), {_ho.get('blocked', 0)} gate-blocked, {_ho.get('still_manual', 0)} still manual, {_ho.get('closed_no_email', 0)} closed no-email"
                        if _ho else "")
+                      + (f"; backlog drain: {_bd.get('tried', 0)} tried, {_bd.get('created', 0)} created ({_bd.get('queued', 0)} queued to send)"
+                       if _bd and _bd.get('tried') else "")
+                      + (f"; fallback draft prepared: {_fb.get('title','')} (awaiting approval, not sent)"
+                       if _fb and _fb.get('created') else "")
                       + inbox_note)
             self.last_result = detail; self.last_scan_at = db.now_iso()
             db.execute("UPDATE agent_runs SET finished_at=?,status=?,detail=?,jobs_found=?,jobs_new=? WHERE id=?",

@@ -1271,7 +1271,7 @@ async function uploadAvatarFile(file){
 }
 async function saveSettingsForm(form){
   const fd = new FormData(form); const body = {};
-  for(const [k,v] of fd.entries()){ if(v!=="" || ["smtp_host","imap_host","ai_base_url","cloud_url","update_manifest_url","update_local_installer","tesseract_cmd","form_browser_path","career_pages","email_signature"].includes(k)) body[k]=v; }
+  for(const [k,v] of fd.entries()){ if(v!=="" || ["smtp_host","imap_host","ai_base_url","cloud_url","update_manifest_url","update_local_installer","tesseract_cmd","form_browser_path","career_pages","email_signature","reliefweb_appname"].includes(k)) body[k]=v; }
   form.querySelectorAll('input[name^="agent_ai_"]').forEach(c=>{ body[c.name] = c.checked ? "true" : "false"; });
   if(form.dataset.group === "AI agents") body.ai_models_pool = JSON.stringify(collectAiPool());
   const nc = form.querySelector('[name="notifications"]'); if(nc) body.notifications = nc.checked ? "true" : "false";

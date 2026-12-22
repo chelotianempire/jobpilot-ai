@@ -599,7 +599,8 @@ class Handler(BaseHTTPRequestHandler):
             # keys) are NOT clearable this way; they use their clear_* flags.
             _clearable = ("smtp_host","smtp_user","smtp_from","imap_host","imap_user",
                           "ai_base_url","cloud_url","update_manifest_url",
-                          "update_local_installer","tesseract_cmd","form_browser_path","career_pages","email_signature")
+                          "update_local_installer","tesseract_cmd","form_browser_path","career_pages","email_signature",
+                          "reliefweb_appname")
             patch = {k: v for k, v in (body or {}).items() if v not in (None, "") or k in _clearable}
             for k in _clearable:
                 if k in (body or {}): patch[k] = body[k]

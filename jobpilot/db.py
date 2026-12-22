@@ -350,6 +350,9 @@ DEFAULT_SETTINGS = {
     "agent_enabled": "false", "agent_interval": "300", "automation_mode": "hybrid",
     "match_threshold": "70", "sources": "remotive,remoteok,arbeitnow,myjobmag,brightermonday,jobwebkenya,careerpoint,jobsinkenya,careers,corporate_staffing,ajiraplex,fuzu,linkedin,reliefweb,jobicy,himalayas,wwr",
     "career_pages": "\n".join(DEFAULT_CAREER_PAGES),
+    # ReliefWeb jobs API: pre-approved appname (Settings -> Automation).
+    # Blank = unapproved default; the fetcher parks the source quietly.
+    "reliefweb_appname": "",
     "form_autosubmit_enabled": "false", "form_daily_cap": "3",
     "report_email": "", "daily_report_time": "18:00",
     "last_report_date": "", "last_cloud_report_at": "", "cloud_report_enabled": "true",

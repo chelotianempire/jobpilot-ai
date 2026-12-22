@@ -1209,6 +1209,102 @@ _okjob_row = db.row("SELECT * FROM jobs WHERE company='CloudEmailCo'")
 assert _okjob_row
 _met_ok, _reasons_ok = _agent_mod._cloud_requirements_met(_okjob_row, score_job(db.get_profile(), _okjob_row), db.get_profile())
 assert _met_ok, _reasons_ok
+# That scan produced applications, so the per-run safety net must not fire
+assert _pipe.get("backlog_tried", 0) == 0 and _pipe.get("fallback_draft", 0) == 0, _pipe
+
+# Cloud safety net: backlog drain sends a stored gate-passing job (skipping
+# cooldown jobs), and the fallback prepares a gate-failed-but-eligible job
+# as an approval-only draft — never an unattended send.
+_osmod.environ["JOBPILOT_CLOUD"] = "1"
+try:
+    _prof_full = db.get_profile(); _prof_full["cv_text"] = db.get_cv_text()
+    _cool_id, _ = db.upsert_job({"title": "Accountant", "company": "CooldownCo",
+        "url": "https://probe.example/cooldown", "description": _cloud_desc, "requirements": "",
+        "location": "Nairobi, Kenya", "arrangement": "On-site", "salary": "$6,000",
+        "apply_email": "hr@cooldown.co.ke", "source": "ProbeCloud", "published_at": ""})
+    db.execute("INSERT INTO matches(id,job_id,score,band,recommendation,created_at) VALUES(?,?,?,?,?,?)",
+               (db.new_id(), _cool_id, 90, "Strong match", "eligible", db.now_iso()))
+    db.set_job_state(_cool_id, "reviewed", "test cooldown", 24)
+    _drain_id, _ = db.upsert_job({"title": "Accountant", "company": "DrainGateCo",
+        "url": "https://probe.example/drain-gate", "description": _cloud_desc, "requirements": "",
+        "location": "Nairobi, Kenya", "arrangement": "On-site", "salary": "$6,000",
+        "apply_email": "hr@drain.co.ke", "source": "ProbeCloud", "published_at": ""})
+    db.execute("INSERT INTO matches(id,job_id,score,band,recommendation,created_at) VALUES(?,?,?,?,?,?)",
+               (db.new_id(), _drain_id, 95, "Strong match", "eligible", db.now_iso()))
+    _bd_stats = _agent_mod.AGENT._backlog_drain(_prof_full, db.get_settings())
+    assert _bd_stats.get("queued", 0) >= 1 and _bd_stats.get("created", 0) >= 1, _bd_stats
+    _dapp = db.row("SELECT a.* FROM applications a JOIN jobs j ON j.id=a.job_id WHERE j.company='DrainGateCo'")
+    assert _dapp and _dapp["method"] == "email" and _dapp["status"] == "Prepared", _dapp
+    assert db.row("SELECT a.id FROM applications a JOIN jobs j ON j.id=a.job_id WHERE j.company='CooldownCo'") is None
+    _snet_id, _ = db.upsert_job({"title": "Senior Accountant", "company": "SafetyNetCo",
+        "url": "https://probe.example/safety-net", "description": _cloud_desc, "requirements": "",
+        "location": "Nairobi, Kenya", "arrangement": "On-site", "salary": "$6,000",
+        "apply_email": "hr@safetynet.co.ke", "source": "ProbeCloud", "published_at": ""})
+    db.execute("INSERT INTO matches(id,job_id,score,band,recommendation,created_at) VALUES(?,?,?,?,?,?)",
+               (db.new_id(), _snet_id, 99, "Strong match", "eligible", db.now_iso()))
+    _snet_stats = _agent_mod.AGENT._fallback_draft(_prof_full)
+    assert _snet_stats.get("created") == 1 and _snet_stats.get("job_id") == _snet_id, _snet_stats
+    _snet_app = db.row("SELECT a.* FROM applications a JOIN jobs j ON j.id=a.job_id WHERE j.company='SafetyNetCo'")
+    assert _snet_app and _snet_app["method"] == "email" and _snet_app["status"] == "Awaiting approval" \
+        and _snet_app["recipient"] == "hr@safetynet.co.ke", _snet_app  # approval-only: never auto-sent
+finally:
+    if _cloud_prev is None: _osmod.environ.pop("JOBPILOT_CLOUD", None)
+    else: _osmod.environ["JOBPILOT_CLOUD"] = _cloud_prev
+
+# Source pacing/credentials: LinkedIn asks once per run and stops on 429;
+# ReliefWeb's unapproved-appname 403 parks the source quietly for 7 days
+# (retrying immediately once an approved appname is configured).
+import io as _io_mod, urllib.error as _ue_mod
+_li_calls = []
+_li_html = ('<li><a href="https://www.linkedin.com/jobs/view/accountant-test-123?refId=x">x</a>'
+            '<h3 class="base-search-card__title">Accountant</h3>'
+            '<h4 class="base-search-card__subtitle">TestCo</h4>'
+            '<span class="job-search-card__location">Nairobi, Kenya</span>'
+            '<time datetime="2026-12-20"></time></li>')
+_orig_li_fetch = _agent_mod.discovery._fetch_html_browser
+_agent_mod.discovery._fetch_html_browser = lambda url, timeout=20: (_li_calls.append(url), _li_html)[1]
+try:
+    _li_jobs = _agent_mod.discovery.fetch_linkedin()
+    assert len(_li_calls) == 1 and len(_li_jobs) == 1 and _li_jobs[0]["company"] == "TestCo", (_li_calls, _li_jobs)
+    _li_calls.clear()
+    def _li_429(url, timeout=20):
+        _li_calls.append(url)
+        raise _ue_mod.HTTPError(url, 429, "Too Many Requests", {}, None)
+    _agent_mod.discovery._fetch_html_browser = _li_429
+    _li_raised = False
+    try:
+        _agent_mod.discovery.fetch_linkedin()
+    except _ue_mod.HTTPError as _e:
+        _li_raised = _e.code == 429
+    assert _li_raised and len(_li_calls) == 1, (_li_raised, _li_calls)  # stop, don't hammer
+finally:
+    _agent_mod.discovery._fetch_html_browser = _orig_li_fetch
+_rw_calls = []
+def _rw_blocked(url, timeout=25):
+    _rw_calls.append(url)
+    raise _ue_mod.HTTPError(url, 403, "Forbidden", {},
+                            _io_mod.BytesIO(b'{"error":{"message":"You are not using an approved appname."}}'))
+_orig_rw_fetch = _agent_mod.discovery._fetch_json
+_agent_mod.discovery._fetch_json = _rw_blocked
+try:
+    db.set_settings({"reliefweb_appname": ""})
+    _rw_hunt = _agent_mod.discovery._hunt_state_get("reliefweb_blocked", {}) or {}
+    if _rw_hunt.get("appname") == "jobpilot-ai":
+        _agent_mod.discovery._hunt_state_set("reliefweb_blocked", {})
+    assert _agent_mod.discovery.fetch_reliefweb() == [] and len(_rw_calls) == 1, _rw_calls  # quiet, no raise
+    assert _agent_mod.discovery.fetch_reliefweb() == [] and len(_rw_calls) == 1, _rw_calls  # 7-day grace: no retry
+    db.set_settings({"reliefweb_appname": "approved-test-app"})
+    _rw_data = {"data": [{"fields": {"title": "Accountant", "url": "https://reliefweb.int/node/999",
+                                     "source": [{"shortname": "UNDP"}], "country": [{"name": "Kenya"}],
+                                     "date": {"first-posted": "2026-12-20"},
+                                     "body": "Accountant needed in Nairobi."}}]}
+    _agent_mod.discovery._fetch_json = lambda url, timeout=25: (_rw_calls.append(url), _rw_data)[1]
+    _rw_jobs = _agent_mod.discovery.fetch_reliefweb()
+    assert len(_rw_jobs) == 1 and "appname=approved-test-app" in _rw_calls[-1], (_rw_jobs, _rw_calls)
+finally:
+    _agent_mod.discovery._fetch_json = _orig_rw_fetch
+    db.set_settings({"reliefweb_appname": ""})
+    _agent_mod.discovery._hunt_state_set("reliefweb_blocked", {})
 
 # Skills matching is word-boundary based + accounting-aware: "hr" inside
 # "through" and "aws" inside "laws" are not skills, and an accounts-payable /

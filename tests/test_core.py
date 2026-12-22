@@ -1628,15 +1628,8 @@ assert _disc._ats_target("https://jobs.smartrecruiters.com/Acme")[0] == "smartre
 _wdt = _disc._ats_target("https://acme.wd1.myworkdayjobs.com/en-US/Careers/jobs")
 assert _wdt[0] == "workday" and _wdt[2][0] == "Careers", _wdt
 
-# Key-gated search parsers (inert fetchers return [] without keys — no network)
-_sp = _disc.parse_serpapi_json({"jobs_results": [{"title": "Accountant", "company_name": "SpCo",
-    "description": "Nairobi", "location": "Nairobi", "share_link": "https://example.com/sp1"}]})
-assert _sp and _sp[0]["source"] == "Google Jobs" and _sp[0]["url"] == "https://example.com/sp1", _sp
-_az = _disc.parse_adzuna_json({"results": [{"title": "Finance Officer",
-    "company": {"display_name": "AzCo"}, "description": "Excel", "location": {"display_name": "Nairobi"},
-    "redirect_url": "https://example.com/az1", "created": "2026-12-03T00:00:00Z"}]})
-assert _az and _az[0]["company"] == "AzCo" and _az[0]["published_at"] == "2026-12-03", _az
-assert _disc.fetch_serpapi() == [] and _disc.fetch_adzuna() == []  # no keys in test settings
+# SerpApi/Adzuna removed entirely (key signups demanded card/phone verification)
+assert "serpapi" not in _disc.FETCHERS and "adzuna" not in _disc.FETCHERS
 
 # Keyless free APIs: Jobicy + Himalayas parsers (live-checked shapes)
 _jb = _disc.parse_jobicy_json({"jobs": [{"jobTitle": "Finance Officer", "companyName": "JbCo",
@@ -1686,8 +1679,9 @@ db._migrate_sources(_mc)
 _msrc = _mc.execute("SELECT v FROM settings WHERE k='sources'").fetchone()[0]
 assert all(x in _msrc.split(",") for x in ("careerpoint", "jobsinkenya", "corporate_staffing",
                                              "ajiraplex", "fuzu", "linkedin", "reliefweb",
-                                             "serpapi", "adzuna", "jobicy", "himalayas", "wwr")), _msrc
-assert _mc.execute("SELECT v FROM settings WHERE k='sources_version'").fetchone()[0] == "6"
+                                             "jobicy", "himalayas", "wwr")), _msrc
+assert "serpapi" not in _msrc.split(",") and "adzuna" not in _msrc.split(","), _msrc
+assert _mc.execute("SELECT v FROM settings WHERE k='sources_version'").fetchone()[0] == "7"
 # Seeded employer watchlist: fills an empty career_pages once, never overwrites user edits
 _mc.execute("CREATE TABLE IF NOT EXISTS settings2(k TEXT PRIMARY KEY, v TEXT)")
 _cp = _mc.execute("SELECT v FROM settings WHERE k='career_pages'").fetchone()

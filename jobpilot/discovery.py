@@ -2268,99 +2268,6 @@ def fetch_reliefweb():
     return ke or jobs
 
 
-# --- SerpApi Google Jobs + Adzuna (optional keys, inert without) ------------
-def _api_keys():
-    try:
-        from . import db as _db
-        if getattr(_db, "_conn", None) is None:
-            return {}
-        return _db.get_settings()
-    except Exception:
-        return {}
-
-
-def parse_serpapi_json(data):
-    out, seen = [], set()
-    for j in ((data or {}).get("jobs_results") or []):
-        if not isinstance(j, dict) or not (j.get("title") or ""):
-            continue
-        url = j.get("share_link") or ""
-        opts = j.get("apply_options") or []
-        if not url and isinstance(opts, list) and opts and isinstance(opts[0], dict):
-            url = opts[0].get("link") or ""
-        if url in seen:
-            continue
-        seen.add(url)
-        desc = strip_html(j.get("description") or "")
-        det = j.get("detect_extensions") or {}
-        out.append({"title": strip_html(j.get("title") or ""),
-                    "company": strip_html(j.get("company_name") or ""),
-                    "description": desc[:12000], "requirements": "",
-                    "location": j.get("location") or "", "arrangement": "",
-                    "salary": "", "url": url, "apply_email": find_apply_email(desc),
-                    "source": "Google Jobs", "published_at": "",
-                    "closing_at": find_deadline(desc)})
-    return out
-
-
-def fetch_serpapi():
-    """Google Jobs via SerpApi (free tier key in Settings). One rotated
-    profile search per scan keeps quota tiny; no key -> no network call."""
-    key = (_api_keys().get("serpapi_key") or "").strip()
-    if not key:
-        return []
-    _prof = current_profile()
-    _tgt = search_target(_prof)
-    _loc = _tgt.get("city") or _tgt.get("country") or "Kenya"
-    terms = _rotate_persistent(hunt_terms(_prof), "serpapi", 1) or ["accountant"]
-    _qs = urllib.parse.urlencode({
-        "engine": "google_jobs", "q": terms[0].replace("-", " ") + " " + _loc,
-        "num": 20, "api_key": key})
-    return parse_serpapi_json(_fetch_json("https://serpapi.com/search.json?" + _qs, timeout=25))
-
-
-def parse_adzuna_json(data):
-    out, seen = [], set()
-    for j in ((data or {}).get("results") or []):
-        if not isinstance(j, dict) or not (j.get("title") or ""):
-            continue
-        url = j.get("redirect_url") or ""
-        if url in seen:
-            continue
-        seen.add(url)
-        comp = j.get("company") if isinstance(j.get("company"), dict) else {}
-        loc = j.get("location") if isinstance(j.get("location"), dict) else {}
-        desc = strip_html(j.get("description") or "")
-        sal = j.get("salary_min")
-        out.append({"title": strip_html(j.get("title") or ""),
-                    "company": strip_html(comp.get("display_name") or ""),
-                    "description": desc[:12000], "requirements": "",
-                    "location": loc.get("display_name") or "", "arrangement": j.get("contract_type") or "",
-                    "salary": str(int(sal)) if isinstance(sal, (int, float)) and sal else "",
-                    "url": url, "apply_email": find_apply_email(desc),
-                    "source": "Adzuna", "published_at": str(j.get("created") or "")[:10],
-                    "closing_at": find_deadline(desc)})
-    return out
-
-
-def fetch_adzuna():
-    """Adzuna jobs API (app id+key in Settings). No credentials -> []."""
-    _s = _api_keys()
-    _aid = (_s.get("adzuna_app_id") or "").strip()
-    _akey = (_s.get("adzuna_app_key") or "").strip()
-    if not _aid or not _akey:
-        return []
-    _prof = current_profile()
-    _tgt = search_target(_prof)
-    _country = "ke" if (_tgt.get("country") or "Kenya").lower().startswith("kenya") else "ke"
-    terms = _rotate_persistent(hunt_terms(_prof), "adzuna", 1) or ["accountant"]
-    _qs = urllib.parse.urlencode({
-        "app_id": _aid, "app_key": _akey, "results_per_page": 50,
-        "what": terms[0].replace("-", " "), "content-type": "application/json"})
-    return parse_adzuna_json(_fetch_json(
-        f"https://api.adzuna.com/v1/api/jobs/{_country}/search/1?" + _qs, timeout=25))
-
-
 # --- Keyless free job APIs: Jobicy, Himalayas, We Work Remotely --------------
 # No account, no card, no phone verification for any of these. Terms:
 #  - Jobicy (jobicy.com/api/jobs): credit Jobicy + keep apply links pointing
@@ -2484,7 +2391,6 @@ FETCHERS = {
     "jobsinkenya": fetch_jobsinkenya, "careers": fetch_career_pages,
     "corporate_staffing": fetch_corporate_staffing, "ajiraplex": fetch_ajiraplex,
     "fuzu": fetch_fuzu, "linkedin": fetch_linkedin, "reliefweb": fetch_reliefweb,
-    "serpapi": fetch_serpapi, "adzuna": fetch_adzuna,
     "jobicy": fetch_jobicy, "himalayas": fetch_himalayas, "wwr": fetch_wwr,
 }
 

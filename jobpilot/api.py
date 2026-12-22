@@ -104,10 +104,6 @@ def _pub_settings(s):
     out.pop("ocr_space_key", None)
     out["github_token_set"] = bool(s.get("github_token"))
     out.pop("github_token", None)
-    out["serpapi_key_set"] = bool(s.get("serpapi_key"))
-    out["adzuna_app_id_set"] = bool(s.get("adzuna_app_id"))
-    out["adzuna_app_key_set"] = bool(s.get("adzuna_app_key"))
-    out.pop("serpapi_key", None); out.pop("adzuna_app_id", None); out.pop("adzuna_app_key", None)
     return out
 
 def agent_status():

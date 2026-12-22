@@ -79,7 +79,7 @@ def _parse_utc(value):
 # roll off their latest-N windows quickly); slow-lane sources run every
 # second due scan so the shared detail-enrichment budget stays focused.
 _FAST_SOURCES = {"careerpoint", "corporate_staffing", "jobsinkenya", "myjobmag"}
-_SLOW_SOURCES = {"remotive", "remoteok", "arbeitnow", "linkedin", "reliefweb", "serpapi", "adzuna",
+_SLOW_SOURCES = {"remotive", "remoteok", "arbeitnow", "linkedin", "reliefweb",
                  "jobicy", "himalayas", "wwr"}
 
 

@@ -302,13 +302,6 @@ def _migrate_sources(c):
             if "reliefweb" not in cur:
                 cur.append("reliefweb")
             version = 4
-        if version < 5 and any(x in cur for x in ("myjobmag", "brightermonday", "careerpoint")):
-            # Key-gated search APIs (SerpApi Google Jobs, Adzuna): inert
-            # without keys in Settings, active the moment keys are added.
-            for extra in ("serpapi", "adzuna"):
-                if extra not in cur:
-                    cur.append(extra)
-            version = 5
         if version < 6 and any(x in cur for x in ("myjobmag", "brightermonday", "careerpoint")):
             # Keyless free remote APIs (no account/card/phone): Jobicy,
             # Himalayas, We Work Remotely RSS.
@@ -316,6 +309,14 @@ def _migrate_sources(c):
                 if extra not in cur:
                     cur.append(extra)
             version = 6
+        if version < 7:
+            # SerpApi/Adzuna removed (key signups demanded card/phone
+            # verification): strip them from any migrated list and drop
+            # their stored keys outright.
+            cur = [x for x in cur if x not in ("serpapi", "adzuna")]
+            for _k in ("serpapi_key", "adzuna_app_id", "adzuna_app_key"):
+                c.execute("DELETE FROM settings WHERE k=?", (_k,))
+            version = 7
         if version:
             c.execute("INSERT OR REPLACE INTO settings(k,v) VALUES('sources_version',?)", (str(version),))
         seen = []
@@ -347,9 +348,8 @@ def execute(sql, args=()):
 # settings -----------------------------------------------------------------
 DEFAULT_SETTINGS = {
     "agent_enabled": "false", "agent_interval": "300", "automation_mode": "hybrid",
-    "match_threshold": "70", "sources": "remotive,remoteok,arbeitnow,myjobmag,brightermonday,jobwebkenya,careerpoint,jobsinkenya,careers,corporate_staffing,ajiraplex,fuzu,linkedin,reliefweb,serpapi,adzuna,jobicy,himalayas,wwr",
+    "match_threshold": "70", "sources": "remotive,remoteok,arbeitnow,myjobmag,brightermonday,jobwebkenya,careerpoint,jobsinkenya,careers,corporate_staffing,ajiraplex,fuzu,linkedin,reliefweb,jobicy,himalayas,wwr",
     "career_pages": "\n".join(DEFAULT_CAREER_PAGES),
-    "serpapi_key": "", "adzuna_app_id": "", "adzuna_app_key": "",
     "form_autosubmit_enabled": "false", "form_daily_cap": "3",
     "report_email": "", "daily_report_time": "18:00",
     "last_report_date": "", "last_cloud_report_at": "", "cloud_report_enabled": "true",

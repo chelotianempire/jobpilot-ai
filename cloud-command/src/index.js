@@ -255,7 +255,19 @@ export default {
         try { msg = (await r.json())?.message || ""; } catch { msg = ""; }
         return json({ ok: false, error: `GitHub enable/disable failed (${r.status}). ${msg}`.trim() }, 502);
       }
-      return json({ ok: true, enabled });
+      // GitHub's workflow state can lag the PUT by a few seconds — poll
+      // briefly (cache-busted) so the hub only reports success once the
+      // state actually flipped, instead of the user watching a stale pill.
+      let confirmed = false, lastState = "";
+      for (let i = 0; i < 6; i++) {
+        const w = await ghFetch(env, `/repos/${owner}/${repo}/actions/workflows/jobpilot-agent.yml?ts=${Date.now()}`, env.GITHUB_TOKEN);
+        if (w.ok) {
+          lastState = (await w.json())?.state || "";
+          if ((enabled && lastState === "active") || (!enabled && lastState && lastState !== "active")) { confirmed = true; break; }
+        }
+        await new Promise((res) => setTimeout(res, 1500));
+      }
+      return json({ ok: true, enabled, confirmed, state: lastState });
     }
     if (url.pathname.startsWith("/api/")) {
       return json({ ok: false, error: "Not found" }, 404);

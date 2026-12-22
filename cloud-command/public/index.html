@@ -118,6 +118,7 @@
       <button id="refresh" class="ghost" type="button">Refresh</button>
       <label style="display:flex;gap:6px;align-items:center;margin:0"><input type="checkbox" id="autor" checked> auto-refresh</label>
     </div>
+    <p class="hint" id="schedProgress" style="display:none;margin-top:8px"></p>
     <p class="hint" style="margin:10px 0 0">“Run scan now” dispatches one cloud scan. “Generate report now” builds and emails the cloud report immediately. “Repair &amp; resend” rechecks previously delivered emails and resends corrected ones once. Pausing disables the scheduled workflow on GitHub; cloud data is untouched. Strict mutual exclusion: a cloud run skips while the local desktop lease is active (it expires automatically after ~4 minutes without a heartbeat), and local scans refuse while a cloud run is queued/running.</p>
   </section>
 
@@ -201,7 +202,7 @@ const $ = s => document.querySelector(s);
 const WF = "jobpilot-agent.yml";
 const KEY = {owner:"jpcc_owner", repo:"jpcc_repo", token:"jpcc_token"};
 const state = {timer:null, hub:null, meta:null, sha:"", runs:[], reports:[], reportName:null, activeRunId:null};
-const HUB_BUILD = "build 2026-12-22 pause-ladder v2";
+const HUB_BUILD = "build 2026-12-22 pause-ladder v3 (progress + confirm)";
 
 function esc(v){
   return String(v == null ? "" : v).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -238,7 +239,7 @@ async function gh(path, opts = {}){
   const r = await fetch("https://api.github.com" + path, {
     headers: {"Accept":"application/vnd.github+json", "X-GitHub-Api-Version":"2022-11-28",
               "Authorization":"Bearer " + token(), ...(opts.headers||{})},
-    method: opts.method || "GET", body: opts.body
+    method: opts.method || "GET", body: opts.body, cache: "no-store"
   });
   const txt = (r.status === 204) ? "" : await r.text();
   let body = null;
@@ -291,6 +292,7 @@ async function loadWorkflow(){
   $("#connErr").textContent = "";
   $("#hubBadge").className = "pill " + (active ? "on" : "off");
   $("#hubBadge").textContent = active ? "CONNECTED · ACTIVE" : "CONNECTED · PAUSED";
+  return active;
 }
 
 async function loadRuns(){
@@ -584,41 +586,85 @@ $("#togglePause").onclick = e => act(e.currentTarget, async () => {
   const active = !cronPaused && !!state.workflowActive;
   if(active && !confirm("Pause the cloud schedule? No scheduled scans will run until you resume.")) return;
   if(!active && !confirm("Resume the cloud schedule?")) return;
-  if(cronPaused){
-    await setCronPaused(false);
-    toast("Cloud schedule resumed (cron restored).");
-    await loadWorkflow();
-    return;
-  }
-  const verb = active ? "disable" : "enable";
-  // Ladder (each step labelled so the final error says where it failed):
-  //  1. Worker endpoint /api/schedule (server-side workflow-scoped token —
-  //     fine-grained browser tokens 403 on enable/disable by design)
-  //  2. Direct PUT by filename, then by numeric workflow id
-  //  3. Repo-variable kill switch the workflow guard honours
-  //  4. Cron-park via a Contents commit (needs only Contents write)
-  let done = false, lastErr = null;
-  const step = async (label, fn) => {
-    if(done) return;
-    try{ await fn(); done = true; }
-    catch(e){ lastErr = new Error(`${label}: ${e.message || e}`); }
+  const btn = e.currentTarget;
+  const progEl = $("#schedProgress");
+  const t0 = Date.now();
+  const prog = (msg) => { if(progEl){ progEl.style.display = "block"; progEl.textContent = msg; } };
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+  // Optimistic UI: flip the pill + button immediately, then poll GitHub
+  // until its reported state actually matches (no silent lag any more).
+  const expected = !active;
+  btn.textContent = active ? "Pausing…" : "Resuming…";
+  $("#ovSchedule").innerHTML = `<span class="pill ${expected ? "on" : "off"}">${expected ? "Schedule ACTIVE" : "Schedule PAUSED"} (confirming…)</span>`;
+  prog(active ? "⏳ Pausing — sending request to GitHub…" : "⏳ Resuming — sending request to GitHub…");
+  const confirmState = async (maxSec) => {
+    const deadline = Date.now() + maxSec * 1000;
+    let last = null;
+    while(Date.now() < deadline){
+      try{ last = await loadWorkflow(); }catch(e){ last = null; }
+      if(last === expected) return true;
+      prog(`${active ? "⏳ Pausing" : "⏳ Resuming"}… GitHub still reports ${last ? "ACTIVE" : "PAUSED"} — waiting for it to flip (${Math.round((Date.now() - t0) / 1000)}s)`);
+      await sleep(1500);
+    }
+    return false;
   };
-  await step("worker", async () => {
-    const r = await fetch("/api/schedule", {
-      method: "POST",
-      headers: {"Accept":"application/json", "Authorization":"Bearer " + token(), "Content-Type":"application/json"},
-      body: JSON.stringify({enabled: !active}),
+  try{
+    if(cronPaused){
+      prog("⏳ Restoring the saved cron — GitHub re-registers schedules within a few minutes…");
+      await setCronPaused(false);
+      if(await confirmState(120)){
+        prog(`✅ Resumed — GitHub confirmed ACTIVE in ${Math.round((Date.now() - t0) / 1000)}s.`);
+        toast("Cloud schedule resumed ✓");
+      }else{
+        prog("⏳ Cron restored, but GitHub hasn't picked it up yet (can take a few minutes) — press Refresh shortly.");
+        toast("Cron restored — GitHub usually re-registers within a few minutes.", true);
+      }
+      return;
+    }
+    const verb = active ? "disable" : "enable";
+    // Ladder (each step labelled so the final error says where it failed):
+    //  1. Worker endpoint /api/schedule (server-side workflow-scoped token —
+    //     fine-grained browser tokens 403 on enable/disable by design)
+    //  2. Direct PUT by filename, then by numeric workflow id
+    //  3. Repo-variable kill switch the workflow guard honours
+    //  4. Cron-park via a Contents commit (needs only Contents write)
+    let done = false, lastErr = null, workerConfirmed = false;
+    const step = async (label, fn) => {
+      if(done) return;
+      prog(`${active ? "⏳ Pausing" : "⏳ Resuming"}… trying ${label}…`);
+      try{ await fn(); done = true; }
+      catch(e){ lastErr = new Error(`${label}: ${e.message || e}`); }
+    };
+    await step("worker", async () => {
+      const r = await fetch("/api/schedule", {
+        method: "POST",
+        headers: {"Accept":"application/json", "Authorization":"Bearer " + token(), "Content-Type":"application/json"},
+        body: JSON.stringify({enabled: !active}),
+      });
+      const d = await r.json().catch(() => null);
+      if(!r.ok || !d || !d.ok) throw new Error((d && d.error) || `HTTP ${r.status}`);
+      workerConfirmed = !!d.confirmed;
     });
-    const d = await r.json().catch(() => null);
-    if(!r.ok || !d || !d.ok) throw new Error((d && d.error) || `HTTP ${r.status}`);
-  });
-  await step("direct-filename", () => gh(`${repoPath()}/actions/workflows/${WF}/${verb}`, {method: "PUT"}));
-  if(state.workflowId) await step("direct-id", () => gh(`${repoPath()}/actions/workflows/${state.workflowId}/${verb}`, {method: "PUT"}));
-  await step("repo-variable", () => setScheduleVar(active ? "false" : "true"));
-  await step("cron-park", () => setCronPaused(active));
-  if(!done) throw lastErr || new Error("Pause/resume failed at every step.");
-  toast(active ? "Cloud schedule paused." : "Cloud schedule resumed.");
-  await loadWorkflow();
+    await step("direct-filename", () => gh(`${repoPath()}/actions/workflows/${WF}/${verb}`, {method: "PUT"}));
+    if(state.workflowId) await step("direct-id", () => gh(`${repoPath()}/actions/workflows/${state.workflowId}/${verb}`, {method: "PUT"}));
+    await step("repo-variable", () => setScheduleVar(active ? "false" : "true"));
+    await step("cron-park", () => setCronPaused(active));
+    if(!done) throw lastErr || new Error("Pause/resume failed at every step.");
+    prog(workerConfirmed
+      ? `✅ GitHub confirmed ${expected ? "ACTIVE" : "PAUSED"} in ${Math.round((Date.now() - t0) / 1000)}s.`
+      : `${active ? "⏳ Pausing" : "⏳ Resuming"}… request sent — verifying GitHub state…`);
+    if(await confirmState(45)){
+      prog(`✅ ${expected ? "Resumed" : "Paused"} — GitHub confirmed ${expected ? "ACTIVE" : "PAUSED"} in ${Math.round((Date.now() - t0) / 1000)}s.`);
+      toast(expected ? "Cloud schedule resumed ✓" : "Cloud schedule paused ✓");
+    }else{
+      prog("⚠ Request sent, but GitHub still reports the previous state after 45s — it usually flips within a minute. Press Refresh to re-check.");
+      toast("Sent — GitHub state not confirmed yet (usually flips within a minute).", true);
+      await loadWorkflow().catch(() => null);
+    }
+  }catch(err){
+    prog(`❌ ${active ? "Pause" : "Resume"} failed: ${err.message || err}`);
+    throw err;
+  }
 });
 $("#cancelRun").onclick = e => act(e.currentTarget, async () => {
   if(!state.activeRunId){ toast("No active run to cancel.", true); return; }

@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.1.22 - Bundle save-back retries transient push rejections
+
+### Fixes
+- **Cloud-data push retries 3× with backoff:** a transient rejection of the
+  encrypted bundle save-back (e.g. GH013 during a concurrent auto-sync push)
+  no longer loses the whole scheduled run — scan results, sent-application
+  records and fresh-state are preserved on the next successful push instead
+  of the runner's work vanishing and risking duplicate sends later.
+
 ## v1.1.21 - Network healing: SMTP retry, honest blocker, no cooldown on outages
 
 ### Fixes

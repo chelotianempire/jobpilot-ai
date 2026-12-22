@@ -193,15 +193,23 @@ def push_bundle(enc_path, meta, remote=None, branch=BRANCH, token=None):
         tok = token or os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
         if tok and url.startswith("https://") and "@github.com" not in url:
             push_url = url.replace("https://", f"https://x-access-token:{tok}@", 1)
-        r = _run(["git", "push", "-q", "--force", push_url, f"HEAD:{branch}"], cwd=work)
-        if r.returncode != 0 and not tok and "github.com" in url:
-            # Local fallback: one-time token from the gh CLI (never printed).
-            t = _run(["gh", "auth", "token"])
-            if t.returncode == 0 and t.stdout.strip():
-                tok = t.stdout.strip()
-                push_url = url.replace("https://", f"https://x-access-token:{tok}@", 1) \
-                    if url.startswith("https://") else url
-                r = _run(["git", "push", "-q", "--force", push_url, f"HEAD:{branch}"], cwd=work)
+        # Retry the force-push a few times: a concurrent auto-sync push (or a
+        # transient GH013/ruleset glitch) can reject one attempt even though
+        # the next succeeds — losing the bundle save loses a whole run's work.
+        r = None
+        for _attempt in range(3):
+            r = _run(["git", "push", "-q", "--force", push_url, f"HEAD:{branch}"], cwd=work)
+            if r.returncode == 0:
+                break
+            if not tok and "github.com" in url:
+                # Local fallback: one-time token from the gh CLI (never printed).
+                t = _run(["gh", "auth", "token"])
+                if t.returncode == 0 and t.stdout.strip():
+                    tok = t.stdout.strip()
+                    push_url = url.replace("https://", f"https://x-access-token:{tok}@", 1) \
+                        if url.startswith("https://") else url
+                    continue
+            time.sleep(5)
         if r.returncode != 0:
             raise SystemExit(f"git push to {branch} failed: {_sanitize((r.stderr or r.stdout).strip(), tok)}")
     finally:

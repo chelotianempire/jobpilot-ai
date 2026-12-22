@@ -1,4 +1,4 @@
-JobPilot AI v1.1.21 - quick start
+JobPilot AI v1.1.22 - quick start
 ================================
 
 1. Double-click JobPilotAI.exe
@@ -69,6 +69,10 @@ v1.1.19 fixes the Cloud Hub "Pause schedule" button: GitHub needs PUT for
 enable/disable, and a POST produced a misleading 404. Daily cloud reports now
 cover only work since the last successful report, so yesterday's activity is
 not repeated today.
+
+v1.1.22 hardens cloud-bundle save-back: the encrypted push now retries
+transient rejections (e.g. GH013 push races) up to 3 times instead of losing
+a whole scheduled run's work when one push is refused.
 
 v1.1.21 hardens the app against network/wifi disruptions so it heals itself:
 SMTP sending retries once on a fresh connection after a disconnect/reset

@@ -2368,6 +2368,33 @@ try:
 finally:
     _rc_conn.close()
 
+# Bundle save-back retries transient push rejections (GH013 races) instead
+# of losing the whole run; persistent failure still surfaces after 3 tries.
+class _FakeRun:
+    def __init__(self, rc): self.returncode = rc; self.stdout = ""; self.stderr = "push rejected (probe)" if rc else ""
+_pb_calls = {"push": 0, "fail_until": 3}
+_orig_crun = clouddata._run
+def _fake_crun(cmd, cwd=None, binary=False, **kw):
+    if len(cmd) > 1 and cmd[1] == "push":
+        _pb_calls["push"] += 1
+        return _FakeRun(1 if _pb_calls["push"] < _pb_calls["fail_until"] else 0)
+    return _FakeRun(0)
+clouddata._run = _fake_crun
+try:
+    clouddata.push_bundle(str(_enc), {"updated_at": "2026-12-22T00:00:00+00:00"},
+                          remote="https://github.com/o/r.git", token="testtok")
+    assert _pb_calls["push"] == 3, _pb_calls
+    _pb_calls.update({"push": 0, "fail_until": 99})
+    _pb_raised = False
+    try:
+        clouddata.push_bundle(str(_enc), {"updated_at": "2026-12-22T00:00:00+00:00"},
+                              remote="https://github.com/o/r.git", token="testtok")
+    except SystemExit:
+        _pb_raised = True
+    assert _pb_raised and _pb_calls["push"] == 3, _pb_calls
+finally:
+    clouddata._run = _orig_crun
+
 # Cloud schedule pause/resume must use GitHub's PUT endpoints. POST is
 # unrouted and GitHub reports a misleading 404 ("workflow/repo not found").
 _root = Path(__file__).resolve().parents[1]

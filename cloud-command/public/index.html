@@ -119,7 +119,7 @@
       <label style="display:flex;gap:6px;align-items:center;margin:0"><input type="checkbox" id="autor" checked> auto-refresh</label>
     </div>
     <p class="hint" id="schedProgress" style="display:none;margin-top:8px"></p>
-    <p class="hint" style="margin:10px 0 0">“Run scan now” dispatches one cloud scan. “Generate report now” builds and emails the cloud report immediately. “Repair &amp; resend” rechecks previously delivered emails and resends corrected ones once. Pausing disables the scheduled workflow on GitHub; cloud data is untouched. Strict mutual exclusion: a cloud run skips while the local desktop lease is active (it expires automatically after ~4 minutes without a heartbeat), and local scans refuse while a cloud run is queued/running.</p>
+    <p class="hint" style="margin:10px 0 0">“Run scan now” dispatches one cloud scan. “Generate report now” builds and emails the cloud report immediately. “Repair &amp; resend” rechecks previously delivered emails and resends corrected ones once. Pausing disables the scheduled workflow on GitHub; cloud data is untouched. Pausing never cancels a run — one already in progress finishes normally, and scheduled work picks up again when you resume. (Cancel running is only for stopping an in-flight run immediately.) Strict mutual exclusion: a cloud run skips while the local desktop lease is active (it expires automatically after ~4 minutes without a heartbeat), and local scans refuse while a cloud run is queued/running.</p>
   </section>
 
   <section class="card">
@@ -584,7 +584,7 @@ async function setCronPaused(pausing){
 $("#togglePause").onclick = e => act(e.currentTarget, async () => {
   const cronPaused = localStorage.getItem("jpcc_cron_paused") === "1";
   const active = !cronPaused && !!state.workflowActive;
-  if(active && !confirm("Pause the cloud schedule? No scheduled scans will run until you resume.")) return;
+  if(active && !confirm("Pause the cloud schedule? No new scheduled scans will run until you resume. A run already in progress will finish normally — pausing does NOT cancel it, and scheduled work picks up again when you resume.")) return;
   if(!active && !confirm("Resume the cloud schedule?")) return;
   const btn = e.currentTarget;
   const progEl = $("#schedProgress");
@@ -596,7 +596,7 @@ $("#togglePause").onclick = e => act(e.currentTarget, async () => {
   const expected = !active;
   btn.textContent = active ? "Pausing…" : "Resuming…";
   $("#ovSchedule").innerHTML = `<span class="pill ${expected ? "on" : "off"}">${expected ? "Schedule ACTIVE" : "Schedule PAUSED"} (confirming…)</span>`;
-  prog(active ? "⏳ Pausing — sending request to GitHub…" : "⏳ Resuming — sending request to GitHub…");
+  prog(active ? "⏳ Pausing — sending request to GitHub… (an in-flight run, if any, will finish — NOT cancelled)" : "⏳ Resuming — sending request to GitHub…");
   const confirmState = async (maxSec) => {
     const deadline = Date.now() + maxSec * 1000;
     let last = null;

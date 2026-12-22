@@ -990,10 +990,14 @@ async function loadCloudHub(){
   gbind("#cloudSchedBtn", async e => {
     const hh = await api("/api/cloud/hub").catch(() => h);
     const active = (hh.cloud_run || {}).schedule_state === "active";
-    if(!confirm(active ? "Pause the GitHub schedule? No scheduled cloud scans will run until you resume." : "Resume the GitHub schedule?")) return;
+    if(!confirm(active ? "Pause the GitHub schedule? No new scheduled cloud scans will run until you resume. A run already in progress will finish normally — pausing does NOT cancel it, and scheduled work picks up again when you resume." : "Resume the GitHub schedule? Scheduled cloud scans will pick up again.")) return;
     const btn = e.target; btn.disabled = true;
-    try{ await api("/api/cloud/gh/schedule",{method:"POST",body:JSON.stringify({enabled:!active})});
-      gout(active ? "Cloud schedule paused ⏸" : "Cloud schedule resumed ▶");
+    try{ const r = await api("/api/cloud/gh/schedule",{method:"POST",body:JSON.stringify({enabled:!active})});
+      gout(active
+        ? (r.confirmed ? "Cloud schedule paused ⏸ — GitHub confirmed. No new scheduled runs; any run in progress finishes (not cancelled) and scheduled work picks up on resume."
+                       : "Pause sent ⏸ — GitHub hasn't confirmed the flipped state yet (usually seconds); refresh shortly. Nothing was cancelled.")
+        : (r.confirmed ? "Cloud schedule resumed ▶ — GitHub confirmed; scheduled scans pick up again."
+                       : "Resume sent ▶ — GitHub hasn't confirmed yet; refresh shortly."));
       toast(active ? "Cloud schedule paused" : "Cloud schedule resumed"); loadCloudHub(); }
     catch(err){ gout("Schedule change failed: " + err.message); toast(err.message, true); }
     finally{ btn.disabled = false; } });

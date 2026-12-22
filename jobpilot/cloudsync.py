@@ -142,8 +142,24 @@ def set_schedule_enabled(enabled):
         if not _wid:
             raise
         _gh_request("PUT", f"/repos/{repo_slug()}/actions/workflows/{_wid}/{verb}")
-    _sched_cache.update(at=time.time(), state="active" if enabled else "disabled")
-    return {"enabled": bool(enabled), **prep}
+    # Confirm GitHub flipped its reported state (can lag the PUT by seconds)
+    # before telling the user it worked. Pausing NEVER cancels a run: an
+    # in-flight run finishes normally and scheduled work picks up again on
+    # resume — this only waits/log reports the workflow state change.
+    _want = "active" if enabled else "disabled"
+    _state = "unknown"; _confirmed = False
+    _deadline = time.time() + 30
+    while time.time() < _deadline:
+        _state = schedule_state(timeout=10)
+        if _state == _want or (not enabled and str(_state).startswith("disabled")):
+            _confirmed = True
+            break
+        if _state == "unknown":
+            break  # unreachable/no auth: don't stall the UI for 30s
+        time.sleep(2)
+    if _state != "unknown":
+        _sched_cache.update(at=time.time(), state=_want if _confirmed else _state)
+    return {"enabled": bool(enabled), "confirmed": _confirmed, "state": _state, **prep}
 
 
 def _workflow_path():

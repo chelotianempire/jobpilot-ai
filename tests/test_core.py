@@ -2343,4 +2343,35 @@ _hub_src = (_root / "cloud-command" / "public" / "index.html").read_text(encodin
 assert '_gh_request("PUT", f"/repos/{repo_slug()}/actions/workflows/{WORKFLOW}/{verb}")' in _cs_src
 assert '${verb}`, {method: "PUT"}' in _hub_src
 
+# Pause semantics: pausing stops FUTURE scheduled runs only — it must never
+# cancel an in-flight run (that run finishes; work picks up on resume), and
+# the backend waits for GitHub to confirm the flipped state before reporting.
+_pause_src = _cs_src.split("def set_schedule_enabled(enabled):", 1)[1].split("\ndef ", 1)[0]
+assert "/cancel" not in _pause_src, "pause must never cancel a run"
+assert "confirmed" in _pause_src and "schedule_state(timeout=10)" in _pause_src, _pause_src[-800:]
+_app_src2 = (_root / "static" / "app.js").read_text(encoding="utf-8")
+assert "does NOT cancel" in _app_src2 and "does NOT cancel" in _hub_src
+assert "pause never cancels it" in (_root / "static" / "index.html").read_text(encoding="utf-8")
+_cs_mod = _api_mod.cloudsync_mod
+_orig_gh3 = _cs_mod._gh_request
+_gh_seq = {"gets": 0}
+_seen3 = []
+def _fake_gh3(method, path, body=None, timeout=60):
+    _seen3.append((method, path))
+    if method == "PUT":
+        return {}
+    if method == "GET":
+        _gh_seq["gets"] += 1
+        return {"state": "active" if _gh_seq["gets"] < 2 else "disabled_manually"}
+    return {}
+_cs_mod._gh_request = _fake_gh3
+try:
+    _pr = _cs_mod.set_schedule_enabled(False)
+    assert _pr.get("enabled") is False and _pr.get("confirmed") is True \
+        and _pr.get("state") == "disabled_manually", _pr
+    assert not any("/cancel" in p for _, p in _seen3), _seen3
+finally:
+    _cs_mod._gh_request = _orig_gh3
+    _cs_mod._sched_cache.update(at=0.0, state="unknown")
+
 print("ALL CORE TESTS PASSED")

@@ -2361,6 +2361,122 @@ def fetch_adzuna():
         f"https://api.adzuna.com/v1/api/jobs/{_country}/search/1?" + _qs, timeout=25))
 
 
+# --- Keyless free job APIs: Jobicy, Himalayas, We Work Remotely --------------
+# No account, no card, no phone verification for any of these. Terms:
+#  - Jobicy (jobicy.com/api/jobs): credit Jobicy + keep apply links pointing
+#    at the Jobicy listing URL (both satisfied: source="Jobicy", url=listing).
+#    Pace ask: a new automated pass at most once per hour — the slow lane
+#    cadence in the agent keeps cloud runs at ~hourly for this source.
+#  - Himalayas (himalayas.app/jobs/api/search): use the supplied
+#    applicationLink as the apply URL and credit Himalayas as source.
+def parse_jobicy_json(data):
+    out, seen = [], set()
+    for j in ((data or {}).get("jobs") or []):
+        if not isinstance(j, dict) or not (j.get("jobTitle") or ""):
+            continue
+        url = str(j.get("url") or "")
+        if url in seen:
+            continue
+        seen.add(url)
+        desc = strip_html(j.get("jobDescription") or j.get("jobExcerpt") or "")
+        sal = ""
+        if j.get("salaryMin"):
+            sal = f"{j.get('salaryCurrency') or ''} {j.get('salaryMin')} - {j.get('salaryMax') or ''}".strip()
+        out.append({"title": strip_html(j.get("jobTitle") or ""),
+                    "company": strip_html(j.get("companyName") or ""),
+                    "description": desc[:12000],
+                    "requirements": ", ".join(j.get("jobTypeSlugs") or []),
+                    "location": j.get("jobGeo") or "Remote", "arrangement": "Remote",
+                    "salary": sal, "url": url, "apply_email": find_apply_email(desc),
+                    "source": "Jobicy", "published_at": str(j.get("pubDate") or "")[:10],
+                    "closing_at": str(j.get("expiryDate") or "")[:10] or find_deadline(desc)})
+    return out
+
+
+def fetch_jobicy():
+    """General latest 100 (last-7-days window) + two rotated finance tags."""
+    seen, last_err = {}, None
+    tags = _rotate_persistent(["accounting", "finance", "bookkeeping", "treasury", "audit"],
+                              "jobicy", 2) or []
+    urls = ["https://jobicy.com/api/jobs?count=100"]
+    for t in tags:
+        urls.append("https://jobicy.com/api/jobs?count=100&tag=" + urllib.parse.quote(t))
+    for u in urls:
+        try:
+            for j in parse_jobicy_json(_fetch(u, timeout=25)):
+                seen[j["url"]] = j
+        except Exception as e:
+            last_err = e
+    if not seen and last_err is not None:
+        raise last_err
+    return list(seen.values())
+
+
+def parse_himalayas_json(data):
+    out, seen = [], set()
+    for j in ((data or {}).get("jobs") or []):
+        if not isinstance(j, dict) or not (j.get("title") or ""):
+            continue
+        url = str(j.get("applicationLink") or j.get("guid") or "")
+        if url in seen:
+            continue
+        seen.add(url)
+        locs = []
+        for _l in (j.get("locationRestrictions") or []):
+            if isinstance(_l, dict):
+                if _l.get("name"):
+                    locs.append(str(_l["name"]))
+            elif _l:
+                locs.append(str(_l))
+        desc = strip_html(j.get("description") or j.get("excerpt") or "")
+        def _iso(v):
+            if isinstance(v, (int, float)) and v > 1e9:
+                try:
+                    return datetime.datetime.utcfromtimestamp(v).date().isoformat()
+                except Exception:
+                    return ""
+            return str(v or "")[:10] if re.match(r"20\d\d-\d\d-\d\d", str(v or "")) else ""
+        out.append({"title": strip_html(j.get("title") or ""),
+                    "company": strip_html(j.get("companyName") or ""),
+                    "description": desc[:12000],
+                    "requirements": ", ".join(j.get("categories") or []),
+                    "location": ", ".join(locs) or "Remote",
+                    "arrangement": "Remote",
+                    "salary": str(int(j["minSalary"])) if isinstance(j.get("minSalary"), (int, float)) and j.get("minSalary") else "",
+                    "url": url, "apply_email": find_apply_email(desc),
+                    "source": "Himalayas", "published_at": _iso(j.get("pubDate")),
+                    "closing_at": _iso(j.get("expiryDate")) or find_deadline(desc)})
+    return out
+
+
+def fetch_himalayas():
+    """Two rotated profile searches. Country-restricted searches only in
+    Local/Restricted modes; otherwise worldwide results stay eligible."""
+    _prof = current_profile()
+    _tgt = search_target(_prof)
+    seen, last_err = {}, None
+    for term in (_rotate_persistent(hunt_terms(_prof), "himalayas", 2) or ["accountant"]):
+        qs = {"q": term.replace("-", " "), "limit": 20}
+        if _tgt.get("mode") in ("local", "restricted") and _tgt.get("country"):
+            qs["country"] = _tgt["country"]
+        try:
+            for j in parse_himalayas_json(_fetch_json(
+                    "https://himalayas.app/jobs/api/search?" + urllib.parse.urlencode(qs), timeout=25)):
+                seen[j["url"]] = j
+        except Exception as e:
+            last_err = e
+    if not seen and last_err is not None:
+        raise last_err
+    return list(seen.values())
+
+
+def fetch_wwr():
+    """We Work Remotely main RSS (100 latest across categories; scoring and
+    hunt filters narrow it downstream)."""
+    return parse_feed_jobs(_fetch_html_browser("https://weworkremotely.com/remote-jobs.rss", timeout=25),
+                           "WeWorkRemotely", default_location="Remote")
+
+
 FETCHERS = {
     "remotive": fetch_remotive, "remoteok": fetch_remoteok, "arbeitnow": fetch_arbeitnow,
     "myjobmag": fetch_myjobmag, "brightermonday": fetch_brightermonday,
@@ -2369,6 +2485,7 @@ FETCHERS = {
     "corporate_staffing": fetch_corporate_staffing, "ajiraplex": fetch_ajiraplex,
     "fuzu": fetch_fuzu, "linkedin": fetch_linkedin, "reliefweb": fetch_reliefweb,
     "serpapi": fetch_serpapi, "adzuna": fetch_adzuna,
+    "jobicy": fetch_jobicy, "himalayas": fetch_himalayas, "wwr": fetch_wwr,
 }
 
 

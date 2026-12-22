@@ -1638,6 +1638,24 @@ _az = _disc.parse_adzuna_json({"results": [{"title": "Finance Officer",
 assert _az and _az[0]["company"] == "AzCo" and _az[0]["published_at"] == "2026-12-03", _az
 assert _disc.fetch_serpapi() == [] and _disc.fetch_adzuna() == []  # no keys in test settings
 
+# Keyless free APIs: Jobicy + Himalayas parsers (live-checked shapes)
+_jb = _disc.parse_jobicy_json({"jobs": [{"jobTitle": "Finance Officer", "companyName": "JbCo",
+    "jobDescription": "<p>Excel and reconciliations. Apply via Jobicy.</p>", "jobGeo": "Worldwide",
+    "salaryMin": 40000, "salaryMax": 60000, "salaryCurrency": "USD",
+    "url": "https://jobicy.com/jobs/1", "pubDate": "2026-12-20 10:00:00"}]})
+assert _jb and _jb[0]["source"] == "Jobicy" and _jb[0]["published_at"] == "2026-12-20" \
+    and "USD 40000" in _jb[0]["salary"], _jb
+_hm = _disc.parse_himalayas_json({"jobs": [{"title": "Accountant", "companyName": "HmCo",
+    "description": "<p>Remote accounting role.</p>", "locationRestrictions": ["Kenya", {"name": "Worldwide"}],
+    "applicationLink": "https://himalayas.app/companies/hmco/jobs/accountant",
+    "pubDate": "2026-12-19", "minSalary": 50000}]})
+assert _hm and _hm[0]["source"] == "Himalayas" and "Kenya" in _hm[0]["location"] \
+    and _hm[0]["url"].endswith("/jobs/accountant") and _hm[0]["published_at"] == "2026-12-19", _hm
+_hm2 = _disc.parse_himalayas_json({"jobs": [{"title": "Epoch Role", "companyName": "EpCo",
+    "description": "x" * 30, "applicationLink": "https://himalayas.app/j/1", "pubDate": 1796179200}]})
+assert _hm2 and _hm2[0]["published_at"][:4] == "2026" and _hm2[0]["published_at"][4] == "-", _hm2
+assert "jobicy" in _disc.FETCHERS and "himalayas" in _disc.FETCHERS and "wwr" in _disc.FETCHERS
+
 # Reply-driven learning boosts hunt relevance for employers who replied
 _agent_mod._note_reply_employer("ReplyBoostCo")
 assert _disc.hunt_relevance({}, {"title": "Zzzzz Role", "company": "ReplyBoostCo",
@@ -1668,8 +1686,8 @@ db._migrate_sources(_mc)
 _msrc = _mc.execute("SELECT v FROM settings WHERE k='sources'").fetchone()[0]
 assert all(x in _msrc.split(",") for x in ("careerpoint", "jobsinkenya", "corporate_staffing",
                                              "ajiraplex", "fuzu", "linkedin", "reliefweb",
-                                             "serpapi", "adzuna")), _msrc
-assert _mc.execute("SELECT v FROM settings WHERE k='sources_version'").fetchone()[0] == "5"
+                                             "serpapi", "adzuna", "jobicy", "himalayas", "wwr")), _msrc
+assert _mc.execute("SELECT v FROM settings WHERE k='sources_version'").fetchone()[0] == "6"
 # Seeded employer watchlist: fills an empty career_pages once, never overwrites user edits
 _mc.execute("CREATE TABLE IF NOT EXISTS settings2(k TEXT PRIMARY KEY, v TEXT)")
 _cp = _mc.execute("SELECT v FROM settings WHERE k='career_pages'").fetchone()

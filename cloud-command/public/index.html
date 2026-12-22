@@ -279,6 +279,7 @@ async function loadWorkflow(){
   const pill = $("#wfState") || null;
   const active = wf.state === "active";
   state.workflowActive = active;
+  state.workflowId = wf.id || null;
   $("#ovSchedule").innerHTML = `<span class="pill ${active ? "on" : "off"}">${active ? "Schedule ACTIVE" : "Schedule PAUSED"}</span>`;
   $("#ovScheduleSub").innerHTML = `${esc(wf.name || WF)} · <a href="${esc(wf.html_url)}" target="_blank" rel="noopener">open on GitHub ↗</a>`;
   $("#togglePause").textContent = active ? "Pause schedule" : "Resume schedule";
@@ -507,7 +508,11 @@ async function act(btn, fn){
   const old = btn.textContent;
   btn.disabled = true;
   try{ await fn(); }
-  catch(e){ toast(e.message || String(e), true); }
+  catch(e){
+    toast(e.message || String(e), true);
+    const ce = $("#connErr");
+    if(ce) ce.textContent = (e.message || String(e)) + " Hint: fine-grained tokens need Actions = Read/write on this repo (enable/disable also needs workflow write access via that permission) and must not be expired.";
+  }
   finally{ btn.disabled = false; if(btn.id === "cancelRun") btn.disabled = !state.activeRunId; }
 }
 async function dispatchMode(mode){
@@ -548,7 +553,13 @@ $("#togglePause").onclick = e => act(e.currentTarget, async () => {
   if(!active && !confirm("Resume the cloud schedule?")) return;
   // GitHub's enable/disable-workflow endpoints use PUT, not POST; a POST is
   // unrouted and comes back as a misleading 404 ("repository not found").
-  await gh(`${repoPath()}/actions/workflows/${WF}/${verb}`, {method: "PUT"});
+  // Some tokens also 404 the filename form — retry once with the numeric id.
+  try{
+    await gh(`${repoPath()}/actions/workflows/${WF}/${verb}`, {method: "PUT"});
+  }catch(e){
+    if(!state.workflowId || !/404/.test(e.message || "")) throw e;
+    await gh(`${repoPath()}/actions/workflows/${state.workflowId}/${verb}`, {method: "PUT"});
+  }
   toast(active ? "Cloud schedule paused." : "Cloud schedule resumed.");
   await loadWorkflow();
 });

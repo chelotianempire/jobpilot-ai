@@ -530,10 +530,22 @@ def _company_compat(a, b):
     if not na or not nb: return True
     if na == nb: return True
     return _jaccard(set(na.split()), set(nb.split())) >= 0.5
+_PLACE_STOP = {"kenya","remote","hybrid","onsite","online","worldwide","global","anywhere",
+               "fulltime","parttime","contract","permanent","position","office","based","only"}
+def _place_tokens(loc):
+    return {w for w in _re.findall(r"[a-zà-ÿ]+", (loc or "").lower())
+            if len(w) >= 4 and w not in _PLACE_STOP}
+def _places_disjoint(a, b):
+    """Both places name specific towns and they do not overlap
+    (Nairobi vs Eldoret) -> different postings, never merged."""
+    ta, tb = _place_tokens(a), _place_tokens(b)
+    return bool(ta and tb and not (ta & tb))
 def _is_same_listing(old, new):
     """Cross-site duplicate: same role at same employer on another board
-    (different URL) still counts as ONE listing -> one application."""
+    (different URL) still counts as ONE listing -> one application.
+    Exception: the same title in a DIFFERENT city is a different posting."""
     if not _company_compat(old.get("company",""), new.get("company","")): return False
+    if _places_disjoint(old.get("location",""), new.get("location","")): return False
     ot, nt = _title_tokens(old.get("title","")), _title_tokens(new.get("title",""))
     if not ot or not nt: return False
     if ot == nt: return True

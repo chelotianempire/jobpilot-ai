@@ -122,7 +122,11 @@ def _job_fresh_skip(job):
     if not found:
         fp = db.job_fingerprint(job)
         if fp:
-            found = db.row("SELECT * FROM jobs WHERE fingerprint=? AND fingerprint<>'' LIMIT 1", (fp,))
+            _fp_row = db.row("SELECT * FROM jobs WHERE fingerprint=? AND fingerprint<>'' LIMIT 1", (fp,))
+            # Same title+company in a different city is a different posting —
+            # do not inherit the other city's applied/closed state.
+            if _fp_row and _same_place(job.get("location") or "", _fp_row.get("location") or ""):
+                found = _fp_row
     if not found:
         # Cross-site syndication can change the URL; reuse the existing
         # lifecycle decision for an obvious same-role/same-employer listing.
@@ -714,7 +718,8 @@ class Agent:
                 continue
             # Only ONE corrected resend per recipient + position, even when
             # the same role was originally emailed via two different boards.
-            _dup_resend = _find_corrected_resend(recipient, job.get("title") or "", exclude_app_id=a["id"])
+            _dup_resend = _find_corrected_resend(recipient, job.get("title") or "",
+                                                 location=(job.get("location") or ""), exclude_app_id=a["id"])
             if _dup_resend:
                 duplicate_blocked += 1
                 db.add_event(a["id"], "Duplicate resend skipped",
@@ -1250,20 +1255,32 @@ class Agent:
                     # Guarded cloud form channel (opt-in settings): the strict
                     # gate above already passed; formsubmit re-checks enabled
                     # + daily cap + blockers + required fields before clicking.
-                    try:
-                        _cv_doc = (db.row("SELECT storage_path FROM documents WHERE category='CV / Resume' "
-                                          "ORDER BY created_at DESC LIMIT 1")
-                                   or db.row("SELECT storage_path FROM documents ORDER BY created_at DESC LIMIT 1") or {})
-                        _cv_path = ""
+                    _dup_co = _find_sent_duplicate_by_company(
+                        job.get("company") or "", job.get("title") or "",
+                        location=(job.get("location") or ""), exclude_app_id=app["id"])
+                    if _dup_co:
+                        db.add_event(app["id"], "Cloud form-fill skipped - duplicate position",
+                                     f"Same employer + position in the same place already sent "
+                                     f"(application {_dup_co.get('id','')}) - handoff remains for manual review.")
+                        db.log_activity("apply",
+                                        f"Cloud form-fill skipped (duplicate): {job.get('title','')} at {job.get('company','')}",
+                                        f"already sent as application {_dup_co.get('id','')}")
+                        _fok, _fwhy, _shot = False, "duplicate position already sent", ""
+                    else:
                         try:
-                            _p = db.resolve_document_path(_cv_doc) if _cv_doc else None
-                            _cv_path = str(_p) if _p else ""
-                        except Exception:
+                            _cv_doc = (db.row("SELECT storage_path FROM documents WHERE category='CV / Resume' "
+                                              "ORDER BY created_at DESC LIMIT 1")
+                                       or db.row("SELECT storage_path FROM documents ORDER BY created_at DESC LIMIT 1") or {})
                             _cv_path = ""
-                        _fok, _fwhy, _shot = formsubmit.attempt(
-                            job, db.get_profile(), app, settings, cv_path=_cv_path)
-                    except Exception as _fe:
-                        _fok, _fwhy, _shot = False, f"form-fill error: {type(_fe).__name__}: {str(_fe)[:160]}", ""
+                            try:
+                                _p = db.resolve_document_path(_cv_doc) if _cv_doc else None
+                                _cv_path = str(_p) if _p else ""
+                            except Exception:
+                                _cv_path = ""
+                            _fok, _fwhy, _shot = formsubmit.attempt(
+                                job, db.get_profile(), app, settings, cv_path=_cv_path)
+                        except Exception as _fe:
+                            _fok, _fwhy, _shot = False, f"form-fill error: {type(_fe).__name__}: {str(_fe)[:160]}", ""
                     if _fok:
                         _ts = db.now_iso()
                         db.execute("""UPDATE applications SET status='Submitted', submitted_at=?,
@@ -1446,14 +1463,38 @@ def _position_key(title):
     s = re.sub(r"[^a-z0-9]+", " ", s)
     return " ".join(s.split())
 
-def _find_sent_duplicate(recipient, title, exclude_app_id="", exclude_job_id=""):
+# Duplicate rule: same position at the same employer/recipient in the SAME
+# place is never sent twice. The same title in a DIFFERENT city (Accountant
+# in Nairobi vs Eldoret) is a different posting and may be applied to.
+# Unknown/blank/generic locations are treated as the same place (conservative).
+_LOC_STOP = {"kenya", "remote", "hybrid", "onsite", "online", "worldwide", "global",
+             "anywhere", "fulltime", "parttime", "contract", "permanent", "position",
+             "office", "based", "only", "work", "from", "home"}
+
+def _location_tokens(loc):
+    return {w for w in re.findall(r"[a-zà-ÿ]+", (loc or "").lower())
+            if len(w) >= 4 and w not in _LOC_STOP}
+
+def _same_place(loc_a, loc_b):
+    ta, tb = _location_tokens(loc_a), _location_tokens(loc_b)
+    if not ta or not tb:
+        return True
+    return bool(ta & tb)
+
+def _company_key(company):
+    s = re.sub(r"[^a-z0-9]+", " ", (company or "").casefold()).strip()
+    toks = [t for t in s.split() if t not in ("ltd", "limited", "company", "co")]
+    return " ".join(toks)
+
+def _find_sent_duplicate(recipient, title, location="", exclude_app_id="", exclude_job_id=""):
     """Return a previously SENT application for the same recipient + position
-    (case/punctuation-normalised title), ignoring the given application/job."""
+    (case/punctuation-normalised title) in the same place, ignoring the given
+    application/job. Different cities are NOT duplicates."""
     rec = (recipient or "").strip().lower()
     key = _position_key(title)
     if not rec or not key: return None
     rows = db.rows("""SELECT a.id, a.job_id, a.recipient, a.status, a.submitted_at, a.subject,
-                             j.title, j.company
+                             j.title, j.company, j.location AS job_location
                       FROM applications a JOIN jobs j ON j.id=a.job_id
                       WHERE lower(trim(a.recipient))=?
                         AND COALESCE(a.method,'')='email'
@@ -1466,24 +1507,44 @@ def _find_sent_duplicate(recipient, title, exclude_app_id="", exclude_job_id="")
     for r in rows:
         if exclude_app_id and r.get("id") == exclude_app_id: continue
         if exclude_job_id and r.get("job_id") == exclude_job_id: continue
-        if _position_key(r.get("title") or "") == key:
+        if _position_key(r.get("title") or "") == key and _same_place(location, r.get("job_location") or ""):
             return r
     return None
 
-def _find_corrected_resend(recipient, title, exclude_app_id=""):
+def _find_sent_duplicate_by_company(company, title, location="", exclude_app_id=""):
+    """Cross-channel duplicate guard: a SENT application (email or cloud
+    form-fill) to the same employer for the same position in the same place,
+    whatever recipient/channel the other copy used."""
+    ck = _company_key(company)
+    key = _position_key(title)
+    if not ck or not key: return None
+    rows = db.rows("""SELECT a.id, a.job_id, a.status, a.submitted_at, a.method,
+                             j.title, j.company, j.location AS job_location
+                      FROM applications a JOIN jobs j ON j.id=a.job_id
+                      WHERE a.status='Submitted' OR COALESCE(a.submitted_at,'')<>''""")
+    for r in rows:
+        if exclude_app_id and r.get("id") == exclude_app_id: continue
+        if _company_key(r.get("company") or "") != ck:
+            continue
+        if _position_key(r.get("title") or "") == key and _same_place(location, r.get("job_location") or ""):
+            return r
+    return None
+
+def _find_corrected_resend(recipient, title, location="", exclude_app_id=""):
     """Return another application already corrected-resent to this recipient
-    for the same position (one corrective resend per position, max)."""
+    for the same position in the same place (one corrective resend per
+    position+place, max; a different city may be corrected separately)."""
     rec = (recipient or "").strip().lower()
     key = _position_key(title)
     if not rec or not key: return None
-    rows = db.rows("""SELECT a.id, a.job_id, a.recipient, j.title, j.company, e.created_at
+    rows = db.rows("""SELECT a.id, a.job_id, a.recipient, j.title, j.company, j.location AS job_location, e.created_at
                       FROM applications a
                       JOIN app_events e ON e.application_id=a.id AND e.event='Corrected resend sent'
                       JOIN jobs j ON j.id=a.job_id
                       WHERE lower(trim(a.recipient))=? ORDER BY e.created_at""", (rec,))
     for r in rows:
         if exclude_app_id and r.get("id") == exclude_app_id: continue
-        if _position_key(r.get("title") or "") == key:
+        if _position_key(r.get("title") or "") == key and _same_place(location, r.get("job_location") or ""):
             return r
     return None
 
@@ -1543,16 +1604,21 @@ def application_checklist(subject="", body="", cover_letter="", profile=None, jo
         # Different positions at the same recipient are allowed; a syndicated
         # copy of the same role (other board/URL/company spelling) is blocked.
         if duplicate_ok is None:
-            _dup = _find_sent_duplicate(recipient, title, exclude_app_id=app_id,
+            _dup = _find_sent_duplicate(recipient, title, location=(jb.get("location") or ""),
+                                        exclude_app_id=app_id,
                                         exclude_job_id=job_id or (jb.get("id") or ""))
+            if _dup is None:
+                _dup = _find_sent_duplicate_by_company(company, title,
+                                                       location=(jb.get("location") or ""),
+                                                       exclude_app_id=app_id)
             duplicate_ok = _dup is None
             if _dup is None:
-                dup_detail = "no earlier email for this position"
+                dup_detail = "no earlier email for this position in this city"
             else:
                 dup_detail = ("already sent: " + (title or "") + " at "
                               + (_dup.get("company") or _dup.get("title") or "")
                               + " (application " + str(_dup.get("id") or "")
-                              + ") - different positions only")
+                              + ") - different positions or different cities only")
         else:
             dup_detail = ("corrected resend checked separately (one per position)" if duplicate_ok
                           else "this position was already emailed to this recipient")
@@ -2089,11 +2155,18 @@ def _submit_application_locked(app_id, settings=None, profile=None):
     # but never the same position again (e.g. the same vacancy syndicated on
     # MyJobMag + Corporate Staffing under two URLs).
     _dup = _find_sent_duplicate(app.get("recipient") or "", _job.get("title") or "",
+                                location=(_job.get("location") or ""),
                                 exclude_app_id=app_id, exclude_job_id=app.get("job_id") or "")
+    if _dup is None:
+        # Cross-channel: same employer + position + city already sent via a
+        # form (or a different recipient address) — still a duplicate.
+        _dup = _find_sent_duplicate_by_company(_job.get("company") or "", _job.get("title") or "",
+                                               location=(_job.get("location") or ""),
+                                               exclude_app_id=app_id)
     if _dup:
         _dup_detail = (f"Position '{_job.get('title','')}' was already emailed to {_dup.get('recipient','')} "
                        f"(application {_dup.get('id','')}, sent {_dup.get('submitted_at') or 'earlier'}) - "
-                       f"duplicate send blocked; only a different position may be sent.")
+                       f"duplicate send blocked; only a different position or a different city may be sent.")
         db.add_event(app_id, "Send blocked - duplicate email for same position", _dup_detail)
         db.log_activity("email", "Send blocked: duplicate email for same position",
                         f"{_job.get('title','')} at {_job.get('company','')}  {app['recipient']} "

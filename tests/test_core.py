@@ -1446,6 +1446,22 @@ try:
     _da4 = _agent_mod.prepare_application(_dj4, db.get_profile(), auto_approve=True)
     assert _da4 and _da4["status"] == "Prepared", _da4
     _ok_da4, _det_da4 = _agent_mod.submit_application(_da4["id"])
+    # Cross-channel company guard: Nairobi copy matches, Eldoret does not yet exist.
+    assert _agent_mod._find_sent_duplicate_by_company(
+        "DupProbe KAFU Ltd", "Accounts Assistant I", location="Nairobi, Kenya") is not None
+    assert _agent_mod._find_sent_duplicate_by_company(
+        "DupProbe KAFU", "Accounts Assistant I", location="Eldoret, Kenya") is None
+    assert _agent_mod._same_place("Nairobi, Kenya", "Upper Hill, Nairobi") is True
+    assert _agent_mod._same_place("Nairobi, Kenya", "Eldoret") is False
+    assert _agent_mod._same_place("Nairobi, Kenya", "") is True  # unknown place: conservative
+    # Same position + same recipient in a DIFFERENT city is a different posting: allowed.
+    _dj5, _ = db.upsert_job({"title": "Accounts Assistant I", "company": "DupProbe KAFU",
+                             "url": "https://probe.example/dup-kafu-eldoret", "description": _cloud_desc,
+                             "location": "Eldoret, Kenya", "apply_email": _dup_rec,
+                             "source": "ProbeDup", "published_at": ""})
+    _da5 = _agent_mod.prepare_application(_dj5, db.get_profile(), auto_approve=True)
+    assert _da5 and _da5["status"] == "Prepared", _da5
+    _ok_da5, _det_da5 = _agent_mod.submit_application(_da5["id"])
 finally:
     _agent_mod.mailer.smtp_missing, _agent_mod.mailer.send_email = _orig_smtp_missing2, _orig_send_email2
 assert _ok_da1 and _det_da1 == "sent", (_ok_da1, _det_da1)
@@ -1454,7 +1470,8 @@ assert db.row("SELECT id FROM app_events WHERE application_id=? AND event='Send 
               (_da2["id"],))
 assert _ok_da3 and _det_da3 == "sent", (_ok_da3, _det_da3)
 assert _ok_da4 and _det_da4 == "sent", (_ok_da4, _det_da4)
-assert _dup_calls == [_da1["id"], _da3["id"], _da4["id"]], _dup_calls
+assert _ok_da5 and _det_da5 == "sent", (_ok_da5, _det_da5)  # Eldoret copy is a different posting
+assert _dup_calls == [_da1["id"], _da3["id"], _da4["id"], _da5["id"]], _dup_calls
 
 # Corrected resends are limited to ONE per recipient + position across
 # applications (two syndicated submissions of the same role can't each resend).

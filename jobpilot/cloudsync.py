@@ -130,7 +130,18 @@ def set_schedule_enabled(enabled):
     # GitHub's enable/disable-workflow REST endpoints use PUT. Sending POST
     # matches no route and GitHub answers 404 ("workflow/repository not found"),
     # which made the Cloud Hub pause button look like a bad repo slug.
-    _gh_request("PUT", f"/repos/{repo_slug()}/actions/workflows/{WORKFLOW}/{verb}")
+    # Some tokens/repos also 404 the FILENAME form of the PUT; retry once
+    # with the workflow's numeric id resolved via GET.
+    try:
+        _gh_request("PUT", f"/repos/{repo_slug()}/actions/workflows/{WORKFLOW}/{verb}")
+    except RuntimeError as _e:
+        if "404" not in str(_e):
+            raise
+        _wf = (_gh_request("GET", _workflow_path()) or {})
+        _wid = _wf.get("id")
+        if not _wid:
+            raise
+        _gh_request("PUT", f"/repos/{repo_slug()}/actions/workflows/{_wid}/{verb}")
     _sched_cache.update(at=time.time(), state="active" if enabled else "disabled")
     return {"enabled": bool(enabled), **prep}
 

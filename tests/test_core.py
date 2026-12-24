@@ -1247,6 +1247,18 @@ try:
     _snet_app = db.row("SELECT a.* FROM applications a JOIN jobs j ON j.id=a.job_id WHERE j.company='SafetyNetCo'")
     assert _snet_app and _snet_app["method"] == "email" and _snet_app["status"] == "Awaiting approval" \
         and _snet_app["recipient"] == "hr@safetynet.co.ke", _snet_app  # approval-only: never auto-sent
+    # Fallback drafts are target-title roles only: an off-target job with a
+    # higher stored score (Pharmacist, 100) is skipped for the title-matched
+    # Accountant backlog job instead of drafting junk for approval.
+    _ph_id, _ = db.upsert_job({"title": "Pharmacist", "company": "PharmaCo",
+        "url": "https://probe.example/pharma", "description": _cloud_desc, "requirements": "",
+        "location": "Nairobi, Kenya", "arrangement": "On-site", "salary": "$6,000",
+        "apply_email": "hr@pharma.co.ke", "source": "ProbeCloud", "published_at": ""})
+    db.execute("INSERT INTO matches(id,job_id,score,band,recommendation,created_at) VALUES(?,?,?,?,?,?)",
+               (db.new_id(), _ph_id, 100, "Strong match", "eligible", db.now_iso()))
+    _fb2 = _agent_mod.AGENT._fallback_draft(_prof_full)
+    assert _fb2.get("job_id") == _cool_id, _fb2
+    assert db.row("SELECT id FROM applications WHERE job_id=?", (_ph_id,)) is None
 finally:
     if _cloud_prev is None: _osmod.environ.pop("JOBPILOT_CLOUD", None)
     else: _osmod.environ["JOBPILOT_CLOUD"] = _cloud_prev
@@ -1276,6 +1288,46 @@ assert not (_gres or {}).get("_app"), _gres
 assert db.row("SELECT pipeline_state FROM jobs WHERE id=?", (_gjb,))["pipeline_state"] == "applied"
 assert db.row("SELECT id FROM applications WHERE job_id=?", (_gjb,)) is None
 assert _agent_mod.prepare_application(_gjb, db.get_profile(), auto_approve=False) is None
+
+# Cloud awaiting sweep: drafts passing score+gate+checklist auto-approve and
+# send; senior-gate failures stay awaiting for the user.
+_osmod.environ["JOBPILOT_CLOUD"] = "1"
+try:
+    _prof_sw = db.get_profile(); _prof_sw["cv_text"] = db.get_cv_text()
+    _sw_id, _ = db.upsert_job({"title": "Accountant", "company": "SweepCo",
+        "url": "https://probe.example/sweep-ok", "description": _cloud_desc, "requirements": "",
+        "location": "Nairobi, Kenya", "arrangement": "On-site", "salary": "$6,000",
+        "apply_email": "hr@sweep.co.ke", "source": "ProbeCloud", "published_at": ""})
+    _sw_app = _agent_mod.prepare_application(_sw_id, db.get_profile(), auto_approve=False)
+    assert _sw_app and _sw_app["status"] == "Awaiting approval", _sw_app
+    _sen_id, _ = db.upsert_job({"title": "Senior Accountant", "company": "SweepSeniorCo",
+        "url": "https://probe.example/sweep-senior", "description": _cloud_desc, "requirements": "",
+        "location": "Nairobi, Kenya", "arrangement": "On-site", "salary": "$6,000",
+        "apply_email": "hr@sweepsenior.co.ke", "source": "ProbeCloud", "published_at": ""})
+    _sen_app = _agent_mod.prepare_application(_sen_id, db.get_profile(), auto_approve=False)
+    assert _sen_app and _sen_app["status"] == "Awaiting approval", _sen_app
+    _sw_sends = []
+    _orig_sm3, _orig_se3 = _agent_mod.mailer.smtp_missing, _agent_mod.mailer.send_email
+    _agent_mod.mailer.smtp_missing = lambda s: []
+    _agent_mod.mailer.send_email = lambda settings, prof, application, attachments: (
+        _sw_sends.append(application["id"]), "smtp:test:sweep")[1]
+    try:
+        _sw_stats = _agent_mod.AGENT._approve_awaiting_drafts(_prof_sw, db.get_settings(), limit=200)
+        assert _sw_stats.get("queued", 0) >= 1, _sw_stats
+        import time as _time_sw
+        for _ in range(24):
+            if (db.row("SELECT status FROM applications WHERE id=?", (_sw_app["id"],)) or {}).get("status") != "Awaiting approval":
+                break
+            _time_sw.sleep(0.25)
+    finally:
+        _agent_mod.mailer.smtp_missing = _orig_sm3; _agent_mod.mailer.send_email = _orig_se3
+    # Approved + queued by the sweep (send itself may be CV-blocked in this
+    # test env's empty vault — that guard is the submit path's, tested elsewhere)
+    assert db.row("SELECT status FROM applications WHERE id=?", (_sw_app["id"],))["status"] in ("Prepared", "Submitted")
+    assert db.row("SELECT status FROM applications WHERE id=?", (_sen_app["id"],))["status"] == "Awaiting approval"
+finally:
+    if _cloud_prev is None: _osmod.environ.pop("JOBPILOT_CLOUD", None)
+    else: _osmod.environ["JOBPILOT_CLOUD"] = _cloud_prev
 
 # Source pacing/credentials: LinkedIn asks once per run and stops on 429;
 # ReliefWeb's unapproved-appname 403 parks the source quietly for 7 days

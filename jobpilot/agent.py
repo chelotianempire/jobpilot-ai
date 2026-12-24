@@ -351,6 +351,7 @@ class Agent:
                  "fresh_skipped_closed": 0, "fresh_skipped_expired": 0, "source_deferred": 0,
                  "ai_review_skipped": 0, "handoffs_closed": 0,
                  "backlog_tried": 0, "backlog_created": 0, "fallback_draft": 0,
+                 "awaiting_checked": 0, "awaiting_approved": 0,
                 "errors": []}
 
     def _pipe_inc(self, key, by=1):
@@ -776,6 +777,12 @@ class Agent:
                 continue
             if res.get("recommendation") not in ("eligible", "review") or int(res.get("score") or 0) < 55:
                 continue
+            # Fallback drafts are for target roles only: an off-title job that
+            # scraped into the review band on generic components (sales,
+            # pharmacist, ...) is not worth the user's approval queue.
+            if not discovery.hunt_title_match(profile, job) \
+                    and int((res.get("components") or {}).get("role") or 0) < 9:
+                continue
             try:
                 app = prepare_application(job["id"], db.get_profile(), auto_approve=False)
             except Exception as e:
@@ -798,6 +805,114 @@ class Agent:
             return {"created": 1, "job_id": job["id"], "title": job.get("title", ""),
                     "score": res.get("score")}
         return {"created": 0}
+
+    def _approve_awaiting_drafts(self, profile, settings, limit=25):
+        """Cloud only: re-check Awaiting-approval email drafts (prepared
+        locally in Manual/Hybrid review mode, or by an earlier fallback)
+        against the full unattended checks — score/threshold, seniority/
+        experience/skills/title/education gate, AI review (review band),
+        the pre-send checklist (with repair), duplicate-sent guards and
+        deadline. Passers are auto-approved (origin=cloud), queued to send,
+        and counted as this run's production; duplicates of already-sent
+        positions are closed as applied. Drafts failing any check stay
+        Awaiting for the user — nothing sends on checklist alone."""
+        stats = {"checked": 0, "approved": 0, "queued": 0, "blocked": 0, "closed_dup": 0}
+        if not _cloud_mode():
+            return stats
+        threshold = int(settings.get("match_threshold") or profile.get("match_threshold") or 70)
+        att_bytes, att_names = _cv_attachments()
+        rows = db.rows("SELECT id, job_id FROM applications WHERE status='Awaiting approval' "
+                       "AND method='email' ORDER BY created_at ASC LIMIT ?", (int(limit),))
+        for _r in rows:
+            stats["checked"] += 1
+            self._pipe_inc("awaiting_checked")
+            app = db.row("SELECT * FROM applications WHERE id=?", (_r["id"],))
+            if not app or app.get("status") != "Awaiting approval":
+                continue
+            job = db.row("SELECT * FROM jobs WHERE id=?", (app["job_id"],))
+            if not job or (job.get("status") or "") == "discarded":
+                stats["blocked"] += 1
+                continue
+            _now_s = datetime.now(timezone.utc)
+            _cl = (job.get("closing_at") or "")[:10]
+            if _cl and _cl < _now_s.date().isoformat():
+                db.execute("UPDATE applications SET status='Failed / expired', updated_at=? WHERE id=?",
+                           (db.now_iso(), app["id"]))
+                db.add_event(app["id"], "Closed — posting deadline passed",
+                             f"Cloud sweep closed this draft: deadline {_cl} has passed.")
+                stats["blocked"] += 1
+                continue
+            recipient = _usable_board_email((app.get("recipient") or "").strip())
+            if not recipient:
+                stats["blocked"] += 1
+                continue
+            _dup = _find_sent_duplicate(recipient, job.get("title") or "",
+                                         location=(job.get("location") or ""),
+                                         exclude_app_id=app["id"], exclude_job_id=job["id"])
+            if not _dup:
+                _dup = _find_sent_duplicate_by_company(job.get("company") or "", job.get("title") or "",
+                                                        location=(job.get("location") or ""),
+                                                        exclude_app_id=app["id"])
+            if _dup:
+                db.execute("UPDATE applications SET status='Failed / expired', updated_at=? WHERE id=?",
+                           (db.now_iso(), app["id"]))
+                db.add_event(app["id"], "Closed — already sent",
+                             f"Cloud sweep closed this duplicate draft: same position already sent "
+                             f"(application {_dup.get('id','')}).")
+                _mark_fresh_state(job["id"], "applied",
+                                  f"same position already sent (application {_dup.get('id','')})", 0)
+                stats["closed_dup"] += 1
+                continue
+            try:
+                res = score_job(profile, job)
+            except Exception:
+                stats["blocked"] += 1
+                continue
+            _eligible = res.get("recommendation") == "eligible" or res.get("recommendation") == "review"
+            if not _eligible or int(res.get("score") or 0) < threshold:
+                stats["blocked"] += 1
+                continue
+            _met, _reasons = _cloud_requirements_met(job, res, profile)
+            if not _met:
+                stats["blocked"] += 1
+                continue
+            _ai_ok, _ai_note = _ai_review_ok(settings, profile, job, res)
+            if not _ai_ok:
+                if _ai_note:
+                    _append_match_note(job["id"], _ai_note)
+                stats["blocked"] += 1
+                continue
+            _gen = {"subject": app.get("subject") or "", "body": app.get("body") or "",
+                    "cover_letter": app.get("cover_letter") or ""}
+            _fixed, _repairs, _checks = repair_application_draft(
+                _gen, profile, job, recipient, att_bytes, att_names,
+                method="email", duplicate_ok=True)
+            if checklist_failures(_checks):
+                stats["blocked"] += 1
+                continue
+            db.execute("""UPDATE applications SET status='Prepared', origin='cloud',
+                          subject=?, body=?, cover_letter=?, attachments=?, updated_at=? WHERE id=?""",
+                       (_fixed["subject"], _fixed["body"], _fixed["cover_letter"],
+                        json.dumps(att_names), db.now_iso(), app["id"]))
+            _mark_fresh_state(job["id"], "prepared", "cloud approved awaiting draft", 0)
+            db.add_event(app["id"], "Cloud auto-approved",
+                         f"Re-checked by cloud schedule (score {res.get('score')}, checklist "
+                         f"{checklist_summary(_checks)}) and queued to send."
+                         + (f" Repairs: {'; '.join(_repairs)}." if _repairs else ""))
+            db.log_activity("apply",
+                            f"Cloud approved awaiting draft: {job.get('title','')} at {job.get('company','')}",
+                            f"Score {res.get('score')} ({res.get('band')}) — queued to send unattended.")
+            self.enqueue_send(app["id"])
+            stats["approved"] += 1
+            stats["queued"] += 1
+            self._pipe_inc("awaiting_approved")
+            self._pipe_inc("auto_approved")
+        if stats["approved"] or stats["closed_dup"]:
+            db.log_activity("apply",
+                            f"Cloud awaiting sweep: {stats['approved']} approved ({stats['queued']} queued), "
+                            f"{stats['closed_dup']} duplicates closed",
+                            f"Checked {stats['checked']} awaiting draft(s); {stats['blocked']} left awaiting.")
+        return stats
 
     def send_pending(self, limit=25):
         """Send already-approved email drafts (status Prepared) right now.
@@ -1219,6 +1334,15 @@ class Agent:
                 except Exception as _e:
                     with self._pipe_lock:
                         self.pipeline["errors"].append(f"handoff-convert: {type(_e).__name__}: {_e}")
+            # Cloud approval sweep: waiting email drafts (local review drafts
+            # and earlier fallbacks) that pass the full unattended checks are
+            # auto-approved and queued here, instead of sitting forever.
+            _aw = None
+            if _cloud_mode():
+                try: _aw = self._approve_awaiting_drafts(profile, settings)
+                except Exception as _e:
+                    with self._pipe_lock:
+                        self.pipeline["errors"].append(f"awaiting-approve: {type(_e).__name__}: {_e}")
             # Per-run production safety net (cloud): a run whose fresh fetch
             # converted nothing first drains the stored gate-passing backlog
             # (same gates, until one sends); if still nothing was produced,
@@ -1228,7 +1352,7 @@ class Agent:
             if _cloud_mode():
                 with self._pipe_lock:
                     _created0 = self.pipeline.get("applications_created", 0)
-                _produced0 = bool(_created0 or (_ho and (_ho.get("queued") or _ho.get("converted"))))
+                _produced0 = bool(_created0 or (_aw and _aw.get("queued")) or (_ho and (_ho.get("queued") or _ho.get("converted"))))
                 if not _produced0:
                     try: _bd = self._backlog_drain(profile, settings)
                     except Exception as _e:
@@ -1236,7 +1360,7 @@ class Agent:
                             self.pipeline["errors"].append(f"backlog-drain: {type(_e).__name__}: {_e}")
                     with self._pipe_lock:
                         _created0 = self.pipeline.get("applications_created", 0)
-                    _produced0 = bool(_created0 or (_ho and (_ho.get("queued") or _ho.get("converted"))))
+                    _produced0 = bool(_created0 or (_aw and _aw.get("queued")) or (_ho and (_ho.get("queued") or _ho.get("converted"))))
                 if not _produced0:
                     try: _fb = self._fallback_draft(profile)
                     except Exception as _e:
@@ -1281,7 +1405,9 @@ class Agent:
                       + (f"; corrected resends: {_rs.get('resent', 0)} sent, {_rs.get('failed', 0)} failed, {_rs.get('blocked', 0)} blocked" if _rs and (_rs.get('resent') or _rs.get('failed') or _rs.get('blocked')) else "")
                       + (f"; handoff queue: {_ho.get('converted', 0)} converted ({_ho.get('queued', 0)} queued to send), {_ho.get('blocked', 0)} gate-blocked, {_ho.get('still_manual', 0)} still manual, {_ho.get('closed_no_email', 0)} closed no-email"
                        if _ho else "")
-                      + (f"; backlog drain: {_bd.get('tried', 0)} tried, {_bd.get('created', 0)} created ({_bd.get('queued', 0)} queued to send)"
+                      + (f"; awaiting approvals: {_aw.get('checked', 0)} checked, {_aw.get('approved', 0)} approved ({_aw.get('queued', 0)} queued to send), {_aw.get('blocked', 0)} blocked, {_aw.get('closed_dup', 0)} closed duplicates"
+                        if _aw and (_aw.get('checked') or _aw.get('approved') or _aw.get('closed_dup')) else "")
+                       + (f"; backlog drain: {_bd.get('tried', 0)} tried, {_bd.get('created', 0)} created ({_bd.get('queued', 0)} queued to send)"
                        if _bd and _bd.get('tried') else "")
                       + (f"; fallback draft prepared: {_fb.get('title','')} (awaiting approval, not sent)"
                        if _fb and _fb.get('created') else "")

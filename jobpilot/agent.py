@@ -884,10 +884,40 @@ class Agent:
                 continue
             _gen = {"subject": app.get("subject") or "", "body": app.get("body") or "",
                     "cover_letter": app.get("cover_letter") or ""}
-            _fixed, _repairs, _checks = repair_application_draft(
-                _gen, profile, job, recipient, att_bytes, att_names,
-                method="email", duplicate_ok=True)
+            # Correct before deciding: repair in place first; if still failing,
+            # regenerate the whole draft from the confirmed profile (AI when
+            # configured, else local template) and repair that. Keep whichever
+            # version passes — or fails fewest checklist items — and persist
+            # improvements even when still blocked, so the next run starts
+            # from the best draft instead of re-bouncing the same text.
+            _checks0 = application_checklist(
+                _gen["subject"], _gen["body"], _gen["cover_letter"], profile, job,
+                recipient, att_bytes, att_names, method="email", duplicate_ok=True)
+            _best = (_gen, [], _checks0)
+            if checklist_failures(_checks0):
+                _f1, _r1, _c1 = repair_application_draft(
+                    _gen, profile, job, recipient, att_bytes, att_names,
+                    method="email", duplicate_ok=True)
+                if len(checklist_failures(_c1)) < len(checklist_failures(_best[2])):
+                    _best = (_f1, _r1, _c1)
+                if checklist_failures(_best[2]):
+                    _gen2 = _generate_smart(settings, profile,
+                                             {**job, "apply_email": recipient}, att_names)
+                    _f2, _r2, _c2 = repair_application_draft(
+                        _gen2, profile, job, recipient, att_bytes, att_names,
+                        method="email", duplicate_ok=True)
+                    if len(checklist_failures(_c2)) < len(checklist_failures(_best[2])):
+                        _best = (_f2, ["regenerated draft from profile"] + list(_r2), _c2)
+            _fixed, _repairs, _checks = _best
             if checklist_failures(_checks):
+                if _repairs:
+                    db.execute("UPDATE applications SET subject=?, body=?, cover_letter=?, "
+                               "attachments=?, updated_at=? WHERE id=?",
+                               (_fixed["subject"], _fixed["body"], _fixed["cover_letter"],
+                                json.dumps(att_names), db.now_iso(), app["id"]))
+                    db.add_event(app["id"], "Cloud repaired draft — still awaiting",
+                                 f"Repairs: {'; '.join(_repairs)}. Remaining: "
+                                 f"{'; '.join(checklist_failures(_checks)[:3])}.")
                 stats["blocked"] += 1
                 continue
             db.execute("""UPDATE applications SET status='Prepared', origin='cloud',

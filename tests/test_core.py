@@ -1300,6 +1300,10 @@ try:
         "apply_email": "hr@sweep.co.ke", "source": "ProbeCloud", "published_at": ""})
     _sw_app = _agent_mod.prepare_application(_sw_id, db.get_profile(), auto_approve=False)
     assert _sw_app and _sw_app["status"] == "Awaiting approval", _sw_app
+    # Deliberately break the draft content: the cloud sweep must correct /
+    # regenerate it before approving, not bounce it back unchanged.
+    db.execute("UPDATE applications SET subject='...', body='...', cover_letter='...' WHERE id=?",
+               (_sw_app["id"],))
     _sen_id, _ = db.upsert_job({"title": "Senior Accountant", "company": "SweepSeniorCo",
         "url": "https://probe.example/sweep-senior", "description": _cloud_desc, "requirements": "",
         "location": "Nairobi, Kenya", "arrangement": "On-site", "salary": "$6,000",
@@ -1324,6 +1328,8 @@ try:
     # Approved + queued by the sweep (send itself may be CV-blocked in this
     # test env's empty vault — that guard is the submit path's, tested elsewhere)
     assert db.row("SELECT status FROM applications WHERE id=?", (_sw_app["id"],))["status"] in ("Prepared", "Submitted")
+    assert db.row("SELECT id FROM app_events WHERE application_id=? AND event='Cloud auto-approved' "
+                  "AND detail LIKE '%egenerat%'", (_sw_app["id"],)), "sweep should regenerate the broken draft"
     assert db.row("SELECT status FROM applications WHERE id=?", (_sen_app["id"],))["status"] == "Awaiting approval"
 finally:
     if _cloud_prev is None: _osmod.environ.pop("JOBPILOT_CLOUD", None)

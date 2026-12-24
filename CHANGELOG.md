@@ -1,5 +1,23 @@
 # Changelog
 
+## v1.1.24 - Cloud awaiting sweep: correct, approve, or discard
+
+### Highlights
+- **Waiting drafts are re-checked every cloud run** (`_approve_awaiting_drafts`):
+  score/threshold, seniority/experience/skills/title/education gate, AI review,
+  duplicate-sent guards and deadline. Drafts failing only on content are
+  repaired in place and, if still failing, regenerated from the confirmed
+  profile and re-repaired; the best version is persisted even when blocked.
+  Passers are auto-approved (origin=cloud) and queued to send.
+- **Not-applicable drafts are discarded:** gate/threshold/AI failures,
+  unusable recipients, expired postings and unfixable content close the draft
+  (Failed/expired) with the reason recorded and the job marked closed, so the
+  awaiting queue only holds actionable drafts. CV-only failures stay awaiting.
+- **Fallback drafts require target-title relevance** (`hunt_title_match` or
+  role component ≥ 9) — off-target review-band jobs are no longer drafted
+  just to fill a run. Sweep cap raised to 100/run so blocked drafts at the
+  head of the queue cannot starve newer passable ones.
+
 ## v1.1.23 - Auto-sync no longer latches false conflicts after its own push
 
 ### Fixes

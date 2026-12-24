@@ -1,4 +1,4 @@
-JobPilot AI v1.1.23 - quick start
+JobPilot AI v1.1.24 - quick start
 ================================
 
 1. Double-click JobPilotAI.exe
@@ -69,6 +69,14 @@ v1.1.19 fixes the Cloud Hub "Pause schedule" button: GitHub needs PUT for
 enable/disable, and a POST produced a misleading 404. Daily cloud reports now
 cover only work since the last successful report, so yesterday's activity is
 not repeated today.
+
+v1.1.24 makes cloud runs clean up the awaiting-approval queue: every run
+re-checks waiting email drafts (local review drafts and fallbacks) against
+score, the requirements gate, AI review and the full pre-send checklist —
+badly written drafts are repaired or regenerated from your profile before
+sending, passers are auto-approved and sent, and drafts that are not
+applicable are discarded with the reason recorded. Fallback drafts are now
+target-title roles only.
 
 v1.1.23 fixes auto-sync latching a false conflict after its own push: the
 bundle timestamp is re-checked via the GitHub contents API (not the CDN)

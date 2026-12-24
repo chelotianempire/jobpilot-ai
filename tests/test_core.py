@@ -1330,7 +1330,9 @@ try:
     assert db.row("SELECT status FROM applications WHERE id=?", (_sw_app["id"],))["status"] in ("Prepared", "Submitted")
     assert db.row("SELECT id FROM app_events WHERE application_id=? AND event='Cloud auto-approved' "
                   "AND detail LIKE '%egenerat%'", (_sw_app["id"],)), "sweep should regenerate the broken draft"
-    assert db.row("SELECT status FROM applications WHERE id=?", (_sen_app["id"],))["status"] == "Awaiting approval"
+    assert db.row("SELECT status FROM applications WHERE id=?", (_sen_app["id"],))["status"] == "Failed / expired"
+    assert db.row("SELECT pipeline_state FROM jobs WHERE id=?", (_sen_id,))["pipeline_state"] == "closed"
+    assert _sw_stats.get("discarded", 0) >= 1, _sw_stats
 finally:
     if _cloud_prev is None: _osmod.environ.pop("JOBPILOT_CLOUD", None)
     else: _osmod.environ["JOBPILOT_CLOUD"] = _cloud_prev

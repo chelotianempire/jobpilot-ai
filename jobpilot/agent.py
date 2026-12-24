@@ -806,7 +806,7 @@ class Agent:
                     "score": res.get("score")}
         return {"created": 0}
 
-    def _approve_awaiting_drafts(self, profile, settings, limit=25):
+    def _approve_awaiting_drafts(self, profile, settings, limit=100):
         """Cloud only: re-check Awaiting-approval email drafts (prepared
         locally in Manual/Hybrid review mode, or by an earlier fallback)
         against the full unattended checks — score/threshold, seniority/

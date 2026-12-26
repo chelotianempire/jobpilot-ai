@@ -1145,12 +1145,19 @@ _cloud_jobs = [
      "salary": "$6,000", "apply_email": "services@myjobmag.co.ke", "source": "ProbeCloud", "published_at": ""},
     {"title": "Accountant", "company": "CloudDetailCo", "url": "https://probe.example/cloud-detail",
      "description": _cloud_desc, "requirements": "", "location": "Nairobi, Kenya", "arrangement": "On-site",
-     "salary": "$6,000", "apply_email": "", "source": "ProbeCloud", "published_at": ""}]
+     "salary": "$6,000", "apply_email": "", "source": "ProbeCloud", "published_at": ""},
+    {"title": "Soap Sales Rep", "company": "CloudSalesCo", "url": "https://probe.example/cloud-sales",
+     "description": "Sales role selling soap products across Nairobi shops. Salary KES 40,000.",
+     "requirements": "", "location": "Nairobi, Kenya", "arrangement": "On-site",
+     "salary": "KES 40,000", "apply_email": "", "source": "ProbeCloud", "published_at": ""}]
 _agent_mod.discovery.FETCHERS["myjobmag"] = lambda: list(_cloud_jobs)
 _orig_detail2 = _agent_mod.discovery._fetch_html_browser
 _agent_mod.discovery._fetch_html_browser = lambda url, timeout=15: (
     "<html><body><p>Method of application: send your application to hr@clouddetail.co.ke.</p></body></html>"
-    if "cloud-detail" in (url or "") else "<html><body><p>Apply on our careers page online.</p></body></html>")
+    if "cloud-detail" in (url or "")
+    else "<html><body><p>To apply, email sales@cloudsales.co.ke with your CV.</p></body></html>"
+    if "cloud-sales" in (url or "")
+    else "<html><body><p>Apply on our careers page online.</p></body></html>")
 db.set_settings({"sources": "myjobmag", "automation_mode": "approval"})  # cloud overrides approval-first to auto
 db.update_profile({"full_name": "Jane Doe", "email": "jane@example.com", "phone": "+254711122233",
                    "location": "Nairobi", "apply_scope": "all", "locations_pref": "Nairobi, Remote", "target_titles": "Accountant, Finance Officer",
@@ -1177,6 +1184,12 @@ assert db.row("SELECT a.id FROM applications a JOIN jobs j ON j.id=a.job_id WHER
 # so the cloud fetch pulls it (searched, found, continued) and prepares to it
 _dapp_row = db.row("SELECT a.* FROM applications a JOIN jobs j ON j.id=a.job_id WHERE j.company='CloudDetailCo'")
 assert _dapp_row and _dapp_row["recipient"] == "hr@clouddetail.co.ke" and _dapp_row.get("origin") == "cloud", _dapp_row
+# Widened enrichment: even a non-target fresh listing gets its detail page
+# hunted for an employer email (persisted on the job row), though it still
+# scores below threshold and is never prepared.
+_sales_row = db.row("SELECT apply_email FROM jobs WHERE company='CloudSalesCo'")
+assert _sales_row and _sales_row["apply_email"] == "sales@cloudsales.co.ke", _sales_row
+assert db.row("SELECT a.id FROM applications a JOIN jobs j ON j.id=a.job_id WHERE j.company='CloudSalesCo'") is None
 
 # Cloud daily report: builds, saves, and emails via the configured sender
 _sent_cap = {}

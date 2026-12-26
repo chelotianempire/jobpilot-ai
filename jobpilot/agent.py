@@ -1266,9 +1266,11 @@ class Agent:
                         # listings with a usable LISTED application email.
                         # Search order: the listing itself, a previously
                         # stored employer email, then the posting's detail
-                        # page. Only profile-relevant listings are detail-
-                        # enriched, most relevant first, within a bounded time
-                        # budget; results are cached 24h so later scans are cheap.
+                        # page. Fresh listings missing an email are detail-
+                        # enriched (most relevant first, top 60 per source)
+                        # within a bounded time budget: fuller descriptions
+                        # also improve scoring for borderline jobs. Results
+                        # are cached 24h so later scans are cheap.
                         _need = []
                         for idx, j in enumerate(batch):
                             _em = _usable_board_email((j.get("apply_email") or "").strip())
@@ -1280,14 +1282,14 @@ class Agent:
                             if _em:
                                 j["apply_email"] = _em
                                 continue
-                            if discovery.hunt_target(profile, j):
-                                _need.append(idx)
+                            _need.append(idx)
                         _enrich_remain = getattr(self, "_enrich_deadline", 0) - time.time()
                         if _need and _enrich_remain < 30:
                             _need = []  # scan-wide enrichment budget spent
                         if _need:
                             _need.sort(key=lambda i: (-discovery.hunt_relevance(profile, batch[i]),
                                                       -(1 if batch[i].get("published_at") else 0)))
+                            _need = _need[:60]
                             def _one(idx):
                                 j = batch[idx]
                                 return idx, _detail_enrich({"id": "", "url": j.get("url", ""),

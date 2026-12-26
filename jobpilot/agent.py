@@ -1217,7 +1217,7 @@ class Agent:
             # Global detail-enrichment deadline for this scan: producers run
             # in parallel, so per-source budgets must share one wall clock
             # (the GitHub Actions job timeout is 20 minutes end-to-end).
-            self._enrich_deadline = time.time() + 540
+            self._enrich_deadline = time.time() + 720
             # --- producers: one fetch thread per source, streaming into the bucket ---
             def produce(name):
                 _key = name.strip().lower()
@@ -1298,7 +1298,7 @@ class Agent:
                             try:
                                 _futs = {_pool.submit(_one, i): i for i in _need}
                                 try:
-                                    _budget = max(30, min(150, int(_enrich_remain)))
+                                    _budget = max(30, min(300, int(_enrich_remain)))
                                     for _fut in as_completed(_futs, timeout=_budget):
                                         try:
                                             idx, (_em2, _cl, _q, _txt, _fetched_d) = _fut.result()

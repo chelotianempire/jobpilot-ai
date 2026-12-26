@@ -1130,9 +1130,11 @@ def fetch_myjobmag():
     terms = hunt_terms()
     bases = [f"/jobs-by-title/{t}" for t in terms]
     pages2 = [b + "/2" for b in bases]
+    pages3 = [b + "/3" for b in bases]
     paths = _uniq_keep(local_search_paths() +
                        _rotate_persistent(bases, "myjobmag", 6) +
                        _rotate_persistent(pages2, "myjobmag-pages", 3) +
+                       _rotate_persistent(pages3, "myjobmag-pages3", 2) +
                        _rotate_persistent(MYJOBMAG_FIELDS, "myjobmag-fields", 2))
     _consec_fail = 0
     for path in paths:

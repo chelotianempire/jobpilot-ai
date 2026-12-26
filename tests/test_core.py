@@ -2502,8 +2502,14 @@ assert "_auth_ts" in _cs_src and "stale meta.json" in _cs_src, "sync tick must r
 # Himalayas/WWR), not just Remotive/RemoteOK/Arbeitnow.
 _agent_src = (_root / "jobpilot" / "agent.py").read_text(encoding="utf-8")
 assert '_GLOBAL = {"remotive", "remoteok", "arbeitnow", "jobicy", "himalayas", "wwr"}' in _agent_src
-assert "time.time() + 720" in _agent_src and "min(300, int(_enrich_remain))" in _agent_src, \
-    "enrichment budget expanded (720s scan-wide, 300s/source)"
+assert "time.time() + 1500" in _agent_src and "min(600, int(_enrich_remain))" in _agent_src, \
+    "enrichment budget expanded (1500s scan-wide, 600s/source)"
+assert "_need = _need[:60]" not in _agent_src, "enrichment must not cap candidates at 60"
+assert "_pending = [i for i in _need if i not in _enriched_idx" in _agent_src, "in-scan enrichment retry pass"
+_disc_src = (_root / "jobpilot" / "discovery.py").read_text(encoding="utf-8")
+assert "myjobmag-pages3" in _disc_src
+_yml_src = (_root / ".github" / "workflows" / "jobpilot-agent.yml").read_text(encoding="utf-8")
+assert "timeout-minutes: 40" in _yml_src and "cancel-in-progress: false" in _yml_src
 assert "confirmed" in _pause_src and "schedule_state(timeout=10)" in _pause_src, _pause_src[-800:]
 _app_src2 = (_root / "static" / "app.js").read_text(encoding="utf-8")
 assert "does NOT cancel" in _app_src2 and "does NOT cancel" in _hub_src

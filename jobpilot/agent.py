@@ -1217,7 +1217,7 @@ class Agent:
             # Global detail-enrichment deadline for this scan: producers run
             # in parallel, so per-source budgets must share one wall clock
             # (the GitHub Actions job timeout is 20 minutes end-to-end).
-            self._enrich_deadline = time.time() + 720
+            self._enrich_deadline = time.time() + 1500
             # --- producers: one fetch thread per source, streaming into the bucket ---
             def produce(name):
                 _key = name.strip().lower()
@@ -1267,7 +1267,7 @@ class Agent:
                         # Search order: the listing itself, a previously
                         # stored employer email, then the posting's detail
                         # page. Fresh listings missing an email are detail-
-                        # enriched (most relevant first, top 60 per source)
+                        # enriched (most relevant first)
                         # within a bounded time budget: fuller descriptions
                         # also improve scoring for borderline jobs. Results
                         # are cached 24h so later scans are cheap.
@@ -1289,7 +1289,7 @@ class Agent:
                         if _need:
                             _need.sort(key=lambda i: (-discovery.hunt_relevance(profile, batch[i]),
                                                       -(1 if batch[i].get("published_at") else 0)))
-                            _need = _need[:60]
+                            # No top-N cap: the shared deadline bounds the work.
                             def _one(idx):
                                 j = batch[idx]
                                 return idx, _detail_enrich({"id": "", "url": j.get("url", ""),
@@ -1300,7 +1300,7 @@ class Agent:
                             try:
                                 _futs = {_pool.submit(_one, i): i for i in _need}
                                 try:
-                                    _budget = max(30, min(300, int(_enrich_remain)))
+                                    _budget = max(30, min(600, int(_enrich_remain)))
                                     for _fut in as_completed(_futs, timeout=_budget):
                                         try:
                                             idx, (_em2, _cl, _q, _txt, _fetched_d) = _fut.result()
@@ -1326,6 +1326,39 @@ class Agent:
                                     pass  # time budget hit: remaining listings stay no-email this scan
                             finally:
                                 _pool.shutdown(wait=False, cancel_futures=True)
+                            # One in-scan retry for listings whose detail fetch
+                            # failed/timed out: transient network blips heal
+                            # within this run instead of waiting for the next.
+                            _pending = [i for i in _need if i not in _enriched_idx
+                                        and not _usable_board_email((batch[i].get("apply_email") or "").strip())]
+                            _remain2 = getattr(self, "_enrich_deadline", 0) - time.time()
+                            if _pending and _remain2 >= 30:
+                                _pool2 = ThreadPoolExecutor(max_workers=6, thread_name_prefix="detail")
+                                try:
+                                    _futs2 = {_pool2.submit(_one, i): i for i in _pending}
+                                    try:
+                                        for _fut in as_completed(_futs2, timeout=max(30, min(600, int(_remain2)))):
+                                            try:
+                                                idx, (_em2, _cl, _q, _txt, _fetched_d) = _fut.result()
+                                            except Exception:
+                                                continue
+                                            if idx < 0 or idx >= len(batch):
+                                                continue
+                                            if _fetched_d:
+                                                _enriched_idx.add(idx)
+                                            _em2 = _usable_board_email((_em2 or "").strip())
+                                            if _em2:
+                                                batch[idx]["apply_email"] = _em2
+                                            if _txt and len(_txt) > len(batch[idx].get("description") or ""):
+                                                batch[idx]["description"] = _txt[:12000]
+                                            if _cl:
+                                                batch[idx]["_closing"] = _cl
+                                            if _q:
+                                                batch[idx]["_subject_quote"] = _q
+                                    except Exception:
+                                        pass
+                                finally:
+                                    _pool2.shutdown(wait=False, cancel_futures=True)
                     _form_on = formsubmit.enabled(settings)
                     for _bidx, j in enumerate(batch):
                         if _cloud_mode() and not _form_on:

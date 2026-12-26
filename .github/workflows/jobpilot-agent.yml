@@ -1,5 +1,11 @@
 name: JobPilot Agent (scheduled cloud run)
 
+# Deep scans can run long; never let two instances overlap — a queued run
+# waits for the previous to save its bundle, then runs (no lost work).
+concurrency:
+  group: jobpilot-agent
+  cancel-in-progress: false
+
 # Runs the JobPilot pipeline headlessly on GitHub's runners every 30 minutes
 # in CLOUD mode (JOBPILOT_CLOUD=1): fetch jobs -> score -> EMAIL-ONLY listings
 # -> eligible matches auto-approved and sent unattended (no human queue, no
@@ -102,7 +108,7 @@ jobs:
     needs: guard
     if: ${{ needs.guard.outputs.run_cloud == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     env:
       PYTHONUNBUFFERED: "1"
       JOBPILOT_CLOUD: "1"

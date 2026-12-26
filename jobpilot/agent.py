@@ -1161,7 +1161,7 @@ class Agent:
             # and the city selector narrows local/international batches below.
             _skip_note = ""
             _scope_mode = (profile.get("apply_scope") or "all").strip().lower()
-            _GLOBAL = {"remotive", "remoteok", "arbeitnow"}
+            _GLOBAL = {"remotive", "remoteok", "arbeitnow", "jobicy", "himalayas", "wwr"}
             if _scope_mode in ("restricted", "local"):
                 _kept = [s for s in names if s.strip().lower() not in _GLOBAL]
                 if len(_kept) != len(names):

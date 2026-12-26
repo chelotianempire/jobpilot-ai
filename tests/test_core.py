@@ -2428,6 +2428,22 @@ try:
 finally:
     _rc_conn.close()
 
+# Bundle encoding is hex (GitHub push protection intermittently flags
+# base64 ciphertext substrings like VolcEngine AKLT keys -> GH013 lost runs);
+# legacy base64 tokens must still unpack.
+import re as _re_b
+_enc_now = _enc.read_bytes().strip()
+assert _re_b.fullmatch(rb"[0-9a-f]+", _enc_now) and len(_enc_now) % 2 == 0, _enc_now[:60]
+import io as _io_b, zipfile as _zip_b
+_buf_b = _io_b.BytesIO()
+with _zip_b.ZipFile(_buf_b, "w") as _zb:
+    _zb.writestr("legacy.txt", "legacy-probe")
+_leg_enc = _broot / "legacy.enc"
+_leg_enc.write_bytes(clouddata._fernet(_key).encrypt(_buf_b.getvalue()))
+_leg_out = _broot / "legacy-out"
+clouddata.unpack(str(_leg_enc), str(_leg_out), _key)
+assert (_leg_out / "legacy.txt").read_text(encoding="utf-8") == "legacy-probe"
+
 # Bundle save-back retries transient push rejections (GH013 races) instead
 # of losing the whole run; persistent failure still surfaces after 3 tries.
 class _FakeRun:

@@ -6,7 +6,7 @@ on the dedicated `cloud-data` branch: ciphertext only, plus a tiny
 plaintext `meta.json`. The key lives in the `JOBPILOT_DATA_KEY` secret /
 local `data/cloud-data.key` — never in the repo.
 """
-import hashlib, io, json, os, shutil, sqlite3, subprocess, sys, tempfile, time, zipfile
+import hashlib, io, json, os, re, shutil, sqlite3, subprocess, sys, tempfile, time, zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -92,16 +92,27 @@ def pack(data_dir, out_path, key):
             files += 1
     plain = buf.getvalue()
     enc = _fernet(key).encrypt(plain)
-    Path(out_path).write_bytes(enc)
+    # Hex-encode the token: base64 ciphertext randomly contains substrings
+    # matching GitHub push-protection partner patterns (e.g. a VolcEngine
+    # "AKLT..." access key), intermittently rejecting bundle save-back with
+    # GH013 and losing a whole run. Lowercase hex cannot contain those
+    # uppercase-prefixed patterns. Unpack accepts both encodings.
+    enc_hex = enc.hex().encode("ascii")
+    Path(out_path).write_bytes(enc_hex)
     meta = {"updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "files": files, "zip_bytes": len(plain), "enc_bytes": len(enc),
+            "files": files, "zip_bytes": len(plain), "enc_bytes": len(enc_hex),
             "zip_sha256": hashlib.sha256(plain).hexdigest()}
     return meta
 
 
 def unpack(enc_path, data_dir, key):
     data_dir = Path(data_dir)
-    raw = Path(enc_path).read_bytes()
+    raw = Path(enc_path).read_bytes().strip()
+    # Hex-encoded tokens (current format) decode back to the Fernet token;
+    # legacy base64url tokens pass through untouched (they always contain
+    # uppercase/padding, so they can never look like pure lowercase hex).
+    if raw and len(raw) % 2 == 0 and re.fullmatch(rb"[0-9a-f]+", raw):
+        raw = bytes.fromhex(raw.decode("ascii"))
     try:
         plain = _fernet(key).decrypt(raw)
     except Exception as e:

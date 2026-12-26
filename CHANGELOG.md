@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.1.25 - Hex-encoded bundles: push protection can no longer reject save-back
+
+### Fixes
+- **GH013 bundle rejections eliminated:** GitHub Push Protection randomly
+  matched partner secret patterns (e.g. VolcEngine `AKLT…` access keys)
+  inside the Fernet bundle's base64 ciphertext, rejecting save-back pushes
+  with `GH013: Repository rule violations` and losing whole scheduled runs
+  (observed Dec 22 and Dec 26). Bundles are now hex-encoded — lowercase hex
+  cannot contain those uppercase-prefixed patterns. `clouddata.unpack` and
+  the Cloudflare Worker's decryptor accept both hex (new) and legacy base64
+  tokens, so existing bundles and seeds keep working.
+
 ## v1.1.24 - Cloud awaiting sweep: correct, approve, or discard
 
 ### Highlights

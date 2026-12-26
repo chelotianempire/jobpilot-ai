@@ -22,11 +22,26 @@ function b64urlToBytes(input) {
   return out;
 }
 
+function hexToBytes(s) {
+  const out = new Uint8Array(s.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(s.substr(i * 2, 2), 16);
+  return out;
+}
+
 export async function fernetDecrypt(tokenBytes, keyString) {
   const input = tokenBytes instanceof Uint8Array ? tokenBytes : new Uint8Array(tokenBytes);
   // cryptography.fernet.encrypt() returns a base64url token; older/raw
-  // callers may hand us the decoded bytes directly.
-  const data = input[0] === 0x80 ? input : b64urlToBytes(new TextDecoder().decode(input));
+  // callers may hand us the decoded bytes directly. Current bundles are
+  // hex-encoded (avoids GitHub push-protection false positives on the
+  // base64 ciphertext); legacy base64 tokens still work (they contain
+  // uppercase/padding, so they never look like pure lowercase hex).
+  let data;
+  if (input[0] === 0x80) {
+    data = input;
+  } else {
+    const text = new TextDecoder().decode(input).replace(/\s+/g, "");
+    data = /^[0-9a-f]+$/.test(text) && text.length % 2 === 0 ? hexToBytes(text) : b64urlToBytes(text);
+  }
   const key = b64urlToBytes(keyString);
   if (key.length !== 32) throw new Error("JOBPILOT_DATA_KEY is not a valid Fernet key");
   if (data.length < 1 + 8 + 16 + 16 + 32) throw new Error("Encrypted bundle is too short");

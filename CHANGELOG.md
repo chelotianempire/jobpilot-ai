@@ -1,5 +1,23 @@
 # Changelog
 
+## v1.1.29 - Local profession gate: unrelated jobs are never auto-drafted
+
+### Fixes
+- **Local scans no longer prepare applications for unrelated professions:**
+  additive scoring defaults (full education points for any degree mentioned,
+  default experience points when no digit-years are stated, a skills floor,
+  salary/other defaults) could carry a completely unrelated Nairobi posting
+  to 55+ on location+education alone, and the local review branch drafted
+  every 55+ job — hence an Obstetrician/Gynecologist draft (score 55) and
+  NHC attachee drafts for a finance profile. A new local prepare gate
+  (`_local_prepare_ok`) now runs before any local auto-draft: the title must
+  match a target role (exact target/hunt phrase, optional plural) or, for
+  variant titles, score >=70 with the full cloud requirements gate green.
+  Auto-send additionally requires that strict gate locally (otherwise the
+  draft is downgraded to awaiting approval). Blocked jobs stay
+  scored/listed and can still be prepared manually from Jobs; cloud mode
+  is unchanged. Eligibility recheck policy bumped to v4.
+
 ## v1.1.28 - Generic titles enriched first; dropped cloud slots self-heal
 
 ### Fixes

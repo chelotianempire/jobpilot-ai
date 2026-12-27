@@ -217,6 +217,68 @@ def _cloud_requirements_met(job, res, profile):
         reasons.append("education requirement unmet")
     return (not reasons), reasons
 
+
+def _title_phrase_hit(job, profile):
+    """Exact target-title phrase in the job title (word-boundary, optional
+    plural on the phrase's last word: 'Accounts Payable' matches the
+    commonly posted 'Accounts Payables'). Same phrase universe score_job
+    credits role=15 for: profile target_titles + hunt cluster terms.
+    '&' normalizes to 'and' so 'Finance & Admin Officer' can hit."""
+    import re as _re
+    def _norm(s):
+        return _re.sub(r"\s+", " ", (s or "").strip().lower().replace("-", " ").replace("&", " and "))
+    title_l = _norm((job or {}).get("title") or "")
+    if not title_l:
+        return False
+    phrases = [_norm(s) for s in _re.split(r"[,;\n]", (profile or {}).get("target_titles", "") or "") if s.strip()]
+    try:
+        for ht in discovery.hunt_terms(profile):
+            hp = _norm(ht)
+            if hp and hp not in phrases:
+                phrases.append(hp)
+    except Exception:
+        pass
+    for ph in phrases:
+        if ph and _re.search(r"(?<![a-z])" + _re.escape(ph) + r"(?:s|es)?(?![a-z])", title_l):
+            return True
+    return False
+
+
+def _local_prepare_ok(job, res, profile):
+    """Profession gate for AUTO-preparing a draft in local (non-cloud) mode.
+
+    score_job is additive with generous defaults (education 15 for any
+    degree mentioned, experience 12 when no digit-years are stated, skills
+    floor 4, salary/other defaults), so an unrelated Nairobi job can reach
+    55+ on location+education alone — the 2026-12-27 Obstetrician/
+    Gynecologist draft (role=6, score=55) and three NHC attachee drafts
+    (role=9, score=58) were prepared from exactly that. Locally the strict
+    cloud gate only guarded unattended sends, so nothing stopped them.
+
+    A draft is auto-prepared only when the title itself matches a target
+    role (role=15 / exact phrase hit), or — for variant titles the phrase
+    list misses ('Finance & Administration Assistant' vs target 'Finance
+    Assistant') — the score is strong (>=70) AND the full cloud
+    requirements gate passes. Blocked jobs stay scored/listed and can
+    still be prepared manually from the Jobs page; they are simply never
+    drafted (or auto-sent) unattended.
+    Returns (ok, reasons[])."""
+    comps = (res or {}).get("components") or {}
+    try:
+        if comps.get("role", 0) >= 15 or _title_phrase_hit(job, profile):
+            return True, []
+    except Exception:
+        pass
+    reasons = ["title does not match your target roles"]
+    try:
+        met, why = _cloud_requirements_met(job, res, profile)
+    except Exception:
+        met, why = False, []
+    if met and (res or {}).get("score", 0) >= 70:
+        return True, []
+    return False, reasons + [r for r in (why or []) if r not in reasons]
+
+
 def _parse_utc(value):
     try:
         dt = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
@@ -389,7 +451,7 @@ def _append_match_note(job_id, note):
 # Bump _RECHECK_POLICY whenever eligibility policy changes (gates/skills/
 # judge rules): previously rechecked failed drafts become candidates again
 # under the new fingerprint, unchanged ones are skipped without loops.
-_RECHECK_POLICY = "eligibility-recheck-v3-financejudge"
+_RECHECK_POLICY = "eligibility-recheck-v4-localpreparegate"
 # Bump when the AI judge system prompt/payload policy changes so stale
 # cached verdicts (14d) under the old key are never reused.
 _AI_JUDGE_CACHE_PREFIX = "ai-gate-judge:v2-financetrack:"
@@ -745,7 +807,7 @@ class Agent:
                 "applications_created": 0, "auto_approved": 0, "sent": 0, "send_failed": 0,
                 "handoffs": 0, "duplicates_skipped": 0, "in_bucket": 0, "sending_now": 0,
                 "cloud_skipped_no_email": 0, "cloud_skipped_below": 0, "cloud_skipped_expired": 0,
-                "cloud_skipped_requirements": 0, "stale_skipped": 0, "search_skipped": 0,
+                "cloud_skipped_requirements": 0, "local_gate_skipped": 0, "stale_skipped": 0, "search_skipped": 0,
                 "fresh_24h": 0, "fresh_7d": 0, "fresh_30d": 0, "fresh_undated": 0,
                 "career_page_failures": 0,
                  "fresh_skipped_seen": 0, "fresh_skipped_no_email": 0, "fresh_skipped_applied": 0,
@@ -2388,6 +2450,29 @@ class Agent:
                     return res
                 if _pre_note:
                     _append_match_note(job_id, _pre_note)
+            else:
+                # Local profession gate (2026-12-27 OB/GYN case): additive
+                # totals alone must never auto-draft/auto-send an unrelated
+                # profession. Title must match a target role (or score>=70
+                # with the full requirements gate green); auto-send further
+                # requires that same strict gate — otherwise the draft is
+                # downgraded to awaiting the user's approval.
+                _prep_ok, _prep_why = _local_prepare_ok(job, res, profile)
+                if not _prep_ok:
+                    self._pipe_inc("local_gate_skipped")
+                    _mark_fresh_state(job_id, "reviewed",
+                                      "local prepare gate: " + "; ".join(_prep_why[:3]), 24)
+                    db.log_activity("match",
+                                    f"Not auto-prepared (title/requirements gate): {job.get('title','')} at {job.get('company','')}",
+                                    "Local prepare gate: " + "; ".join(_prep_why[:3]))
+                    return res
+                if auto_approve:
+                    _met, _why = _cloud_requirements_met(job, res, profile)
+                    if not _met:
+                        auto_approve = False
+                        _append_match_note(job_id,
+                                           "Auto-send withheld locally — requirements gate: "
+                                           + "; ".join(_why[:3]) + " (draft awaiting approval)")
             app = prepare_application(job_id, db.get_profile(), auto_approve=auto_approve)
             if app:
                 _auto_ok = bool(auto_approve and app.get("method") == "email" and app.get("status") == "Prepared")
@@ -2461,6 +2546,19 @@ class Agent:
             # for the user's approval so live scans always surface CV-relevant
             # applications to review. NEVER auto-approved/sent from here —
             # sending stays gated on approval (see submit_application).
+            # Profession gate first: 55+ on education/location defaults alone
+            # (e.g. an Obstetrician/Gynecologist posting scoring 55) must
+            # never become a draft — the job stays scored/listed for manual
+            # application only.
+            _prep_ok, _prep_why = _local_prepare_ok(job, res, profile)
+            if not _prep_ok:
+                self._pipe_inc("local_gate_skipped")
+                _mark_fresh_state(job_id, "reviewed",
+                                  "local prepare gate: " + "; ".join(_prep_why[:3]), 24)
+                db.log_activity("match",
+                                f"Not auto-prepared (title/requirements gate): {job.get('title','')} at {job.get('company','')}",
+                                "Local prepare gate: " + "; ".join(_prep_why[:3]))
+                return res
             app = prepare_application(job_id, db.get_profile(), auto_approve=False)
             if app:
                 res["_app"] = app

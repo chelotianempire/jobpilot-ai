@@ -787,7 +787,7 @@ def _fake_prepare(job_id, profile, auto_approve=False):
 def _review_score(profile, job):
     return {"score": 60, "band": "Review", "recommendation": "review", "scope": "unknown",
             "explanation": [], "missing": []}
-_review_job_id, _ = db.upsert_job({"title": "Review Band Probe", "company": "ProbeCo",
+_review_job_id, _ = db.upsert_job({"title": "Accountant", "company": "ProbeCo",
     "url": "https://probe.example/review-band-1", "description": "accountant finance treasury",
     "source": "Probe"})
 try:
@@ -796,6 +796,23 @@ try:
     _prep_calls.clear()
     _agent_mod.AGENT._score_and_maybe_apply(_review_job_id, db.get_profile(), db.get_settings())
     assert _prep_calls == [{"job_id": _review_job_id, "auto_approve": False}], _prep_calls
+    # Profession gate (2026-12-27 OB/GYN case): the same 55+ review score on
+    # an unrelated title must NOT auto-prepare a draft.
+    _unrel_job_id, _ = db.upsert_job({"title": "Obstetrician / Gynecologist", "company": "Probe Hospital",
+        "url": "https://probe.example/review-band-unrelated", "location": "Nairobi, Kenya",
+        "description": "Bachelor of Medicine and Surgery (MBChB). Master of Medicine in Gynecology and Obstetrics. "
+                       "Registration with the Kenya Medical Practitioners and Dentists Council (KMPDC).",
+        "apply_email": "hr@probe-hospital.example", "source": "Probe"})
+    # Real scoring of the unrelated posting (no mocks for the gate itself):
+    _unrel_res = score_job(db.get_profile(), dict(db.row("SELECT * FROM jobs WHERE id=?", (_unrel_job_id,))))
+    assert _unrel_res["components"]["role"] < 15, _unrel_res
+    _prep_calls.clear()
+    # (_review_score mock still active: score 60 / review — the gate itself
+    # below is the real _local_prepare_ok, so this exercises the block.)
+    _agent_mod.AGENT._score_and_maybe_apply(_unrel_job_id, db.get_profile(), db.get_settings())
+    assert _prep_calls == [], _prep_calls  # gated: scored/listed only, never drafted
+    assert _agent_mod._local_prepare_ok(db.row("SELECT * FROM jobs WHERE id=?", (_unrel_job_id,)),
+                                        _unrel_res, db.get_profile())[0] is False
     db.set_settings({"automation_mode": "manual"})
     _prep_calls.clear()
     _agent_mod.AGENT._score_and_maybe_apply(_review_job_id, db.get_profile(), db.get_settings())
@@ -3119,7 +3136,7 @@ finally:
 # recheck fingerprints are not reused.
 from jobpilot.matching import finance_track_job as _ftj, _deterministic_years as _dety
 assert _agent_mod._AI_JUDGE_CACHE_PREFIX.startswith("ai-gate-judge:v2")
-assert _agent_mod._RECHECK_POLICY.startswith("eligibility-recheck-v3")
+assert _agent_mod._RECHECK_POLICY.startswith("eligibility-recheck-v4")
 assert _ftj(_fin_prof, {"title": "Investment Analyst"}) is True
 assert _ftj(_fin_prof, {"title": "Data Analyst"}) is False
 assert _ftj(_fin_prof, {"title": "HVAC Technician"}) is False

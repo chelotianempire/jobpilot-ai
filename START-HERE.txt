@@ -1,4 +1,4 @@
-JobPilot AI v1.1.26 - quick start
+JobPilot AI v1.1.27 - quick start
 ================================
 
 1. Double-click JobPilotAI.exe
@@ -69,6 +69,13 @@ v1.1.19 fixes the Cloud Hub "Pause schedule" button: GitHub needs PUT for
 enable/disable, and a POST produced a misleading 404. Daily cloud reports now
 cover only work since the last successful report, so yesterday's activity is
 not repeated today.
+
+v1.1.27 fixes a lost-application bug: the cloud skills-coverage gate no
+longer counts skills from other departments in multi-department adverts
+(or words inside email addresses) against you, coverage-only failures are
+never discarded (they stay awaiting your approval), jobs previously
+closed for coverage alone are reopened and rechecked, and dd-mm-yyyy
+deadlines ("on or before 30-12-2026") are now recognised.
 
 v1.1.26 expands Kenyan coverage: Vacancy.co.ke, Work.ke, Jobooro,
 CareerJet KE and Indeed KE join the job boards; the employer watchlist now

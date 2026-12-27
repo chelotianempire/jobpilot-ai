@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.1.27 - Skills-coverage gate: alternate-track skills no longer lose roles
+
+### Fixes
+- **Multi-department adverts no longer sink coverage:** skills that only
+  name an alternate department track in the same advert (e.g. Nursing /
+  Marketing / Graphic Design alongside Accounts/Finance), and words inside
+  email addresses (`recruitment@…`), are excluded from the 60% coverage
+  denominator. (NHC Maisha Management Trainee: a Finance applicant scored
+  50% because the advert recruited for 8 departments.)
+- **Coverage-only failures are never discarded:** the cloud awaiting sweep
+  keeps such drafts awaiting the user's local approval instead of closing
+  the job; jobs previously closed for coverage alone are reopened and
+  rechecked on the next cloud run.
+- **dd-mm-yyyy deadlines recognised** (`on or before 30-12-2026`,
+  `Submit by 5/1/2027`) with deadline-context guarding against bare dates.
+
 ## v1.1.26 - Expanded Kenyan sources: 5 new boards, full employer watchlist, freshness buckets
 
 ### Highlights

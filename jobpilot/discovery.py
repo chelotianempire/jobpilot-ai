@@ -488,6 +488,17 @@ def find_deadline(text):
                 return datetime.date(int(m.group(3)), mon, int(m.group(1))).isoformat()
             except Exception:
                 continue
+    # Kenyan postings commonly use dd-mm-yyyy / dd/mm/yyyy ("on or before
+    # 30-12-2026") — require deadline wording nearby so dates of birth etc.
+    # are never mistaken for closing dates.
+    m = re.search(r"(?:deadline|closing date|close date|apply by|submit by|send by|"
+                  r"on or before|closing|closes)"
+                  r"\b[^0-9]{0,24}?(\d{1,2})[-/](\d{1,2})[-/](20\d\d)", t, re.I)
+    if m:
+        try:
+            return datetime.date(int(m.group(3)), int(m.group(2)), int(m.group(1))).isoformat()
+        except Exception:
+            pass
     m = re.search(r"(?:deadline|closing date|close date|apply by)[^0-9]{0,30}(20\d\d)-(\d{1,2})-(\d{1,2})", t, re.I)
     if m:
         try:

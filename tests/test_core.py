@@ -2786,4 +2786,34 @@ try:
 finally:
     _disc._fetch_html_browser = _orig_browser_au
 
+# Skills-coverage denominator: alternate department tracks and email-address
+# words must not count against the applicant (NHC Management Trainee case).
+_nhc_prof = {"skills": "Finance, Microsoft Office Suite, Data Analysis, Communication",
+             "target_titles": "Accountant, Finance Officer, Treasury Accountant",
+             "experience": "2 years finance experience", "summary": "", "cv_text": "",
+             "max_years_exp": "3", "home_country": "Kenya", "apply_scope": "restricted",
+             "restrict_country": "Kenya", "location": "Nairobi, Kenya"}
+_nhc_text = ("Management Trainee Program. Available Departments Accounts / Finance "
+             "Communication Nursing Marketing IT Graphic Design Patient Assistant. "
+             "Assist with record keeping, reporting and data analysis. "
+             "Degree in Finance or a related field. Proficient in Microsoft Office suite. "
+             "Strong communication skills. Email CV to recruitment@nhcmaisha.co.ke "
+             "on or before 30-12-2026, subject must include position title.")
+_cov_skills = _agent_mod._coverage_skill_set(_nhc_text, _nhc_prof)
+assert "nursing" not in _cov_skills and "marketing" not in _cov_skills \
+    and "graphic design" not in _cov_skills and "recruitment" not in _cov_skills, _cov_skills
+assert {"finance", "microsoft office", "data analysis"} <= set(_cov_skills), _cov_skills
+_nhc_job = {"title": "Management Trainee", "company": "NHC Maisha", "description": _nhc_text,
+            "requirements": "", "location": "Kenya, Nairobi", "arrangement": "",
+            "salary": "", "apply_email": "recruitment@nhcmaisha.co.ke",
+            "source": "Jobs in Kenya", "published_at": ""}
+_nhc_met, _nhc_reasons = _agent_mod._cloud_requirements_met(
+    _nhc_job, score_job(_nhc_prof, _nhc_job), _nhc_prof)
+assert not any("skills coverage" in r for r in _nhc_reasons), _nhc_reasons
+# Deadline formats: dd-mm-yyyy with deadline wording parses; a bare invoice
+# date with no deadline context is never taken as a closing date.
+assert _disc.find_deadline("email your CV on or before 30-12-2026") == "2026-12-30"
+assert _disc.find_deadline("Submit by 5/1/2027 please") == "2027-01-05"
+assert _disc.find_deadline("Invoice dated 15-01-2027 for services rendered.") == ""
+
 print("ALL CORE TESTS PASSED")

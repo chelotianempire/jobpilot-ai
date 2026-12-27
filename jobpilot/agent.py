@@ -57,6 +57,43 @@ def _senior_scope_evidence(text_l):
     return ""
 
 
+def _coverage_skill_set(text, profile):
+    """Skills counted in the 60% coverage denominator. Email addresses/URLs
+    are stripped first (a `recruitment@…` address must not count as the
+    'recruitment' skill). In multi-department adverts ('Available
+    Departments: Accounts/Finance, Nursing, Marketing…') a skill that only
+    names an alternate track — not covered by the profile and not part of
+    the target titles — is excluded: the applicant joins ONE track, so
+    other tracks' skills must not sink coverage (NHC Management Trainee
+    case, 2026-12-27: nursing/marketing/graphic-design dragged a Finance
+    applicant to 50%)."""
+    import re as _re
+    t = _re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", " ", text or "")
+    t = _re.sub(r"https?://\S+|www\.\S+", " ", t, flags=_re.I)
+    low = t.lower()
+    skills = [s for s in KNOWN_SKILLS if _skill_present(s, low)]
+    m = _re.search(r"(available departments?|departments? offered|available tracks?|tracks? offered)"
+                   r"\s*[:\-]?\s*(.{0,400})|departments?\s*:\s*(.{0,400})",
+                   t, _re.I | _re.S)
+    if m:
+        window = (m.group(2) or m.group(3) or "")
+        stop = _re.search(r"\b(key responsibilities|responsibilities|skill|requirements?|"
+                          r"qualifications?|how to apply|application instructions|"
+                          r"method of application)\b", window, _re.I)
+        if stop:
+            window = window[:stop.start()]
+        wlow = window.lower()
+        targets_l = ((profile.get("target_titles") or "") + " " +
+                     (profile.get("skills") or "")).lower()
+        alt = [s for s in skills
+               if not profile_covers_skill(s, profile)
+               and _skill_present(s, wlow)
+               and not _skill_present(s, targets_l)]
+        if alt:
+            skills = [s for s in skills if s not in alt]
+    return skills
+
+
 def _cloud_requirements_met(job, res, profile):
     """Strict unattended-send gate for cloud mode: most stated requirements
     must demonstrably be met — no evidenced senior/management scope (judged
@@ -81,7 +118,7 @@ def _cloud_requirements_met(job, res, profile):
     allowed = max(have + 2, (_maxy or 0) + 1)
     if need is not None and need > allowed:
         reasons.append(f"asks ~{need}+ years (you have ~{have}, limit {allowed})")
-    job_skills = [s for s in KNOWN_SKILLS if _skill_present(s, text)]
+    job_skills = _coverage_skill_set(text, profile)
     if len(job_skills) >= 3:
         covered = [s for s in job_skills if profile_covers_skill(s, profile)]
         cov = len(covered) / len(job_skills)
@@ -868,6 +905,10 @@ class Agent:
         positions are closed as applied. Drafts that are not applicable
         (gate/threshold/AI failures, unusable recipient, expired, or content
         still failing after repair+regeneration) are DISCARDed — closed with
+        EXCEPTION: skills-coverage-only failures stay awaiting for the user's
+        local approval (coverage denominators are keyword-based and must
+        never lose a role); jobs once closed for coverage alone are reopened
+        and rechecked above.
         the reason recorded and the job marked closed — so the awaiting
         queue only holds actionable drafts. CV-only failures stay awaiting
         (fixable by uploading the CV). Nothing sends on checklist alone."""
@@ -876,6 +917,33 @@ class Agent:
             return stats
         threshold = int(settings.get("match_threshold") or profile.get("match_threshold") or 55)
         att_bytes, att_names = _cv_attachments()
+        # Recovery: jobs closed ONLY by the old skills-coverage discard get a
+        # second chance under the fixed denominator (alternate-track/email
+        # skills no longer count). Their drafts return to Awaiting approval
+        # so the loop below re-gates them this same run; anything still
+        # coverage-only is kept awaiting (never re-discarded) — see below.
+        try:
+            _reopen = db.rows("""SELECT j.id AS job_id, a.id AS app_id FROM jobs j
+                 JOIN applications a ON a.job_id=j.id
+                 WHERE j.pipeline_state='closed'
+                   AND j.state_reason LIKE 'skills coverage%'
+                   AND a.status='Failed / expired' AND a.method='email'
+                   AND (COALESCE(j.closing_at,'')='' OR j.closing_at>=date('now'))
+                   AND NOT EXISTS (SELECT 1 FROM applications s
+                                    WHERE s.job_id=j.id AND s.status='Submitted')
+                 LIMIT 50""")
+        except Exception:
+            _reopen = []
+        for _rr in _reopen or []:
+            db.execute("UPDATE applications SET status='Awaiting approval', updated_at=? "
+                       "WHERE id=? AND status='Failed / expired'",
+                       (db.now_iso(), _rr["app_id"]))
+            _mark_fresh_state(_rr["job_id"], "prepared",
+                              "reopened: skills-coverage recheck", 0)
+            db.add_event(_rr["app_id"], "Reopened — skills coverage recheck",
+                         "This draft was discarded only for skills coverage; the "
+                         "denominator now excludes alternate-track/email skills. "
+                         "Restored to awaiting approval for recheck — not sent yet.")
         rows = db.rows("SELECT id, job_id FROM applications WHERE status='Awaiting approval' "
                        "AND method='email' ORDER BY created_at ASC LIMIT ?", (int(limit),))
         for _r in rows:
@@ -941,6 +1009,17 @@ class Agent:
                 continue
             _met, _reasons = _cloud_requirements_met(job, res, profile)
             if not _met:
+                if _reasons and all(r.startswith("skills coverage") for r in _reasons):
+                    # Coverage-only failure must never lose a role: the
+                    # denominator is keyword-based and can be inflated by
+                    # multi-track adverts or incidental mentions. Keep the
+                    # draft awaiting the user's local approval (the local
+                    # send path has no coverage gate) instead of discarding
+                    # and closing the job. Match note dedupes across runs.
+                    _append_match_note(job["id"], "Cloud gate: " + "; ".join(_reasons[:2])
+                                       + " — kept awaiting your approval (not discarded)")
+                    stats["blocked"] += 1
+                    continue
                 _discard("; ".join(_reasons[:3]) or "requirements gate not met")
                 continue
             _ai_ok, _ai_note = _ai_review_ok(settings, profile, job, res)

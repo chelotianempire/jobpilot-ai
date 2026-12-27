@@ -39,8 +39,13 @@ export async function fernetDecrypt(tokenBytes, keyString) {
   if (input[0] === 0x80) {
     data = input;
   } else {
-    const text = new TextDecoder().decode(input).replace(/\s+/g, "");
-    data = /^[0-9a-f]+$/.test(text) && text.length % 2 === 0 ? hexToBytes(text) : b64urlToBytes(text);
+    let text = new TextDecoder().decode(input).replace(/\s+/g, "");
+    // Hex bundles: hex-decode back to the base64url token text first, then
+    // base64url-decode that to the raw Fernet bytes (both steps needed).
+    if (/^[0-9a-f]+$/.test(text) && text.length % 2 === 0) {
+      text = new TextDecoder().decode(hexToBytes(text));
+    }
+    data = b64urlToBytes(text);
   }
   const key = b64urlToBytes(keyString);
   if (key.length !== 32) throw new Error("JOBPILOT_DATA_KEY is not a valid Fernet key");

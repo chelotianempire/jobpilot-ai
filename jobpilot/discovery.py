@@ -708,7 +708,7 @@ _HUNT_CLUSTER_TITLES = [
     "revenue-analyst", "expense-analyst", "profitability-analyst",
     "cash-flow-analyst", "financial-data-analyst", "finance-data-analyst",
     "financial-operations-analyst", "business-finance-analyst", "commercial-finance-analyst",
-    "investment-operations-analyst", "financial-research-analyst", "financial-control-analyst",
+    "investment-analyst", "investment-operations-analyst", "financial-research-analyst", "financial-control-analyst", "accounts-analyst",
     "financial-planning-associate", "performance-reporting-analyst", "financial-modelling-analyst",
     "variance-analysis-officer", "accounts-reporting-analyst", "banking-operations-officer",
     "banking-operations-analyst", "banking-operations-associate", "banking-operations-assistant",

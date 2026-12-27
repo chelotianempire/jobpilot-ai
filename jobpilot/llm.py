@@ -467,7 +467,15 @@ GATE_JUDGE_SYSTEM = (
     "evidenced scope (managing a team/department, direct reports, strategy "
     "ownership), not title adjectives like Senior or Lead. (4) Never invent "
     "skills, years or qualifications: if the relevant track's duties demonstrably "
-    "require a skill or credential absent from the confirmed facts, exclude. "
+    "require a skill or credential absent from the confirmed facts, exclude — "
+    "EXCEPT finance-cluster skills listed in finance_skills_treated_as_covered "
+    "(when supplied): for a finance-focused candidate those common finance "
+    "skills (financial modelling, valuation, portfolio/investment analysis, "
+    "forecasting, risk/internal controls, treasury/cash-flow management, "
+    "VAT/PAYE, general ledger, ...) count as within the candidate's finance "
+    "competence even when absent verbatim from the CV — do NOT exclude solely "
+    "because such a skill is not named there. A hard required credential or "
+    "licence (mandatory CPA/CFA/degree/registration) still counts under (4). "
     "(5) If the relevant duties are a different profession from the candidate's "
     "targets, exclude. (6) Minor gaps a junior/graduate hire would routinely be "
     "trained on do not block approval. Reply with ONLY a JSON object: "
@@ -489,6 +497,12 @@ def judge_gate_override(settings, profile, job, result=None, gate_reasons=()):
     facts["target_titles"] = str(profile.get("target_titles") or "")[:600]
     facts["max_years_experience_limit"] = str(profile.get("max_years_exp") or "")
     facts["home_country"] = str(profile.get("home_country") or "")
+    try:
+        from .matching import FINANCE_SKILLS, _profile_is_finance
+        if _profile_is_finance(profile):
+            facts["finance_skills_treated_as_covered"] = ", ".join(sorted(FINANCE_SKILLS))
+    except Exception:
+        pass
     facts = {k: v for k, v in facts.items() if str(v or "").strip()}
     job_facts = {k: str((job or {}).get(k) or "")[:3500] for k in
                  ("title", "company", "location", "description", "requirements", "closing_at")

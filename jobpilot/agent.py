@@ -108,6 +108,12 @@ def _cloud_requirements_met(job, res, profile):
     _scope = _senior_scope_evidence(text)
     if _scope:
         reasons.append(f"senior/management scope ({_scope})")
+    # Vague/generic titles that survived retitling evidence no specific role:
+    # never auto-send a generic application ("Application for Ongoing
+    # Recruitment"). Hard reason — the AI judge cannot override it; callers
+    # retitle first, so this only fires when no specific role is evidenced.
+    if _is_generic_title(job.get("title") or ""):
+        reasons.append("vague/generic posting title — no specific role evidenced")
     need = _required_years(text)
     have = _years((profile.get("experience", "") or "") + " " + (profile.get("summary", "") or "")
                   + " " + (profile.get("cv_text") or "")) or 0
@@ -439,6 +445,11 @@ def _ai_presend_ok(settings, profile, job, res, judge_reasons=()):
 
 def _generate_smart(settings, profile, job, attachments, style="standard"):
     """Generation Agent: AI model when delegated+configured, local template otherwise."""
+    try:
+        if _is_generic_title(job.get("title") or ""):
+            job = _retitle_generic_job(job, profile)
+    except Exception:
+        pass
     if llm.configured_for(settings, "generation"):
         got = None
         model = ""
@@ -470,6 +481,7 @@ def regenerate_application(app_id, style="standard"):
     job = db.row("SELECT * FROM jobs WHERE id=?", (app["job_id"],))
     if not job: return None, "job not found"
     if (job.get("status") or "") == "discarded": return None, "job was discarded — restore it first"
+    job = _retitle_generic_job(job, db.get_profile())
     settings = db.get_settings(); profile = db.get_profile(); profile["cv_text"] = db.get_cv_text()
     att_bytes, att_names = _cv_attachments()
     try: atts = json.loads(app.get("attachments") or "[]")
@@ -529,6 +541,7 @@ class Agent:
                  "ai_review_skipped": 0, "handoffs_closed": 0,
                  "backlog_tried": 0, "backlog_created": 0, "fallback_draft": 0,
                  "awaiting_checked": 0, "awaiting_approved": 0, "awaiting_discarded": 0,
+                  "recheck_checked": 0, "recheck_resurrected": 0, "recheck_jobs_reset": 0,
                 "errors": []}
 
     def _pipe_inc(self, key, by=1):
@@ -1000,6 +1013,126 @@ class Agent:
                     "score": res.get("score")}
         return {"created": 0}
 
+    def recheck_failed_applications(self, profile, settings, limit=100):
+        """Cloud only: re-check FAILED/SKIPPED applications so no eligible
+        application stays failed because of a since-fixed gate. System-
+        discarded drafts (status 'Failed / expired' with a sweep 'Discarded —
+        not applicable' event — never user-set statuses or duplicate-closed
+        drafts) and no-application jobs skipped/closed for soft or generic
+        reasons are re-evaluated against TODAY's profile and gates (finance-
+        cluster skill coverage, investment-analyst hunt phrase, generic-title
+        retitling). Qualifying drafts are restored to 'Awaiting approval'
+        and the normal awaiting sweep then gates, repairs, auto-approves and
+        sends them through the regular send process in this same run;
+        qualifying skipped jobs are reset to active for the normal
+        score/prepare/backlog path. A profile+policy fingerprint recorded on
+        each rechecked application/job stops re-evaluation loops: unchanged
+        profile/policy -> checked once; any profile edit or policy bump ->
+        checked again."""
+        stats = {"checked": 0, "resurrected": 0, "jobs_reset": 0,
+                 "already_rechecked": 0, "not_qualifying": 0}
+        if not _cloud_mode():
+            return stats
+        threshold = int(settings.get("match_threshold") or profile.get("match_threshold") or 55)
+        _fp = "eligibility-recheck-v2-finance-skills:" + _profile_fingerprint(profile)
+        # -- 1) system-discarded failed email drafts -------------------------
+        try:
+            rows = db.rows("""SELECT a.id AS app_id, a.job_id AS job_id, a.recipient
+                              FROM applications a JOIN jobs j ON j.id=a.job_id
+                              WHERE a.status='Failed / expired' AND a.method='email'
+                                AND COALESCE(j.status,'')<>'discarded'
+                                AND (COALESCE(j.closing_at,'')='' OR j.closing_at>=date('now'))
+                                AND EXISTS (SELECT 1 FROM app_events e
+                                            WHERE e.application_id=a.id
+                                              AND e.event='Discarded — not applicable')
+                                AND NOT EXISTS (SELECT 1 FROM applications s
+                                                WHERE s.job_id=j.id AND s.status='Submitted')
+                              ORDER BY a.updated_at ASC LIMIT ?""", (int(limit),))
+        except Exception:
+            rows = []
+        for _r in rows or []:
+            stats["checked"] += 1
+            self._pipe_inc("recheck_checked")
+            _aid, _jid = _r["app_id"], _r["job_id"]
+            if db.row("""SELECT 1 FROM app_events WHERE application_id=? AND event='Eligibility recheck'
+                         AND detail LIKE ? LIMIT 1""", (_aid, "%" + _fp + "%")):
+                stats["already_rechecked"] += 1
+                continue
+            app = db.row("SELECT * FROM applications WHERE id=?", (_aid,))
+            job = db.row("SELECT * FROM jobs WHERE id=?", (_jid,))
+            if not app or not job or app.get("status") != 'Failed / expired':
+                continue
+            job = _retitle_generic_job(job, profile)
+            _why = ""
+            try:
+                res = score_job(profile, job)
+            except Exception:
+                res = None
+            if not res or res.get("recommendation") not in ("eligible", "review") \
+                    or int(res.get("score") or 0) < threshold:
+                _why = f"score {res.get('score') if res else '?'} ({res.get('band') if res else 'unscorable'}) below threshold {threshold} or not eligible"
+            elif not _usable_board_email((app.get("recipient") or job.get("apply_email") or "").strip()):
+                _why = "no usable employer-listed email recipient"
+            else:
+                _met, _reasons = _cloud_requirements_met(job, res, profile)
+                if not _met:
+                    _soft = _soft_gate_reasons(_reasons)
+                    if not (_soft and len(_soft) == len(_reasons)):
+                        _why = "; ".join(_reasons[:3])
+                    # soft-only: resurrect anyway — the awaiting sweep's AI
+                    # gate judge decides (approve -> send, exclude -> discard).
+            if _why:
+                stats["not_qualifying"] += 1
+                db.add_event(_aid, "Eligibility recheck",
+                             f"[{_fp}] Re-checked after failure: still not qualifying ({_why}). "
+                             f"Left failed; re-checked again only if profile/policy changes.")
+                continue
+            db.execute("UPDATE applications SET status='Awaiting approval', updated_at=? "
+                       "WHERE id=? AND status='Failed / expired'",
+                       (db.now_iso(), _aid))
+            _mark_fresh_state(_jid, "prepared", "eligibility recheck", 0)
+            db.add_event(_aid, "Eligibility recheck",
+                         f"[{_fp}] Previously failed draft now qualifies (score "
+                         f"{res.get('score')}, '{job.get('title','')}' at {job.get('company','')}). "
+                         f"Restored to Awaiting approval — the normal sweep re-gates, "
+                         f"repairs and sends it this run if it still passes.")
+            stats["resurrected"] += 1
+            self._pipe_inc("recheck_resurrected")
+        # -- 2) skipped jobs with no application (soft/generic gate skips) ---
+        try:
+            _sjobs = db.rows("""SELECT j.id, j.title, j.company, j.apply_email FROM jobs j
+                                LEFT JOIN applications a ON a.job_id=j.id
+                                WHERE a.id IS NULL AND j.pipeline_state IN ('closed','reviewed')
+                                  AND (j.state_reason LIKE 'skills coverage%'
+                                       OR j.state_reason LIKE 'title does not match%'
+                                       OR j.state_reason LIKE '%generic%')
+                                  AND COALESCE(j.status,'')<>'discarded'
+                                  AND (COALESCE(j.closing_at,'')='' OR j.closing_at>=date('now'))
+                                ORDER BY j.discovered_at DESC LIMIT ?""", (int(limit),))
+        except Exception:
+            _sjobs = []
+        for _j in _sjobs or []:
+            if not _usable_board_email((_j.get("apply_email") or "").strip()):
+                continue
+            _key = "eligibility-recheck:" + (db.dedupe_key(_j) or _j["id"])
+            _seen = discovery._hunt_state_get(_key, {}) or {}
+            if isinstance(_seen, dict) and _seen.get("fp") == _fp:
+                stats["already_rechecked"] += 1
+                continue
+            discovery._hunt_state_set(_key, {"fp": _fp, "checked_at": db.now_iso()})
+            _mark_fresh_state(_j["id"], "active",
+                              "eligibility recheck: restored after soft/generic skip", 0)
+            stats["jobs_reset"] += 1
+            self._pipe_inc("recheck_jobs_reset")
+        if stats["resurrected"] or stats["jobs_reset"]:
+            db.log_activity("apply",
+                            f"Eligibility recheck: {stats['resurrected']} failed draft(s) restored, "
+                            f"{stats['jobs_reset']} skipped job(s) reset",
+                            f"Checked {stats['checked']} failed draft(s) against today's gates "
+                            f"(threshold {threshold}); restored drafts go through the normal "
+                            f"sweep gates and send process.")
+        return stats
+
     def _approve_awaiting_drafts(self, profile, settings, limit=100):
         """Cloud only: re-check Awaiting-approval email drafts (prepared
         locally in Manual/Hybrid review mode, or by an earlier fallback)
@@ -1109,7 +1242,9 @@ class Agent:
                                   f"same position already sent (application {_dup.get('id','')})", 0)
                 stats["closed_dup"] += 1
                 continue
+            _old_title = job.get("title") or ""
             job = _retitle_generic_job(job, profile)
+            _retitled = bool((job.get("title") or "") != _old_title)
             try:
                 res = score_job(profile, job)
             except Exception:
@@ -1172,6 +1307,25 @@ class Agent:
                     _append_match_note(job["id"], _snote + " — AI pre-send scan approved")
             _gen = {"subject": app.get("subject") or "", "body": app.get("body") or "",
                     "cover_letter": app.get("cover_letter") or ""}
+            _retitle_repairs = []
+            if _retitled:
+                # The stored draft was written against the old vague title
+                # (subject/body may say e.g. "Ongoing Recruitment"); regenerate
+                # against the evidenced role and prefer it unless it is worse.
+                try:
+                    _rg = _generate_smart(settings, profile,
+                                          {**job, "apply_email": recipient}, att_names)
+                    _rg, _rr, _rc = repair_application_draft(
+                        _rg, profile, job, recipient, att_bytes, att_names,
+                        method="email", duplicate_ok=True)
+                    _ec = application_checklist(
+                        _gen["subject"], _gen["body"], _gen["cover_letter"], profile, job,
+                        recipient, att_bytes, att_names, method="email", duplicate_ok=True)
+                    if len(checklist_failures(_rc)) <= len(checklist_failures(_ec)):
+                        _gen = _rg
+                        _retitle_repairs = [f"regenerated after retitle to '{job.get('title')}'"] + list(_rr)
+                except Exception:
+                    pass
             # Correct before deciding: repair in place first; if still failing,
             # regenerate the whole draft from the confirmed profile (AI when
             # configured, else local template) and repair that. Keep whichever
@@ -1181,7 +1335,7 @@ class Agent:
             _checks0 = application_checklist(
                 _gen["subject"], _gen["body"], _gen["cover_letter"], profile, job,
                 recipient, att_bytes, att_names, method="email", duplicate_ok=True)
-            _best = (_gen, [], _checks0)
+            _best = (_gen, list(_retitle_repairs), _checks0)
             if checklist_failures(_checks0):
                 _f1, _r1, _c1 = repair_application_draft(
                     _gen, profile, job, recipient, att_bytes, att_names,
@@ -1281,6 +1435,7 @@ class Agent:
         for a in rows:
             job = db.row("SELECT * FROM jobs WHERE id=?", (a["job_id"],))
             if not job: continue
+            job = _retitle_generic_job(job, profile)
             recipient = (a.get("recipient") or "").strip()
             if not _usable_board_email(recipient):
                 continue
@@ -1722,6 +1877,15 @@ class Agent:
                 except Exception as _e:
                     with self._pipe_lock:
                         self.pipeline["errors"].append(f"handoff-convert: {type(_e).__name__}: {_e}")
+            # Eligibility recheck (cloud): failed/skipped applications from
+            # earlier gate versions are re-evaluated against today's profile
+            # and gates; qualifying drafts return to Awaiting approval so
+            # the sweep below prepares/sends them through the normal process.
+            if _cloud_mode():
+                try: self.recheck_failed_applications(profile, settings)
+                except Exception as _e:
+                    with self._pipe_lock:
+                        self.pipeline["errors"].append(f"eligibility-recheck: {type(_e).__name__}: {_e}")
             # Cloud approval sweep: waiting email drafts (local review drafts
             # and earlier fallbacks) that pass the full unattended checks are
             # auto-approved and queued here, instead of sitting forever.
@@ -2371,6 +2535,15 @@ def application_checklist(subject="", body="", cover_letter="", profile=None, jo
                     or not title_words or bool(title_words & _checklist_words(subject))
                     or any(w in subject.lower() for w in ("application", "apply", "vacanc", "role", "position"))))
     add("Subject is complete and names the role", subj_ok, subject[:140])
+    # 2b. The role named must be a specific job, not an aggregator category
+    # ("Ongoing Recruitment", "Vacancies", ...) — a draft can pass items 2/5
+    # by merely repeating a generic title, so this fails it explicitly.
+    _generic_frag = _draft_names_generic_role(subject, body)
+    _quoted_ok = bool(_quoted_subject) and subject.lower() == _quoted_subject.strip().lower()
+    _generic_ok = (not _is_generic_title(title)
+                   and not (_generic_frag and not _quoted_ok))
+    add("Role title is specific (not a generic recruitment category)", _generic_ok,
+        title if _is_generic_title(title) else (_generic_frag or title))
 
     # 3. Greeting addressed properly (not starting mid-message / with the signature)
     head = body[:320]
@@ -2511,6 +2684,11 @@ def repair_application_draft(gen, profile, job, recipient="", att_bytes=(), att_
     closing, subject); placeholder/truncated drafts are regenerated from the
     confirmed profile. Returns (fixed_draft, repairs, checks)."""
     prof = profile or {}; jb = job or {}
+    try:
+        if _is_generic_title(jb.get("title") or ""):
+            jb = _retitle_generic_job(jb, prof)
+    except Exception:
+        pass
     if not isinstance(gen, dict): gen = {}
     subject = (gen.get("subject") or "").strip()
     body = (gen.get("body") or "").strip()
@@ -2653,10 +2831,34 @@ _GENERIC_TITLE_CORES = {
     "work with us", "opportunities", "career opportunities", "jobs in kenya",
     "kenya jobs", "submit cvs", "submit cv", "submit your cv", "submit your cvs",
     "submit your application", "latest recruitment",
+    "ongoing recruitment", "ongoing hiring", "continuous recruitment",
+    "current recruitment", "ongoing vacancies",
+    "call for applications", "applications invited", "invited applications",
+    "vacancy announcement", "vacancy announcements", "job announcement",
+    "announcement of vacancy", "we are hiring", "now hiring", "hiring now",
+    "we're hiring", "open vacancies", "open vacancy", "new vacancies",
+    "fresh vacancies", "latest vacancy", "current openings", "job openings",
+    "openings", "job opportunities", "employment opportunities",
+    "career opportunity", "opportunities in kenya", "several positions",
+    "multiple positions", "various positions", "open roles",
+    "ongoing recruitment drive", "mass recruitment", "general recruitment",
+    "recruitment drive", "hiring drive", "continuous hiring",
+    "talent pool", "general applications",
 }
 _GENERIC_TITLE_PREFIXES = ("submit cv", "submit your cv", "latest recruitment",
                            "new recruitment", "vacancies at", "careers at", "jobs at",
-                           "latest jobs", "job vacancies")
+                           "latest jobs", "job vacancies", "ongoing recruitment",
+                           "ongoing hiring", "continuous recruitment",
+                           "current recruitment", "recruitment drive", "hiring drive",
+                           "call for applications", "vacancy announcement",
+                           "we are hiring", "now hiring", "hiring now",
+                           "open vacancies", "open vacancy", "new vacancies",
+                           "fresh vacancies", "openings at", "job opportunities",
+                           "employment opportunities", "continuous hiring",
+                           "mass recruitment", "general recruitment",
+                           "several positions", "multiple positions",
+                           "various positions", "open roles", "current openings",
+                           "job openings")
 
 
 def _is_generic_title(title):
@@ -2666,9 +2868,30 @@ def _is_generic_title(title):
     their body is."""
     core = re.split(r"[|\u2013\u2014\-:]", title or "")[0].strip().lower()
     core = re.sub(r"\s+at\s+.+$", "", core).strip()
+    core = re.sub(r"\s*\([^)]*\)\s*$", "", core).strip()
+    core = re.sub(r"\s+(?:19|20)\d{2}\s*$", "", core).strip()
+    core = re.sub(r"[!.,]+$", "", core).strip()
     core = re.sub(r"\s+", " ", core)
     return core in _GENERIC_TITLE_CORES or any(
         core.startswith(p) for p in _GENERIC_TITLE_PREFIXES)
+
+
+def _draft_names_generic_role(subject="", body=""):
+    """Generic role fragment a frozen draft names ('Application for Ongoing
+    Recruitment - Jane Doe' / 'apply for the Ongoing Recruitment position'),
+    or '' — drafts written before a job was retitled keep the old wording."""
+    frags = []
+    m = re.search(r"application for\s+(.+?)(?:\s+-\s+|\s*$)", subject or "", re.I)
+    if m:
+        frags.append(m.group(1))
+    m = re.search(r"apply for (?:the\s+)?(.+?)\s+position\b", body or "", re.I | re.S)
+    if m:
+        frags.append(m.group(1))
+    for frag in frags:
+        frag = re.sub(r"\s+", " ", (frag or "")).strip(" .,-–—")
+        if frag and _is_generic_title(frag):
+            return frag
+    return ""
 
 
 def _norm_role_text(s):
@@ -2924,6 +3147,11 @@ def _prepare_application_impl(job_id, profile, auto_approve=False):
     if (job.get("status") or "") == "discarded": return None  # user threw this listing away — stays thrown away
     existing = db.row("SELECT * FROM applications WHERE job_id=?", (job_id,))
     if existing: return existing  # idempotent: no duplicate drafts/handoffs/events
+    # Retitle aggregator-category listings from their own detail text before
+    # drafting, so the draft names the evidenced role — never "Ongoing
+    # Recruitment". Still generic afterwards: the checklist fails it (never
+    # auto-approved) and the final send gate blocks it.
+    job = _retitle_generic_job(job, profile)
     # Sent-duplicate guard (same rule as the scan path): never prepare a
     # second draft for a position already submitted to this employer.
     _sent_dup = _find_sent_duplicate_by_company(
@@ -2961,6 +3189,7 @@ def _prepare_application_impl(job_id, profile, auto_approve=False):
             email = _em; job = dict(job, apply_email=_em)
         if _closing:
             closing = _closing; job = dict(job, closing_at=_closing)
+        job = _retitle_generic_job(job, profile)
     if closing and closing < datetime.now(timezone.utc).date().isoformat():
         db.execute("UPDATE jobs SET status='expired', closing_at=? WHERE id=?", (closing, job_id))
         db.log_activity("apply", f"Skipped expired job: {job.get('title','')}",
@@ -3076,6 +3305,50 @@ def _submit_application_locked(app_id, settings=None, profile=None):
     if app["status"] != "Prepared":
         return False, f"not approved/prepared (status: {app['status']})"
     _job = db.row("SELECT * FROM jobs WHERE id=?", (app["job_id"],)) or {}
+    # Last line of defence against generic titles ("Application for Ongoing
+    # Recruitment"): retitle from the posting's own evidence, regenerate a
+    # stale draft that still names the generic category, and block the send
+    # (back to Awaiting approval) when no specific role is evidenced. This
+    # covers every path — cloud queue, local Approve, manual submit — since
+    # all sends funnel through here.
+    _job = _retitle_generic_job(_job, profile)
+    _quoted_subj = discovery.find_subject_quote(_job.get("description") or "")
+    _quoted_ok = bool(_quoted_subj) and (app.get("subject") or "").strip().lower() == _quoted_subj.strip().lower()
+    _generic_frag = _draft_names_generic_role(app.get("subject", ""), app.get("body", ""))
+    if _is_generic_title(_job.get("title") or "") or (_generic_frag and not _quoted_ok):
+        _regen_ok = False
+        if not _is_generic_title(_job.get("title") or ""):
+            try:
+                _att0_bytes, _att0_names = _cv_attachments()
+                _rg = _generate_smart(settings, profile,
+                                      {**_job, "apply_email": app.get("recipient", "")}, _att0_names)
+                _rg, _rr, _rc = repair_application_draft(
+                    _rg, profile, _job, app.get("recipient", ""), _att0_bytes, _att0_names,
+                    method="email", duplicate_ok=True)
+                if (not _draft_names_generic_role(_rg.get("subject", ""), _rg.get("body", ""))
+                        and not checklist_failures(_rc)):
+                    db.execute("""UPDATE applications SET subject=?, body=?, cover_letter=?,
+                                  attachments=?, updated_at=? WHERE id=?""",
+                               (_rg["subject"], _rg["body"], _rg["cover_letter"],
+                                json.dumps(_att0_names), db.now_iso(), app_id))
+                    app = db.row("SELECT * FROM applications WHERE id=?", (app_id,))
+                    db.add_event(app_id, "Draft regenerated before send — generic title replaced",
+                                 f"Role retitled to '{_job.get('title','')}'; regenerated draft "
+                                 f"before sending. Repairs: {'; '.join(_rr) or 'none'}.")
+                    _regen_ok = True
+            except Exception:
+                _regen_ok = False
+        if not _regen_ok:
+            _generic_what = _job.get("title") or _generic_frag or "generic category"
+            db.execute("UPDATE applications SET status='Awaiting approval', updated_at=? WHERE id=?",
+                       (db.now_iso(), app_id))
+            db.add_event(app_id, "Send blocked — generic role title",
+                         f"Posting title '{_generic_what}' names no specific role and its detail "
+                         f"text evidences none — not sent. Retitle the job to the specific role "
+                         f"or discard it, then regenerate the draft.")
+            db.log_activity("email", "Send blocked: generic role title",
+                            f"{app.get('subject','')} → {app.get('recipient','')}")
+            return False, "generic-title"
     # Hard duplicate-email gate: the same recipient may get DIFFERENT positions,
     # but never the same position again (e.g. the same vacancy syndicated on
     # MyJobMag + Corporate Staffing under two URLs).

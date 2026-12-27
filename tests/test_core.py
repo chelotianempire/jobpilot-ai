@@ -1208,6 +1208,23 @@ assert db.row("SELECT a.id FROM applications a JOIN jobs j ON j.id=a.job_id WHER
 # posting — every other gate still applies.
 assert _agent_mod._is_generic_title("Vacancies") and _agent_mod._is_generic_title("Submit CVs \u2013 New Recruitment")
 assert not _agent_mod._is_generic_title("Accountant") and not _agent_mod._is_generic_title("Senior Accountant")
+# Category-only titles that reached employers verbatim ("Application for
+# Ongoing Recruitment") are generic; specific roles containing a generic word
+# ("Recruitment Officer") are not.
+for _gt in ("Ongoing Recruitment", "Ongoing Recruitment (Kenya)",
+            "Ongoing Recruitment at Rafiki Wa Maendeleo Trust", "Ongoing Vacancies",
+            "Call for Applications", "Vacancy Announcement", "We Are Hiring",
+            "Now Hiring", "Open Vacancies", "New Vacancies 2026", "Job Opportunities",
+            "Recruitment Drive", "Continuous Hiring"):
+    assert _agent_mod._is_generic_title(_gt), _gt
+for _st in ("Recruitment Officer", "Treasury Accountant", "Accountant - Ongoing Recruitment"):
+    assert not _agent_mod._is_generic_title(_st), _st
+assert _agent_mod._draft_names_generic_role(
+    "Application for Ongoing Recruitment - CHELOTI AMOS",
+    "I am writing to apply for the Ongoing Recruitment position (Kenya).") == "Ongoing Recruitment"
+assert not _agent_mod._draft_names_generic_role(
+    "Application for Treasury Accountant - Jane Doe",
+    "I am writing to apply for the Treasury Accountant position.")
 _grow = db.row("SELECT j.title AS title, a.recipient AS recipient, a.origin AS origin FROM jobs j LEFT JOIN applications a ON a.job_id=j.id WHERE j.company='CloudGenericCo'")
 assert _grow and _grow["title"] == "Accountant", _grow
 assert _grow["recipient"] == "hr@cloudgeneric.co.ke" and _grow["origin"] == "cloud", _grow
@@ -1265,6 +1282,53 @@ _okjob_row = db.row("SELECT * FROM jobs WHERE company='CloudEmailCo'")
 assert _okjob_row
 _met_ok, _reasons_ok = _agent_mod._cloud_requirements_met(_okjob_row, score_job(db.get_profile(), _okjob_row), db.get_profile())
 assert _met_ok, _reasons_ok
+# A surviving generic title is a HARD gate reason (never AI-judge overridable):
+# unattended sends of "Application for Ongoing Recruitment" are impossible.
+_generic_gate_job = {"title": "Ongoing Recruitment", "company": "RafikiProbeCo",
+                     "description": _cloud_desc, "requirements": "", "location": "Kenya",
+                     "apply_email": "hr@rafikiprobe.co.ke", "source": "ProbeCloud", "published_at": ""}
+_met_g, _reasons_g = _agent_mod._cloud_requirements_met(_generic_gate_job, score_job(db.get_profile(), _generic_gate_job), db.get_profile())
+assert not _met_g and any("generic" in r for r in _reasons_g), _reasons_g
+assert not any("generic" in r for r in _agent_mod._soft_gate_reasons(_reasons_g)), _reasons_g
+# Finance-cluster skills count as covered for a finance-focused profile even
+# when absent verbatim from the CV (Investment Analyst case, 2026-12-27):
+# postings naming financial modelling / valuation / portfolio management
+# must not sink an otherwise eligible finance application at the coverage
+# gate, while senior-scope/years hard gates still apply unchanged.
+from jobpilot.matching import profile_covers_skill as _pcs_fin
+_fin_prof = {"full_name": "Test Amos", "email": "amos@example.com", "location": "Nairobi, Kenya",
+             "summary": "Treasury Accountant with over 1+ year in accounts payable, payments processing, petty cash control, treasury operations, and reconciliations.",
+             "skills": "Treasury Operations, Accounts Payable, Payments Processing, Reconciliations, Bank Reconciliations, Petty Cash, Statutory Compliance, PAYE",
+             "education": "Bachelor of Commerce in Finance, Kibabii University, 2017 to 2022",
+             "experience": "Managed cash balances, payments, reconciliations, and liquidity planning across 21+ branches. Managed supplier payments and invoice verification.",
+             "certifications": "Excel spreadsheet and Google sheets (Saylor academy)",
+             "target_titles": "Accountant, Junior Accountant, Treasury Accountant, Accounts Payable, Finance Officer, Reconciliation Officer",
+             "remote_pref": "Remote or hybrid", "min_salary": "", "exclusions": "", "cv_text": ""}
+for _fs in ("financial modelling", "financial modeling", "valuation", "portfolio management",
+            "investment analysis", "investment management", "financial analysis", "forecasting",
+            "risk management", "internal controls", "internal audit", "treasury management",
+            "cash flow forecasting", "credit analysis", "general ledger", "trial balance",
+            "vat", "paye", "financial statements", "management accounting", "petty cash"):
+    assert _pcs_fin(_fs, _fin_prof), _fs
+_nonfin_prof = {"skills": "Photoshop, photography", "target_titles": "Graphic Designer",
+                "summary": "Graphic designer", "experience": "brand design and layouts",
+                "education": "Diploma in design", "certifications": "", "cv_text": ""}
+assert not _pcs_fin("financial modelling", _nonfin_prof)
+assert not _pcs_fin("valuation", _nonfin_prof)
+assert "investment-analyst" in _disc.hunt_terms(_fin_prof)
+_inv_job = {"title": "Investment Analyst", "company": "Probe Investments",
+            "description": ("Investment Analyst required. Bachelor degree in Finance. 3 years experience in investment analysis, "
+                            "portfolio management, financial modelling and valuation. Strong Excel, financial reporting, "
+                            "data analysis, forecasting, risk management and treasury management skills required."),
+            "requirements": "", "location": "Nairobi, Kenya", "arrangement": "On-site", "salary": "",
+            "apply_email": "hr@probeinvest.co.ke", "source": "ProbeCloud", "published_at": ""}
+_inv_res = score_job(_fin_prof, _inv_job)
+assert _inv_res["components"]["role"] == 15, _inv_res
+_met_inv, _reasons_inv = _agent_mod._cloud_requirements_met(_inv_job, _inv_res, _fin_prof)
+assert _met_inv and not any("skills coverage" in r for r in _reasons_inv), (_inv_res, _reasons_inv)
+_senior_inv_job = {**_inv_job, "description": _inv_job["description"] + " Lead a team of analysts and manage the investment department. 5 years experience required."}
+_met_sinv, _reasons_sinv = _agent_mod._cloud_requirements_met(_senior_inv_job, score_job(_fin_prof, _senior_inv_job), _fin_prof)
+assert not _met_sinv and any("senior/management scope" in r for r in _reasons_sinv), _reasons_sinv
 # That scan produced applications, so the per-run safety net must not fire
 assert _pipe.get("backlog_tried", 0) == 0 and _pipe.get("fallback_draft", 0) == 0, _pipe
 
@@ -1555,6 +1619,59 @@ _badrow = db.row("SELECT * FROM applications WHERE id='baddraft01'")
 assert _badrow["subject"].startswith("Application for Accountant") and len(_badrow["body"]) > 120, _badrow
 assert json.loads(_badrow["attachments"]) == ["CV_Probe.pdf"], _badrow["attachments"]
 assert db.row("SELECT id FROM app_events WHERE application_id='baddraft01' AND event='Checklist auto-corrected before send'")
+# Generic-title drafts are never sent: with no evidenced role the final send
+# gate blocks it back to Awaiting approval; when the posting's own
+# Method-of-Application section evidences a role, the job is retitled, the
+# draft regenerated ("Application for Finance Accountant") and only then sent.
+_gjid, _ = db.upsert_job({"title": "Ongoing Recruitment", "company": "RafikiProbeCo",
+                          "url": "https://probe.example/generic-title",
+                          "description": "RafikiProbeCo is recruiting. Interested candidates should submit their CVs by email. Excel skills required.",
+                          "location": "Kenya", "apply_email": "hr@genericprobe.co.ke",
+                          "source": "ProbeGeneric", "published_at": ""})
+_gjob = db.row("SELECT * FROM jobs WHERE id=?", (_gjid,))
+_ggen = generate(db.get_profile(), _gjob, _att_n)
+assert _ggen["subject"].startswith("Application for Ongoing Recruitment"), _ggen["subject"]
+assert any("generic recruitment category" in f for f in _agent_mod.checklist_failures(
+    _agent_mod.application_checklist(_ggen["subject"], _ggen["body"], _ggen["cover_letter"],
+                                     db.get_profile(), _gjob, "hr@genericprobe.co.ke",
+                                     _att_b, _att_n, duplicate_ok=True)))
+_gnow = db.now_iso()
+db.execute("""INSERT INTO applications(id,job_id,status,method,recipient,subject,body,cover_letter,attachments,prepared_at,created_at,updated_at)
+              VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+           ("generictitle01", _gjid, "Prepared", "email", "hr@genericprobe.co.ke",
+            _ggen["subject"], _ggen["body"], _ggen["cover_letter"],
+            json.dumps(_att_n), _gnow, _gnow, _gnow))
+_okg, _detg = _agent_mod.submit_application("generictitle01")
+assert _okg is False and _detg == "generic-title", (_okg, _detg)
+assert db.row("SELECT status FROM applications WHERE id='generictitle01'")["status"] == "Awaiting approval"
+assert db.row("SELECT id FROM app_events WHERE application_id='generictitle01' AND event='Send blocked — generic role title'")
+_rjid, _ = db.upsert_job({"title": "Ongoing Vacancies", "company": "RetitleSendCo",
+                          "url": "https://probe.example/retitle-send",
+                          "description": ("RetitleSendCo vacancies. Method of Application Finance Accountant Job Type Full-time "
+                                          "Qualification Bachelor degree Experience 3 years Location Nairobi. "
+                                          "Responsibilities include accounts payable, payments processing and reconciliations. Excel required."),
+                          "location": "Kenya", "apply_email": "hr@retitlesend.co.ke",
+                          "source": "ProbeRetitle", "published_at": ""})
+_rjob = db.row("SELECT * FROM jobs WHERE id=?", (_rjid,))
+_rgen = generate(db.get_profile(), _rjob, _att_n)
+db.execute("""INSERT INTO applications(id,job_id,status,method,recipient,subject,body,cover_letter,attachments,prepared_at,created_at,updated_at)
+              VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+           ("retitlesend01", _rjid, "Prepared", "email", "hr@retitlesend.co.ke",
+            _rgen["subject"], _rgen["body"], _rgen["cover_letter"],
+            json.dumps(_att_n), _gnow, _gnow, _gnow))
+_orig_sm, _orig_se = _agent_mod.mailer.smtp_missing, _agent_mod.mailer.send_email
+_sent_g = []
+try:
+    _agent_mod.mailer.smtp_missing = lambda s: []
+    _agent_mod.mailer.send_email = lambda settings, prof, application, atts: (_sent_g.append(application), "smtp:test:generic")[1]
+    _okr, _detr = _agent_mod.submit_application("retitlesend01")
+finally:
+    _agent_mod.mailer.smtp_missing, _agent_mod.mailer.send_email = _orig_sm, _orig_se
+_rrow = db.row("SELECT a.*, j.title AS job_title FROM applications a JOIN jobs j ON j.id=a.job_id WHERE a.id='retitlesend01'")
+assert _okr and _detr == "sent", (_okr, _detr, dict(_rrow))
+assert _rrow["job_title"] == "Finance Accountant" and _rrow["subject"].startswith("Application for Finance Accountant"), dict(_rrow)
+assert "Ongoing Vacancies" not in _rrow["subject"] and "Ongoing Vacancies" not in _rrow["body"]
+assert len(_sent_g) == 1 and _sent_g[0]["subject"].startswith("Application for Finance Accountant"), _sent_g
 
 # The pre-approval/pre-send checklist rejects signature-only bodies, dangling
 # ellipses, CV-less body text and incomplete contact details; a normal
@@ -1635,6 +1752,67 @@ _rsrow = db.row("SELECT * FROM applications WHERE id='resendtest01'")
 assert _rsrow["status"] == "Submitted" and json.loads(_rsrow["attachments"]) == ["CV_Probe.pdf"], _rsrow
 assert db.row("SELECT id FROM app_events WHERE application_id='resendtest01' AND event='Corrected resend sent'")
 assert _rs2["resent"] == 0, _rs2
+
+# Eligibility recheck: system-discarded failed drafts that qualify under
+# today's gates (finance-skill coverage, investment-analyst phrase) are
+# restored to Awaiting approval and sent through the normal sweep+submit
+# process; hard-failed (senior scope) drafts stay failed, and a second
+# recheck under the same profile/policy fingerprint is a no-op. Skipped
+# no-application jobs closed for soft reasons are reset to active once.
+_inv_desc_rc = ("Junior Investment Analyst wanted. Bachelor degree in finance required. 1-2 years experience. "
+                "Duties: supporting portfolio monitoring, reconciliations, financial reporting, financial modelling, "
+                "valuation and preparing investment reports in Excel. Treasury and accounting background an advantage.")
+def _failed_draft_rc(title, company, desc, recipient, reason, app_id):
+    _jid_rc, _ = db.upsert_job({"title": title, "company": company, "url": f"https://probe.example/{app_id}",
+                                "description": desc, "location": "Nairobi, Kenya",
+                                "apply_email": recipient, "source": "ProbeRecheck", "published_at": ""})
+    _job_rc = db.row("SELECT * FROM jobs WHERE id=?", (_jid_rc,))
+    _gen_rc = generate(db.get_profile(), _job_rc, _att_n)
+    _ts_rc = db.now_iso()
+    db.execute("""INSERT INTO applications(id,job_id,status,method,recipient,subject,body,cover_letter,attachments,prepared_at,created_at,updated_at)
+                  VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+               (app_id, _jid_rc, "Failed / expired", "email", recipient,
+                _gen_rc["subject"], _gen_rc["body"], _gen_rc["cover_letter"],
+                json.dumps(_att_n), _ts_rc, _ts_rc, _ts_rc))
+    db.add_event(app_id, "Discarded — not applicable",
+                 f"Cloud sweep discarded this draft: {reason}. It was not sent.")
+    db.set_job_state(_jid_rc, "closed", reason, cooldown_hours=0)
+    return _jid_rc
+_rc_jid1 = _failed_draft_rc("Investment Analyst", "RecheckInvestCo", _inv_desc_rc,
+                            "hr@recheckinvest.co.ke", "skills coverage 40% < 60%", "recheckinv01")
+_rc_jid2 = _failed_draft_rc("Investment Analyst", "RecheckSeniorCo",
+                            _inv_desc_rc.replace("Junior Investment Analyst wanted.", "Investment Analyst.") + " Lead a team of analysts and manage the investment department.",
+                            "hr@rechecksenior.co.ke", "senior/management scope (manages a team/department)", "rechecksen01")
+_rc_jid3, _ = db.upsert_job({"title": "Investment Analyst", "company": "RecheckSkippedCo", "url": "https://probe.example/recheck-skipped",
+                             "description": _inv_desc_rc, "location": "Nairobi, Kenya",
+                             "apply_email": "hr@recheckskipped.co.ke", "source": "ProbeRecheck", "published_at": ""})
+db.set_job_state(_rc_jid3, "closed", "skills coverage 40% < 60%", cooldown_hours=0)
+_rc_prev = _osmod.environ.get("JOBPILOT_CLOUD")
+_rc_sm, _rc_se = _agent_mod.mailer.smtp_missing, _agent_mod.mailer.send_email
+_rc_sent = []
+try:
+    _osmod.environ.pop("JOBPILOT_CLOUD", None)
+    _st0 = _agent_mod.AGENT.recheck_failed_applications(db.get_profile(), {"match_threshold": "55"})
+    assert _st0["resurrected"] == 0 and _st0["jobs_reset"] == 0, _st0  # local: never unattended
+    _osmod.environ["JOBPILOT_CLOUD"] = "1"
+    _agent_mod.mailer.smtp_missing = lambda s: []
+    _agent_mod.mailer.send_email = lambda settings, prof, application, atts: (_rc_sent.append(application), "smtp:test:recheck")[1]
+    _st1 = _agent_mod.AGENT.recheck_failed_applications(db.get_profile(), {"match_threshold": "55"})
+    assert _st1["resurrected"] == 1 and _st1["not_qualifying"] >= 1 and _st1["jobs_reset"] >= 1, _st1
+    assert db.row("SELECT status FROM applications WHERE id='recheckinv01'")["status"] == "Awaiting approval"
+    assert db.row("SELECT status FROM applications WHERE id='rechecksen01'")["status"] == "Failed / expired"
+    assert db.row("SELECT pipeline_state FROM jobs WHERE id=?", (_rc_jid3,))["pipeline_state"] == "active"
+    _st2 = _agent_mod.AGENT.recheck_failed_applications(db.get_profile(), {"match_threshold": "55"})
+    assert _st2["resurrected"] == 0 and _st2["jobs_reset"] == 0 and _st2["already_rechecked"] >= 1, _st2
+    _aw_rc = _agent_mod.AGENT._approve_awaiting_drafts(db.get_profile(), {"match_threshold": "55"})
+    assert _aw_rc["queued"] >= 1, _aw_rc
+    _ok_rc, _det_rc = _agent_mod.submit_application("recheckinv01")
+    assert _ok_rc and _det_rc == "sent", (_ok_rc, _det_rc)
+    assert _rc_sent and _rc_sent[-1]["subject"].startswith("Application for Investment Analyst"), _rc_sent
+finally:
+    _agent_mod.mailer.smtp_missing, _agent_mod.mailer.send_email = _rc_sm, _rc_se
+    if _rc_prev is None: _osmod.environ.pop("JOBPILOT_CLOUD", None)
+    else: _osmod.environ["JOBPILOT_CLOUD"] = _rc_prev
 
 # --- duplicate-email guard: same recipient + same position is never emailed twice
 # (same vacancy syndicated on two boards = two job rows/URLs, possibly with

@@ -11,7 +11,64 @@ KNOWN_SKILLS = ["python","javascript","typescript","react","node","sql","postgre
     "data analysis","power bi","tableau","aws","docker","kubernetes","java","c#","php","laravel",
     "wordpress","seo","content writing","graphic design","figma","photoshop","video editing",
     "communication","leadership","nursing","teaching","logistics","supply chain","hr","recruitment",
-    "finance","photography","typing","microsoft office","google workspace"]
+    "finance","photography","typing","microsoft office","google workspace",
+    # Common finance-cluster skills (full list in FINANCE_SKILLS below): these
+    # are now DETECTED in postings (coverage denominator / scoring) AND, for a
+    # finance-focused profile, treated as covered even when not verbatim on
+    # the CV — see profile_covers_skill.
+    "financial modelling","financial modeling","valuation","portfolio management",
+    "investment analysis","investment management","financial analysis","financial planning",
+    "forecasting","management accounting","financial statements","cash flow management",
+    "cash flow forecasting","liquidity management","treasury management","credit analysis",
+    "risk management","internal controls","internal audit","vat","paye","withholding tax",
+    "corporate finance","trade finance","microfinance","loan management","equity research",
+    "market analysis","variance analysis","cost accounting","working capital management",
+    "general ledger","trial balance","month end closing","year end closing","ms excel",
+    "microsoft excel","erp","gaap","debt management","receivables management","credit control",
+    "financial instruments","fund accounting","commercial lending","financial services",
+    "banking operations","payroll processing","invoice processing","supplier payments",
+    "cash management","petty cash","financial data analysis","credit scoring"]
+
+# Every finance-cluster skill recognised above (new + pre-existing finance
+# ones). User policy (2026-12-27, Investment Analyst case): for a
+# finance-focused profile these count as COVERED even when absent verbatim
+# from the CV — an otherwise eligible finance application must not fail the
+# 60% coverage gate (or score as missing them) simply because the posting
+# names, say, "financial modelling" or "valuation" and the CV says Excel /
+# treasury / reconciliations. Credentials/licences (CPA, CFA, degrees) are
+# NOT skills here and still gate normally; the email generator still only
+# claims confirmed profile facts.
+FINANCE_SKILLS = frozenset([
+    "accounting","bookkeeping","quickbooks","sage","tally","pastel","xero","erpnext",
+    "odoo","zoho books","accounts payable","accounts receivable","reconciliation",
+    "payroll","payroll processing","tax","taxation","treasury","treasury management",
+    "financial reporting","financial statements","management accounting","budgeting",
+    "invoicing","invoice processing","statutory compliance","auditing","audit",
+    "internal audit","internal controls","sap","ifrs","gaap","erp","finance",
+    "financial modelling","financial modeling","valuation","portfolio management",
+    "investment analysis","investment management","financial analysis","financial planning",
+    "financial data analysis","forecasting","variance analysis","cash flow management",
+    "cash flow forecasting","liquidity management","cash management","petty cash",
+    "credit analysis","credit scoring","credit control","risk management",
+    "vat","paye","withholding tax","corporate finance","trade finance","microfinance",
+    "loan management","commercial lending","equity research","market analysis",
+    "cost accounting","working capital management","general ledger","trial balance",
+    "month end closing","year end closing","ms excel","microsoft excel","excel",
+    "debt management","receivables management","financial instruments","fund accounting",
+    "financial services","banking operations","supplier payments"])
+
+_FINANCE_FOCUS_RE = re.compile(
+    r"\b(accountant|accounting|accounts|finance|financial|treasury|audit|banking|"
+    r"payments?|payables?|receivables?|reconciliations?|credit|loans?|bookkeep\w*|"
+    r"taxation|cpa|acca)\b")
+
+def _profile_is_finance(profile):
+    """True when the profile's targets/skills/summary/experience are finance-
+    focused (the FINANCE_SKILLS coverage policy applies to this candidate)."""
+    p = profile or {}
+    text = " ".join(str(p.get(k) or "") for k in
+                    ("target_titles", "skills", "summary", "experience", "education")).lower()
+    return bool(_FINANCE_FOCUS_RE.search(text))
 
 # Word-boundary skill matching avoids substring false positives ("hr" inside
 # "through", "aws" inside "laws", "java" inside "javascript").
@@ -71,6 +128,62 @@ SKILL_SYNONYMS = {
     "hr": ("human resource", "human resources", "hrm"),
     "recruitment": ("talent acquisition", "recruiting", "staffing"),
     "typing": ("typing skills", "data entry"),
+    # Finance-cluster synonyms: a treasury/accounts profile demonstrably
+    # covers the wider finance vocabulary postings use for overlapping work.
+    "financial modelling": ("excel", "microsoft excel", "ms excel", "spreadsheet", "financial reporting", "forecasting", "financial analysis"),
+    "financial modeling": ("excel", "microsoft excel", "ms excel", "spreadsheet", "financial reporting", "forecasting", "financial analysis"),
+    "valuation": ("financial analysis", "accounting", "financial reporting", "financial statements"),
+    "portfolio management": ("treasury", "liquidity", "investment", "cash management", "financial analysis"),
+    "investment analysis": ("financial analysis", "treasury", "accounting", "financial reporting"),
+    "investment management": ("treasury", "investment analysis", "liquidity", "financial analysis"),
+    "financial analysis": ("financial reporting", "accounting", "treasury", "reconciliation", "budgeting"),
+    "financial planning": ("budgeting", "forecasting", "financial reporting", "cash flow"),
+    "financial data analysis": ("data analysis", "financial reporting", "excel", "reporting"),
+    "forecasting": ("budgeting", "financial planning", "cash flow forecasting", "reporting"),
+    "management accounting": ("accounting", "financial reporting", "budgeting", "bookkeeping"),
+    "financial statements": ("financial reporting", "management accounts", "accounting"),
+    "cash flow management": ("treasury", "liquidity", "cash management", "budgeting"),
+    "cash flow forecasting": ("treasury", "liquidity", "forecasting", "budgeting"),
+    "liquidity management": ("treasury", "cash flow", "liquidity planning", "cash management"),
+    "treasury management": ("treasury", "treasury operations", "liquidity", "cash management"),
+    "credit analysis": ("credit control", "accounts receivable", "lending", "financial analysis"),
+    "credit scoring": ("credit analysis", "credit control", "accounts receivable"),
+    "risk management": ("internal controls", "internal audit", "audit", "statutory compliance"),
+    "internal controls": ("internal audit", "audit support", "audit", "statutory compliance"),
+    "internal audit": ("audit", "auditing", "internal controls", "audit support"),
+    "vat": ("tax", "taxation", "paye", "statutory compliance"),
+    "paye": ("tax", "payroll", "statutory deductions", "statutory compliance"),
+    "withholding tax": ("tax", "wht", "paye", "statutory compliance"),
+    "corporate finance": ("finance", "financial reporting", "accounting", "treasury"),
+    "trade finance": ("finance", "banking", "treasury", "payments"),
+    "microfinance": ("lending", "credit", "loans", "finance"),
+    "loan management": ("lending", "loans", "credit control", "accounts receivable"),
+    "commercial lending": ("lending", "credit analysis", "loans", "credit control"),
+    "equity research": ("investment analysis", "financial analysis", "market research"),
+    "market analysis": ("financial analysis", "investment analysis", "market research"),
+    "variance analysis": ("budgeting", "financial reporting", "forecasting", "management accounting"),
+    "cost accounting": ("accounting", "budgeting", "bookkeeping", "management accounting"),
+    "working capital management": ("treasury", "liquidity", "accounts payable", "accounts receivable", "cash flow"),
+    "general ledger": ("ledger", "bookkeeping", "accounting", "trial balance", "reconciliations"),
+    "trial balance": ("bookkeeping", "accounting", "general ledger", "reconciliations"),
+    "month end closing": ("month-end", "reconciliations", "accounting", "financial reporting"),
+    "year end closing": ("year-end", "accounting", "financial reporting", "audit"),
+    "ms excel": ("excel", "microsoft excel", "spreadsheet", "google sheets"),
+    "microsoft excel": ("excel", "ms excel", "microsoft office", "spreadsheet"),
+    "erp": ("sap", "erpnext", "odoo", "sage", "quickbooks"),
+    "gaap": ("ifrs", "accounting", "financial reporting"),
+    "debt management": ("credit control", "accounts receivable", "lending", "collections"),
+    "receivables management": ("accounts receivable", "credit control", "invoicing"),
+    "credit control": ("accounts receivable", "credit", "receivables", "invoicing"),
+    "financial instruments": ("investment", "treasury", "banking", "financial services"),
+    "fund accounting": ("accounting", "financial reporting", "treasury", "reconciliations"),
+    "financial services": ("banking", "finance", "treasury", "payments"),
+    "banking operations": ("banking", "treasury", "payments", "reconciliations"),
+    "payroll processing": ("payroll", "paye", "statutory deductions"),
+    "invoice processing": ("invoicing", "accounts payable", "invoice verification"),
+    "supplier payments": ("accounts payable", "payables", "invoice verification"),
+    "cash management": ("treasury", "petty cash", "cash balances", "liquidity"),
+    "petty cash": ("cash management", "treasury", "payments"),
 }
 
 def profile_covers_skill(skill, profile):
@@ -83,6 +196,12 @@ def profile_covers_skill(skill, profile):
     for syn in SKILL_SYNONYMS.get((skill or "").strip().lower(), ()):
         if _skill_present(syn, text):
             return True
+    # Finance-cluster policy: common finance skills count as covered for a
+    # finance-focused profile even when not verbatim on the CV (see
+    # FINANCE_SKILLS) — they must not sink an otherwise eligible finance
+    # application at the coverage gate / score.
+    if (skill or "").strip().lower() in FINANCE_SKILLS and _profile_is_finance(profile):
+        return True
     return False
 
 def _words(s): return set(re.findall(r"[a-z0-9][a-z0-9+#.-]*", (s or "").lower()))

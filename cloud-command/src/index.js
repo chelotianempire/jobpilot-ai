@@ -191,9 +191,22 @@ async function getHubSnapshot(env, token) {
   }
 
   const rawBase = `https://raw.githubusercontent.com/${owner}/${repo}/${sha}`;
+  // raw.githubusercontent.com sporadically answers 503 ("Backend.max_conn
+  // reached", Varnish) for big files — fall back to the Contents API raw
+  // media type, which serves the same bytes through api.github.com.
+  async function fetchBundleFile(name) {
+    const rawRes = await fetch(`${rawBase}/${name}`);
+    if (rawRes.ok) return rawRes;
+    try {
+      const apiRes = await ghFetch(env, `/repos/${owner}/${repo}/contents/${name}?ref=${sha}`, token,
+                                     { headers: { "Accept": "application/vnd.github.raw" } });
+      if (apiRes.ok) return apiRes;
+    } catch { /* fall through to the original raw error */ }
+    return rawRes;
+  }
   const [encRes, metaRes] = await Promise.all([
-    fetch(`${rawBase}/data.enc`),
-    fetch(`${rawBase}/meta.json`),
+    fetchBundleFile("data.enc"),
+    fetchBundleFile("meta.json"),
   ]);
   if (!encRes.ok) {
     return json({ ok: false, error: `Could not download encrypted bundle (${encRes.status}).` }, 502);

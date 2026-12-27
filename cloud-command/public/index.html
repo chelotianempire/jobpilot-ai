@@ -41,6 +41,10 @@
   .chips{display:flex;flex-wrap:wrap;gap:5px;margin-top:2px;min-width:0}
   .chip{display:inline-block;max-width:100%;overflow-wrap:anywhere;background:#081020;border:1px solid var(--line);
     border-radius:99px;padding:2px 9px;font-size:12.5px;line-height:1.5}
+  .pnav{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px}
+  .pbtn{background:#081020;border:1px solid var(--line);color:var(--text);border-radius:99px;padding:3px 12px;font-size:12.5px;cursor:pointer}
+  .pbtn:hover:not(:disabled){border-color:var(--blue)}
+  .pbtn:disabled{opacity:.45;cursor:default}
   .dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px}
   .dot.good{background:var(--green)} .dot.bad{background:var(--red)} .dot.warn{background:var(--amber)}
   .mini-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px}
@@ -408,11 +412,40 @@ function renderHub(data){
   // Readiness & profile
   const kv = [];
   const addKV = (k, v, cls="") => kv.push(`<div class="kv ${cls}"><div class="k">${esc(k)}</div><div class="v">${v}</div></div>`);
-  const chips = v => { const parts = String(v || "").split(/[,;\n]+/).map(s => s.trim()).filter(Boolean);
-    return parts.length ? `<div class="chips">${parts.map(p => `<span class="chip">${esc(p)}</span>`).join("")}</div>` : "—"; };
+  const _pg = { targets: {open:false, page:0, items:[]}, sources: {open:false, page:0, items:[]} };
+  const _pgHtml = id => {
+    const st = _pg[id], items = st.items;
+    if(!items.length) return "—";
+    const PAGE = 12, PREVIEW = 6;
+    const pages = Math.max(1, Math.ceil(items.length / PAGE));
+    st.page = Math.min(st.page, pages - 1);
+    const shown = st.open ? items.slice(st.page * PAGE, st.page * PAGE + PAGE) : items.slice(0, PREVIEW);
+    let h = `<div class="chips">${shown.map(p => `<span class="chip">${esc(p)}</span>`).join("")}</div><div class="pnav">`;
+    if(!st.open && items.length > PREVIEW)
+      h += `<button type="button" class="pbtn" data-pg="${id}" data-act="more">Show more (${items.length - PREVIEW} more) ↓</button>`;
+    if(st.open && pages > 1)
+      h += `<button type="button" class="pbtn" data-pg="${id}" data-act="prev" ${st.page === 0 ? "disabled" : ""}>‹ Prev</button>`
+        + `<span class="hint">Page ${st.page + 1} of ${pages} · ${items.length} items</span>`
+        + `<button type="button" class="pbtn" data-pg="${id}" data-act="next" ${st.page >= pages - 1 ? "disabled" : ""}>Next ›</button>`;
+    if(st.open)
+      h += `<button type="button" class="pbtn" data-pg="${id}" data-act="less">Show less ↑</button>`;
+    return h + "</div>";
+  };
+  const _pgBind = root => root.querySelectorAll("[data-pg]").forEach(b => b.onclick = () => {
+    const st = _pg[b.dataset.pg]; if(!st) return;
+    if(b.dataset.act === "more"){ st.open = true; st.page = 0; }
+    if(b.dataset.act === "less"){ st.open = false; st.page = 0; }
+    if(b.dataset.act === "prev") st.page = Math.max(0, st.page - 1);
+    if(b.dataset.act === "next") st.page++;
+    const box = document.getElementById("pgv-" + b.dataset.pg);
+    if(box){ box.innerHTML = _pgHtml(b.dataset.pg); _pgBind(box); }
+  });
+  const pagedList = (id, v) => { _pg[id].items = String(v || "").split(/[,;\n]+/).map(s => s.trim()).filter(Boolean);
+    _pg[id].open = false; _pg[id].page = 0;
+    return `<div id="pgv-${id}">${_pgHtml(id)}</div>`; };
   const dot = ok => `<span class="dot ${ok ? "good" : "bad"}"></span>`;
   addKV("Candidate", esc(prof.full_name || "—") + (prof.email ? `<div class="hint">${esc(prof.email)}</div>` : ""));
-  addKV("Target roles", chips(prof.target_titles), "wide");
+  addKV("Target roles", pagedList("targets", prof.target_titles), "wide");
   addKV("Apply scope", esc(prof.apply_scope || "—")
     + (prof.restrict_city || prof.restrict_country ? ` <span class="hint">· ${esc([prof.restrict_city, prof.restrict_country].filter(Boolean).join(" / "))}</span>` : "")
     + (prof.locations_pref ? ` <span class="hint">· ${esc(prof.locations_pref)}</span>` : ""));
@@ -421,10 +454,11 @@ function renderHub(data){
   addKV("AI ready", `${dot(!!ready.ai_ready)} ${ready.ai_ready ? "Yes" : "No (deterministic templates)"}`);
   addKV("Report email", esc(ready.report_email || "Not configured"));
   addKV("Daily report", `${ready.cloud_report_enabled ? "Enabled" : "Disabled"} · ${esc(ready.daily_report_time || "—")}${ready.last_report_date ? `<div class="hint">Last emailed date: ${esc(ready.last_report_date)}</div>` : ""}`);
-  addKV("Sources", chips(ready.sources), "wide");
+  addKV("Sources", pagedList("sources", ready.sources), "wide");
   addKV("CV attachment", `${dot(!!stats.cv_attached)} ${stats.cv_attached ? esc((stats.cv_files || []).join(", ")) : "Not attached"}${stats.cv_in_vault ? "" : '<div class="hint">No CV document in vault</div>'}`);
   addKV("Automation mode", esc(ready.automation_mode || "—"));
   $("#readiness").innerHTML = kv.join("");
+  _pgBind($("#readiness"));
 
   // Snapshot counters
   const minis = [

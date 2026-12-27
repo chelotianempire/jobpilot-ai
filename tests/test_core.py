@@ -2779,6 +2779,7 @@ assert "timeout-minutes: 45" in _yml_src and "cancel-in-progress: false" in _yml
 # watchdog workflow that re-dispatches when the last save goes stale.
 assert 'cron: "7,37 * * * *"' in _yml_src and '"*/30 * * * *"' not in _yml_src
 assert _yml_src.count("timeout-minutes: 35") == 1 and "if: always()" in _yml_src
+assert "- name: Save cloud data back (encrypted bundle)" in _yml_src and _yml_src.count("run: python main.py --headless-scan") == 1
 _wd_src = (_root / ".github" / "workflows" / "jobpilot-watchdog.yml").read_text(encoding="utf-8")
 assert 'cron: "22,52 * * * *"' in _wd_src and "gh workflow run jobpilot-agent.yml" in _wd_src
 assert "3000" in _wd_src and "actions: write" in _wd_src and "JOBPILOT_ACTIONS_SCHEDULE" in _wd_src

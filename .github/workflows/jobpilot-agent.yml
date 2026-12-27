@@ -149,6 +149,7 @@ jobs:
       # push exits NONZERO when the restore marker or the data key is
       # missing, so a run that could not save is visibly red instead of
       # silently green (the bundle guard itself is unchanged).
+      - name: Save cloud data back (encrypted bundle)
         if: always()
         env:
           CLOUD_DATA_REMOTE: https://github.com/${{ github.repository }}.git

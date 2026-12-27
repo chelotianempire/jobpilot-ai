@@ -8,7 +8,59 @@ from pathlib import Path
 
 _PREPARE_LOCK = threading.RLock()  # serialize draft creation (idempotency under concurrency)
 _SEND_LOCK = threading.RLock()     # serialize duplicate check + SMTP send + Submitted update
-_DETAIL_SEM = threading.BoundedSemaphore(8)  # global cap on detail-page fetches across sources
+
+
+class _DetailGate:
+    """Global cap on concurrent detail-page fetches, priority-ordered.
+
+    Scan producers run per-source in parallel and each queues its own
+    relevance-ordered enrichment list at this shared gate. A plain
+    semaphore admits waiters in arrival order, so a generic-titled listing
+    (low relevance, at the front of its OWN source queue) could still
+    starve behind ordinary fetches from faster sources and die
+    unevidenced (no email found, no text to retitle from) when its feed
+    rotates on. Generic-title fetches (priority 0) therefore jump ahead
+    of ordinary ones (1) still waiting; a waiter older than
+    _AGE_PROMOTE_S is promoted to the front class so ordinary fetches
+    cannot starve indefinitely either."""
+
+    _AGE_PROMOTE_S = 45.0
+
+    def __init__(self, permits=8):
+        self._cond = threading.Condition()
+        self._permits = permits
+        self._in_use = 0
+        self._seq = 0
+        self._waiters = []  # [seq, priority, enqueued_at (time.monotonic)]
+
+    def _effective(self, waiter, now):
+        if waiter[1] <= 0 or (now - waiter[2]) > self._AGE_PROMOTE_S:
+            return 0
+        return 1
+
+    def acquire(self, priority=1):
+        with self._cond:
+            self._seq += 1
+            ticket = [self._seq, 1 if priority is None else int(priority), time.monotonic()]
+            self._waiters.append(ticket)
+            while True:
+                now = time.monotonic()
+                mine = (self._effective(ticket, now), ticket[0])
+                ahead = any(w is not ticket and (self._effective(w, now), w[0]) < mine
+                            for w in self._waiters)
+                if self._in_use < self._permits and not ahead:
+                    self._waiters.remove(ticket)
+                    self._in_use += 1
+                    return True
+                self._cond.wait(timeout=5)
+
+    def release(self):
+        with self._cond:
+            self._in_use = max(0, self._in_use - 1)
+            self._cond.notify_all()
+
+
+_DETAIL_GATE = _DetailGate(8)  # global cap on detail-page fetches across sources
 _LOCAL_BOARDS = {"myjobmag", "brightermonday", "jobwebkenya", "careerpoint", "jobsinkenya",
                  "careers", "corporate_staffing", "ajiraplex", "fuzu", "vacancyco",
                  "workke", "jobooro", "careerjet", "indeedke"}
@@ -20,6 +72,26 @@ _JUNK_DESC_MARKERS = (
     "jobs in kenya cover letter/cv about us", "arbeitnow is now in the uk",
     "join remote ok", "jobs in kenya .co .ke jobs in kenya .co .ke",
 )
+
+
+def _prefer_detail_text(old, new, title=""):
+    """Which description text stands: the fetched detail text, or the
+    listing excerpt it was compared against. Longer wins; a clean detail
+    text also replaces page-chrome-polluted excerpts, and — for generic
+    titles, whose listing excerpt evidences no role at all — any
+    substantial detail text (its Method-of-Application segment is the
+    only retitle/email evidence, even when the excerpt is longer)."""
+    if not new:
+        return old or ""
+    old = old or ""
+    if len(new) > len(old):
+        return new
+    if len(new) >= 200 and _is_generic_title(title or ""):
+        return new
+    low = old.lower()
+    if any(m in low for m in _JUNK_DESC_MARKERS):
+        return new
+    return old
 
 def _cloud_mode():
     """Unattended cloud run (VPS/Docker/Render/GitHub Actions/headless):
@@ -169,6 +241,20 @@ def _published_rank(job):
     if _age <= 30 * 86400:
         return 2
     return 3
+
+
+def _generic_enrichment_front(need, batch, cap=25):
+    """Move up to `cap` generic-titled listings (relevance order preserved)
+    to the front of the detail-enrichment queue. Generic aggregator titles
+    score low on hunt relevance, so without this they starve at the back of
+    the enrichment budget and die unevidenced (no email found, no role to
+    retitle from) before rotating off the feed. Their detail page is the
+    only place both the employer email and the real role title exist."""
+    front = [i for i in need if _is_generic_title((batch[i].get("title") or "") if i < len(batch) else "")][:cap]
+    if not front:
+        return need
+    front_set = set(front)
+    return front + [i for i in need if i not in front_set]
 
 
 # Two-lane cadence: email-rich fast-lane boards run EVERY scan (new ads
@@ -1773,9 +1859,13 @@ class Agent:
             workers = [threading.Thread(target=worker, daemon=True, name=f"convert-{i}") for i in range(2)]
             for w in workers: w.start()
             # Global detail-enrichment deadline for this scan: producers run
-            # in parallel, so per-source budgets must share one wall clock
-            # (the GitHub Actions job timeout is 20 minutes end-to-end).
-            self._enrich_deadline = time.time() + 1500
+            # in parallel, so per-source budgets must share one wall clock.
+            # 20 minutes of enrichment leaves room inside the Actions scan
+            # step's 35-minute hard stop for the post-producer sweeps, the
+            # send drain and the always-run cloud save-back — and keeps a
+            # typical run inside the 30-minute schedule interval, so the
+            # concurrency queue never swallows a scheduled slot whole.
+            self._enrich_deadline = time.time() + 1200
             # --- producers: one fetch thread per source, streaming into the bucket ---
             def produce(name):
                 _key = name.strip().lower()
@@ -1868,14 +1958,50 @@ class Agent:
                         if _need:
                             _need.sort(key=lambda i: (-discovery.hunt_relevance(profile, batch[i]),
                                                       _published_rank(batch[i])))
+                            # Generic titles first (bounded): their detail page
+                            # holds both the email and the real role title.
+                            _need = _generic_enrichment_front(_need, batch)
                             # No top-N cap: the shared deadline bounds the work.
                             def _one(idx):
                                 j = batch[idx]
+                                # Title/company ride along so the detail gate
+                                # can prioritise generic-titled fetches and
+                                # the 24h detail cache (text included) is
+                                # reused instead of refetching the same page
+                                # every scan / from every duplicate source.
                                 return idx, _detail_enrich({"id": "", "url": j.get("url", ""),
+                                                            "title": j.get("title", ""),
+                                                            "company": j.get("company", ""),
                                                             "source": j.get("source", ""),
                                                             "description": j.get("description", ""),
                                                             "apply_email": j.get("apply_email", ""),
                                                             "apply_url": j.get("apply_url", "")})
+                            def _apply_enriched(idx, res):
+                                try:
+                                    _em2, _cl, _q, _txt, _fetched_d, _au2 = res
+                                except Exception:
+                                    return
+                                if idx < 0 or idx >= len(batch):
+                                    return
+                                # A cache hit (fetched=False but text present)
+                                # is fetch evidence too: the 24h detail cache
+                                # stands in for a fresh page fetch.
+                                if _fetched_d or _txt:
+                                    _enriched_idx.add(idx)
+                                _em2 = _usable_board_email((_em2 or "").strip())
+                                if _em2:
+                                    batch[idx]["apply_email"] = _em2
+                                if _au2:
+                                    batch[idx]["apply_url"] = _au2
+                                if _txt:
+                                    batch[idx]["_detail_text"] = _txt[:12000]
+                                    batch[idx]["description"] = _prefer_detail_text(
+                                        batch[idx].get("description") or "", _txt,
+                                        batch[idx].get("title") or "")[:12000]
+                                if _cl:
+                                    batch[idx]["_closing"] = _cl
+                                if _q:
+                                    batch[idx]["_subject_quote"] = _q
                             _pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="detail")
                             try:
                                 _futs = {_pool.submit(_one, i): i for i in _need}
@@ -1883,27 +2009,10 @@ class Agent:
                                     _budget = max(30, min(600, int(_enrich_remain)))
                                     for _fut in as_completed(_futs, timeout=_budget):
                                         try:
-                                            idx, (_em2, _cl, _q, _txt, _fetched_d, _au2) = _fut.result()
+                                            _ridx, _rres = _fut.result()
                                         except Exception:
                                             continue
-                                        if idx < 0 or idx >= len(batch):
-                                            continue
-                                        # Only truly-fetched pages earn the
-                                        # persist+72h-cooldown treatment below;
-                                        # network failures retry next scan.
-                                        if _fetched_d:
-                                            _enriched_idx.add(idx)
-                                        _em2 = _usable_board_email((_em2 or "").strip())
-                                        if _em2:
-                                            batch[idx]["apply_email"] = _em2
-                                        if _au2:
-                                            batch[idx]["apply_url"] = _au2
-                                        if _txt and len(_txt) > len(batch[idx].get("description") or ""):
-                                            batch[idx]["description"] = _txt[:12000]
-                                        if _cl:
-                                            batch[idx]["_closing"] = _cl
-                                        if _q:
-                                            batch[idx]["_subject_quote"] = _q
+                                        _apply_enriched(_ridx, _rres)
                                 except Exception:
                                     pass  # time budget hit: remaining listings stay no-email this scan
                             finally:
@@ -1921,24 +2030,10 @@ class Agent:
                                     try:
                                         for _fut in as_completed(_futs2, timeout=max(30, min(600, int(_remain2)))):
                                             try:
-                                                idx, (_em2, _cl, _q, _txt, _fetched_d, _au2) = _fut.result()
+                                                _ridx, _rres = _fut.result()
                                             except Exception:
                                                 continue
-                                            if idx < 0 or idx >= len(batch):
-                                                continue
-                                            if _fetched_d:
-                                                _enriched_idx.add(idx)
-                                            _em2 = _usable_board_email((_em2 or "").strip())
-                                            if _em2:
-                                                batch[idx]["apply_email"] = _em2
-                                            if _au2:
-                                                batch[idx]["apply_url"] = _au2
-                                            if _txt and len(_txt) > len(batch[idx].get("description") or ""):
-                                                batch[idx]["description"] = _txt[:12000]
-                                            if _cl:
-                                                batch[idx]["_closing"] = _cl
-                                            if _q:
-                                                batch[idx]["_subject_quote"] = _q
+                                            _apply_enriched(_ridx, _rres)
                                     except Exception:
                                         pass
                                 finally:
@@ -1959,7 +2054,14 @@ class Agent:
                         # Generic aggregator titles ("Vacancies", "Careers",
                         # "Submit CVs ...") get the specific role their
                         # enriched detail text evidences, before persist/scoring.
-                        j = _retitle_generic_job(j, profile)
+                        # The fetched detail text is retitle evidence even
+                        # when it is shorter than the listing excerpt (the
+                        # excerpt may be longer page chrome that evidences
+                        # no role at all).
+                        _dtxt = j.pop("_detail_text", "") or ""
+                        j = _retitle_generic_job(
+                            j, profile,
+                            ((_dtxt + " " + (j.get("description") or "")) if _dtxt else None))
                         batch[_bidx] = j
                         if _cloud_mode() and not _form_on:
                             _em = _usable_board_email((j.get("apply_email") or "").strip())
@@ -2168,6 +2270,11 @@ class Agent:
                     _txt2 = ""
                 if _txt2:
                     _new = _retitle_generic_job(_new, profile, _txt2)
+                    # The detail text that just evidenced the retitle is the
+                    # better scoring text too, even when shorter than the
+                    # stored excerpt (_prefer_detail_text rules).
+                    _new = {**_new, "description": _prefer_detail_text(
+                        _new.get("description") or "", _txt2, job.get("title") or "")}
             job = _new
         res = score_job(profile, job)
         db.execute("""INSERT INTO matches(id,job_id,score,band,explanation,missing,recommendation,created_at,scope)
@@ -2936,7 +3043,7 @@ def _apply_section_email(text):
             start = i + len(marker)
     return ""
 
-_DETAIL_CACHE_V = 3  # bump invalidates caches built with older extraction (v3 adds apply_url)
+_DETAIL_CACHE_V = 4  # bump invalidates caches built with older extraction (v4 adds the fetched text)
 
 def _detail_cache_get(url):
     if not url: return None
@@ -2956,16 +3063,18 @@ def _detail_cache_get(url):
         return None
     return r
 
-def _detail_cache_put(url, email, closing, quote, apply_url=""):
+def _detail_cache_put(url, email, closing, quote, apply_url="", description=""):
     if not url: return
     try:
-        db.execute("""INSERT INTO detail_cache(url,apply_email,closing_at,quote,fetched_at,apply_url,v)
-                      VALUES(?,?,?,?,?,?,?) ON CONFLICT(url) DO UPDATE SET
+        db.execute("""INSERT INTO detail_cache(url,apply_email,closing_at,quote,fetched_at,apply_url,v,description)
+                      VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(url) DO UPDATE SET
                       apply_email=excluded.apply_email, closing_at=excluded.closing_at,
                       quote=excluded.quote, fetched_at=excluded.fetched_at,
-                      apply_url=excluded.apply_url, v=excluded.v""",
+                      apply_url=excluded.apply_url, v=excluded.v,
+                      description=CASE WHEN excluded.description<>''
+                                       THEN excluded.description ELSE detail_cache.description END""",
                    (url, email or "", closing or "", quote or "", db.now_iso(),
-                    apply_url or "", _DETAIL_CACHE_V))
+                    apply_url or "", _DETAIL_CACHE_V, (description or "")[:12000]))
     except Exception:
         pass
 
@@ -3237,7 +3346,7 @@ def _detail_enrich(job, force=False):
             except Exception:
                 pass
         else:
-            _detail_cache_put(url, _fz_email, _fz_closing, discovery.find_subject_quote(_fz_desc), _fz_au)
+            _detail_cache_put(url, _fz_email, _fz_closing, discovery.find_subject_quote(_fz_desc), _fz_au, _fz_desc)
         return (_fz_email or stored_email, _fz_closing,
                 discovery.find_subject_quote(_fz_desc), _fz_desc, True, _fz_au)
     if src in ("Remotive", "RemoteOK", "Arbeitnow", "CareerPoint Kenya"):
@@ -3249,12 +3358,24 @@ def _detail_enrich(job, force=False):
         c = _detail_cache_get(url)
         if c is not None:
             em = _usable_board_email(c.get("apply_email") or "") or stored_email
-            return em, (c.get("closing_at") or "")[:10], c.get("quote") or "", "", False, (c.get("apply_url") or stored_url)
+            return em, (c.get("closing_at") or "")[:10], c.get("quote") or "", (c.get("description") or ""), False, (c.get("apply_url") or stored_url)
+    # Generic-titled (or generic-style-employer) pages jump the shared
+    # fetch queue: their detail page is the only place the employer
+    # email and the real role title exist, and they starve at the back
+    # of relevance order otherwise.
+    _prio = 1
     try:
-        with _DETAIL_SEM:
-            raw = discovery._fetch_html_browser(url, timeout=15)
+        if _is_generic_title(job.get("title") or "") or _company_generic_style(job.get("company") or ""):
+            _prio = 0
+    except Exception:
+        pass
+    _DETAIL_GATE.acquire(_prio)
+    try:
+        raw = discovery._fetch_html_browser(url, timeout=15)
     except Exception:
         return stored_email, stored_closing, discovery.find_subject_quote(desc), desc, False, stored_url
+    finally:
+        _DETAIL_GATE.release()
     text = discovery.extract_detail_text(raw, src, url)
     full_text = discovery.strip_html(raw) if text != discovery.strip_html(raw) else text
     email = _usable_board_email(_apply_section_email(text) or discovery.find_apply_email(text))
@@ -3269,8 +3390,7 @@ def _detail_enrich(job, force=False):
     apply_url = discovery.find_apply_url(raw, url) or stored_url
     fuller = text[:12000]
     if jid:
-        _polluted = any(m in (desc or "").lower() for m in _JUNK_DESC_MARKERS)
-        _set_desc = bool(fuller) and (len(fuller) > len(desc) or _polluted)
+        _set_desc = bool(fuller) and _prefer_detail_text(desc or "", fuller, job.get("title") or "") == fuller
         try:
             db.execute("""UPDATE jobs SET
                 apply_email = CASE WHEN ? <> '' THEN ? ELSE apply_email END,
@@ -3282,8 +3402,11 @@ def _detail_enrich(job, force=False):
                 (email, email, apply_url, apply_url, closing, closing, _set_desc, fuller, db.now_iso(), db.now_iso(), jid))
         except Exception:
             pass
+        # Unsaved duplicate listings of the same page reuse this fetch
+        # (text included) from the 24h cache instead of refetching.
+        _detail_cache_put(url, email, closing, quote, apply_url, fuller)
     else:
-        _detail_cache_put(url, email, closing, quote, apply_url)
+        _detail_cache_put(url, email, closing, quote, apply_url, fuller)
     return email, closing, quote, fuller, True, apply_url
 
 def _enrich_job_listing_ex(job, force=False):

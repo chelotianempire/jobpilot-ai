@@ -130,7 +130,7 @@ def init_schema(c):
       mode TEXT DEFAULT '');
     CREATE TABLE IF NOT EXISTS detail_cache(url TEXT PRIMARY KEY, apply_email TEXT DEFAULT '',
       closing_at TEXT DEFAULT '', quote TEXT DEFAULT '', fetched_at TEXT,
-      apply_url TEXT DEFAULT '', v INTEGER DEFAULT 0);
+      apply_url TEXT DEFAULT '', v INTEGER DEFAULT 0, description TEXT DEFAULT '');
     CREATE TABLE IF NOT EXISTS hunt_state(k TEXT PRIMARY KEY, v TEXT);
     """)
     c.execute("INSERT OR IGNORE INTO profile(id,updated_at) VALUES(1,?)", (now_iso(),))
@@ -161,7 +161,8 @@ def init_schema(c):
                    # Actual application URL (detail-page Apply link), kept
                    # alongside the original listing URL in `url`.
                    "ALTER TABLE jobs ADD COLUMN apply_url TEXT DEFAULT ''",
-                   "ALTER TABLE detail_cache ADD COLUMN apply_url TEXT DEFAULT ''"):
+                   "ALTER TABLE detail_cache ADD COLUMN apply_url TEXT DEFAULT ''",
+                   "ALTER TABLE detail_cache ADD COLUMN description TEXT DEFAULT ''"):
         try: c.execute(stmt)
         except sqlite3.OperationalError: pass
     _migrate_sources(c)

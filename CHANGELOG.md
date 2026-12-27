@@ -1,5 +1,40 @@
 # Changelog
 
+## v1.1.28 - Generic titles enriched first; dropped cloud slots self-heal
+
+### Fixes
+- **Generic aggregator titles no longer starve unevidenced in no-email:**
+  detail fetches now pass through a shared priority gate — generic-titled
+  (or generic-style-employer) pages jump ahead of ordinary fetches still
+  waiting across ALL sources, not just their own queue (with a 45s aging
+  promotion so ordinary fetches cannot starve). Previously a "Vacancies"
+  page sat at the back of the global fetch semaphore behind faster
+  sources' ordinary listings and rotated off its feed with no employer
+  email found and no text to retitle from. Generic titles also lead each
+  source's enrichment queue (bounded front), on top of the learned
+  +3 hunt priority for generic-style employers.
+- **Fetched detail text is cached and used as evidence:** the 24h detail
+  cache now stores the fetched description (v4), the cloud producer
+  reuses it instead of refetching the same page every scan/from every
+  duplicate source, cache hits count as fetch evidence for
+  persist+cooldown, and retitling uses the fetched detail text even when
+  it is SHORTER than the listing excerpt (clean detail replaces long
+  page-chrome excerpts for generic titles). Scoring prepares/sends and
+  all gates are unchanged.
+- **Dropped scheduled slots self-heal:** the cron moves off the congested
+  :00/:30 boundaries to :07/:37 (GitHub delays/drops peak-minute
+  schedules), the scan step gets a 35-minute hard timeout inside a
+  45-minute job so the always-run save-back still executes after an
+  overrunning scan, scan-wide enrichment is budgeted to 20 minutes so a
+  typical run finishes inside the 30-minute interval (no
+  concurrency-queue slot swallowing), and a new watchdog workflow
+  (:22/:52) checks the cloud-data bundle timestamp and re-dispatches a
+  scan when the last save is over 50 minutes old.
+- **Save-back failures are loud:** the cloud-data push step exits nonzero
+  when the restore marker or data key is missing, instead of warning and
+  exiting 0 — a green scheduled run now always means its work was saved
+  (the bundle-overwrite guard itself is unchanged).
+
 ## v1.1.27 - Skills-coverage gate: alternate-track skills no longer lose roles
 
 ### Fixes

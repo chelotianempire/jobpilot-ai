@@ -14,8 +14,9 @@ name: JobPilot Agent (scheduled cloud run)
 # double-clicking "Seed Cloud Data.bat" on your PC. While this schedule is
 # active the desktop app auto-syncs local profile/settings edits (encrypted,
 # backup first, conflict-safe); scheduled runs below update the branch too.
-# Without the secret/branch the run starts with an empty database and only
-# warns (the previous empty-cache behaviour made every scan find 0 matches).
+# Without the secret the run starts with an empty database and warns, and
+# the save-back step then FAILS LOUDLY (nonzero) instead of silently
+# discarding the run — a green run must always mean its work was saved.
 #
 # CUTOVER SWITCH: when the live server (VPS/Docker behind your Cloudflare
 # Tunnel subdomain) becomes the only executor, set the repo variable
@@ -28,7 +29,12 @@ name: JobPilot Agent (scheduled cloud run)
 
 on:
   schedule:
-    - cron: "*/30 * * * *"
+    # Every 30 minutes, but at :07/:37 — GitHub delays/drops scheduled
+    # runs queued at the congested :00/:30 boundaries (observed: a whole
+    # 13:00Z slot vanished with no save-back). Off-peak minutes keep the
+    # cadence and dodge the worst congestion; the watchdog workflow
+    # (jobpilot-watchdog.yml) re-dispatches if a slot is still dropped.
+    - cron: "7,37 * * * *"
   workflow_dispatch:
     inputs:
       mode:
@@ -102,7 +108,12 @@ jobs:
     needs: guard
     if: ${{ needs.guard.outputs.run_cloud == 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    # Job ceiling 45m = scan step (35m hard stop, below) + save-back.
+    # The scan step's own timeout lets an overrunning scan be stopped
+    # WITHOUT cancelling the job, so the always-run push step still
+    # saves the run's work instead of the runner dying at the job
+    # timeout with an unsaved bundle.
+    timeout-minutes: 45
     env:
       PYTHONUNBUFFERED: "1"
       JOBPILOT_CLOUD: "1"
@@ -131,9 +142,13 @@ jobs:
         run: python tools/cloud_data.py pull --data data
 
       - name: Run one pipeline scan
+        timeout-minutes: 35
         run: python main.py --headless-scan
 
-      - name: Save cloud data back (encrypted bundle)
+      # always(): saves even when the scan step timed out/failed. The
+      # push exits NONZERO when the restore marker or the data key is
+      # missing, so a run that could not save is visibly red instead of
+      # silently green (the bundle guard itself is unchanged).
         if: always()
         env:
           CLOUD_DATA_REMOTE: https://github.com/${{ github.repository }}.git

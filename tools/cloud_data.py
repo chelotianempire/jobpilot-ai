@@ -99,15 +99,22 @@ def cmd_pull(args):
 
 
 def cmd_push(args):
+    # A skipped save must be LOUD: exit 0 here made whole scheduled runs
+    # look green while their results silently vanished (no bundle save
+    # since the last good run, discovered only from meta timestamps).
+    # The marker/key still guard against overwriting the good bundle
+    # with an empty database — they just fail the step visibly now.
     marker = getattr(args, "require_marker", None)
     if marker and not Path(marker).exists():
-        print(f"::warning::marker {marker} missing (restore did not succeed) — skipping save "
-              "so a fresh/empty database never overwrites the cloud bundle.", file=sys.stderr)
-        return 0
+        print(f"::error::marker {marker} missing (restore did not succeed) — refusing to save "
+              "so a fresh/empty database never overwrites the cloud bundle; "
+              "this run's work was NOT saved.", file=sys.stderr)
+        return 4
     key = resolve_key(args)
     if not key:
-        print(f"::warning::{KEY_ENV} not set — cannot save cloud data.", file=sys.stderr)
-        return 0
+        print(f"::error::{KEY_ENV} not set — cannot save cloud data; this run's work was NOT saved. "
+              "Seed it first: double-click 'Seed Cloud Data.bat' on your PC.", file=sys.stderr)
+        return 4
     import tempfile
     tmp = Path(tempfile.mktemp(suffix=".enc"))
     try:

@@ -2766,14 +2766,26 @@ assert "_auth_ts" in _cs_src and "stale meta.json" in _cs_src, "sync tick must r
 # Himalayas/WWR), not just Remotive/RemoteOK/Arbeitnow.
 _agent_src = (_root / "jobpilot" / "agent.py").read_text(encoding="utf-8")
 assert '_GLOBAL = {"remotive", "remoteok", "arbeitnow", "jobicy", "himalayas", "wwr"}' in _agent_src
-assert "time.time() + 1500" in _agent_src and "min(600, int(_enrich_remain))" in _agent_src, \
-    "enrichment budget expanded (1500s scan-wide, 600s/source)"
+assert "time.time() + 1200" in _agent_src and "min(600, int(_enrich_remain))" in _agent_src, \
+    "enrichment budget fits the schedule interval (1200s scan-wide, 600s/source)"
 assert "_need = _need[:60]" not in _agent_src, "enrichment must not cap candidates at 60"
 assert "_pending = [i for i in _need if i not in _enriched_idx" in _agent_src, "in-scan enrichment retry pass"
 _disc_src = (_root / "jobpilot" / "discovery.py").read_text(encoding="utf-8")
 assert "myjobmag-pages3" in _disc_src
 _yml_src = (_root / ".github" / "workflows" / "jobpilot-agent.yml").read_text(encoding="utf-8")
-assert "timeout-minutes: 40" in _yml_src and "cancel-in-progress: false" in _yml_src
+assert "timeout-minutes: 45" in _yml_src and "cancel-in-progress: false" in _yml_src
+# Dropped-slot hardening: off-peak cron minutes (not */30 at :00/:30), a
+# per-step scan timeout so the always-run save-back still executes, and a
+# watchdog workflow that re-dispatches when the last save goes stale.
+assert 'cron: "7,37 * * * *"' in _yml_src and '"*/30 * * * *"' not in _yml_src
+assert _yml_src.count("timeout-minutes: 35") == 1 and "if: always()" in _yml_src
+_wd_src = (_root / ".github" / "workflows" / "jobpilot-watchdog.yml").read_text(encoding="utf-8")
+assert 'cron: "22,52 * * * *"' in _wd_src and "gh workflow run jobpilot-agent.yml" in _wd_src
+assert "3000" in _wd_src and "actions: write" in _wd_src and "JOBPILOT_ACTIONS_SCHEDULE" in _wd_src
+# Save-back failures are loud: a missing restore marker / data key exits
+# nonzero (red run) instead of silently discarding the whole scan.
+_cd_src = (_root / "tools" / "cloud_data.py").read_text(encoding="utf-8")
+assert "return 4" in _cd_src and "was NOT saved" in _cd_src
 assert "confirmed" in _pause_src and "schedule_state(timeout=10)" in _pause_src, _pause_src[-800:]
 _app_src2 = (_root / "static" / "app.js").read_text(encoding="utf-8")
 assert "does NOT cancel" in _app_src2 and "does NOT cancel" in _hub_src
@@ -3217,5 +3229,69 @@ finally:
 _disc._hunt_state_set("reply_employers", [])
 _disc._hunt_state_set("reply_title_words", {})
 _disc._hunt_state_set("employer_styles", {})
+
+# Generic-first enrichment guarantee: generic-titled listings (which score
+# low on relevance and would otherwise starve behind the detail budget,
+# dying unevidenced at no_email) are moved to the front of the enrichment
+# queue, capped, with all other order preserved; exact titles unaffected.
+_batch_gf = [{"title": t} for t in (["Accountant"] * 30 + ["Vacancies"] * 3 + ["Open Roles", "Engineer"])]
+_need_gf = list(range(len(_batch_gf)))[::-1]
+_front_gf = _agent_mod._generic_enrichment_front(_need_gf, _batch_gf)
+assert _front_gf[:4] == [33, 32, 31, 30], _front_gf[:4]
+assert _front_gf[4:] == [i for i in _need_gf if i not in (30, 31, 32, 33)], _front_gf
+assert _agent_mod._generic_enrichment_front(_need_gf, _batch_gf, cap=2)[:2] == [33, 32]
+assert _agent_mod._generic_enrichment_front([2, 0, 1], [{"title": "Engineer"}, {"title": "Accountant"}, {"title": "Clerk"}]) == [2, 0, 1]
+
+# Global detail-fetch priority gate: with the single permit held, an
+# ordinary waiter queued first must still yield to a generic-title
+# waiter arriving later — per-source queue order alone cannot stop
+# cross-source starvation at the shared fetch cap. Aged waiters promote
+# so ordinary fetches cannot starve forever either.
+import threading as _th
+_gate = _agent_mod._DetailGate(permits=1)
+_gate.acquire(1)  # holder takes the only permit
+_order = []
+def _gate_waiter(_name, _prio):
+    _gate.acquire(_prio)
+    _order.append(_name)
+    _gate.release()
+_tw1 = _th.Thread(target=_gate_waiter, args=("ordinary", 1), daemon=True); _tw1.start()
+_th.Event().wait(0.3)  # ordinary waiter is queued first
+_tw2 = _th.Thread(target=_gate_waiter, args=("generic", 0), daemon=True); _tw2.start()
+_th.Event().wait(0.3)  # generic waiter queues behind it
+_gate.release()  # free the permit: generic must be admitted first
+_tw1.join(timeout=10); _tw2.join(timeout=10)
+assert _order == ["generic", "ordinary"], _order
+_gate2_old = _gate._waiters  # (white-box: aging promotion uses enqueue stamps)
+assert _agent_mod._DetailGate._AGE_PROMOTE_S == 45.0
+
+# Detail-text preference: longer detail wins; a substantial clean detail
+# text replaces even a LONGER excerpt for generic titles (the excerpt
+# evidences no role); ordinary titles keep the longer excerpt unless it
+# is page-chrome polluted.
+_pref_old = "x" * 500
+_pref_new = ("Method of Application Treasury Accountant Job Type Full-time. " * 4)
+assert len(_pref_new) < len(_pref_old)
+assert _agent_mod._prefer_detail_text(_pref_old, _pref_new, "Vacancies") == _pref_new
+assert _agent_mod._prefer_detail_text(_pref_old, _pref_new, "Accountant") == _pref_old
+assert _agent_mod._prefer_detail_text(_pref_old, "y" * 900, "Accountant") == "y" * 900
+assert _agent_mod._prefer_detail_text("MyJobMag x employers " + "z" * 400, "q" * 250, "Accountant") == "q" * 250
+assert _agent_mod._prefer_detail_text(_pref_old, "", "Vacancies") == _pref_old
+
+# Detail cache round-trips the fetched TEXT (v4): an unsaved listing's
+# cache hit returns the description for retitling instead of "" — and a
+# cache hit is fetch evidence (fetched=False, text present), which the
+# cloud producer now credits toward persist+cooldown via _apply_enriched.
+_cache_url = "https://probe.example/generic-cache-page"
+_cache_desc = "Method of Application Accounts Assistant Job Type Full-time. Apply with your CV by email."
+_agent_mod._detail_cache_put(_cache_url, "jobs@cacheco.co.ke", "2027-01-31", "", "", _cache_desc)
+_cre = _agent_mod._detail_enrich({"id": "", "url": _cache_url, "title": "Vacancies",
+                                  "company": "CacheCo", "source": "ProbeCache",
+                                  "description": "", "apply_email": "", "apply_url": ""})
+assert _cre[3] == _cache_desc and _cre[4] is False and _cre[0] == "jobs@cacheco.co.ke", _cre
+assert _agent_mod._detail_cache_get(_cache_url).get("description") == _cache_desc
+# Retitle from the cache-hit text alone (no listing excerpt at all).
+assert _agent_mod._retitle_generic_job(
+    {"title": "Open Roles", "company": "CacheCo", "description": ""}, _fin_prof, _cache_desc).get("title") == "Accounts Assistant"
 
 print("ALL CORE TESTS PASSED")

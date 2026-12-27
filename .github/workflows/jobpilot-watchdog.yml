@@ -1,0 +1,71 @@
+name: JobPilot Agent watchdog
+
+# Self-healing for dropped scheduled slots: GitHub can delay/drop a
+# scheduled run outright (observed: the 13:00Z slot never ran and no
+# cloud save happened for over an hour). The main workflow runs at
+# :07/:37; this watchdog runs at :22/:52 and checks the bundle's
+# meta.json timestamp on the cloud-data branch. If the last successful
+# save is more than 50 minutes old, it dispatches a scan run now
+# (workflow_dispatch via GITHUB_TOKEN does trigger runs). The main
+# workflow's concurrency group + local-lease guard still decide
+# whether the dispatched run actually executes, so a watchdog ping
+# during a genuine in-progress run or an active PC session is harmless.
+
+on:
+  schedule:
+    - cron: "22,52 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: jobpilot-watchdog
+  cancel-in-progress: false
+
+jobs:
+  check:
+    # Same cutover switch as the main workflow: when a live server is
+    # the only executor, neither schedule may fire.
+    if: ${{ vars.JOBPILOT_ACTIONS_SCHEDULE != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Dispatch a scan when the last cloud save is stale
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          meta=$(curl -sS -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github.raw" \
+            "https://api.github.com/repos/${REPO}/contents/meta.json?ref=cloud-data" || true)
+          if [ -z "${meta:-}" ]; then
+            echo "::warning::no cloud-data bundle meta.json yet — nothing to watch (seed from your PC first); not dispatching."
+            exit 0
+          fi
+          printf '%s' "$meta" > watch-meta.json
+          age=$(python3 - <<'PY'
+          import datetime, json
+          try:
+              upd = json.load(open("watch-meta.json")).get('updated_at') or ''
+              dt = datetime.datetime.fromisoformat(upd.replace('Z', '+00:00'))
+              if dt.tzinfo is None:
+                  dt = dt.replace(tzinfo=datetime.timezone.utc)
+              print(int((datetime.datetime.now(datetime.timezone.utc) - dt).total_seconds()))
+          except Exception:
+              print(-1)
+          PY
+          )
+          echo "last cloud save age: ${age}s"
+          if [ "$age" -lt 0 ]; then
+            echo "::warning::could not parse meta.json updated_at — not dispatching."
+            exit 0
+          fi
+          if [ "$age" -gt 3000 ]; then
+            echo "stale save (${age}s > 3000s) — dispatching a scan run now"
+            gh workflow run jobpilot-agent.yml --repo "$REPO" -f mode=scan
+          else
+            echo "recent save (${age}s) — schedule healthy, nothing to do"
+          fi

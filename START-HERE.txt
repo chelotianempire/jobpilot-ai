@@ -1,4 +1,4 @@
-JobPilot AI v1.1.27 - quick start
+JobPilot AI v1.1.28 - quick start
 ================================
 
 1. Double-click JobPilotAI.exe
@@ -69,6 +69,17 @@ v1.1.19 fixes the Cloud Hub "Pause schedule" button: GitHub needs PUT for
 enable/disable, and a POST produced a misleading 404. Daily cloud reports now
 cover only work since the last successful report, so yesterday's activity is
 not repeated today.
+
+v1.1.28 stops generic-titled aggregator listings ("Vacancies", "Open
+Roles") dying unevidenced in no-email, and makes dropped cloud schedule
+slots self-heal. Detail fetches now share a priority gate (generic pages
+jump the queue globally, not just within their source), fetched detail
+TEXT is cached for 24h and used as retitle evidence even when shorter
+than the listing excerpt, and the scheduled workflow moves to off-peak
+:07/:37 with a scan-step timeout so save-back always runs — plus a
+watchdog workflow that re-dispatches a scan when the last cloud save is
+over 50 minutes old, and save-back failures now fail the run loudly
+instead of silently discarding it.
 
 v1.1.27 fixes a lost-application bug: the cloud skills-coverage gate no
 longer counts skills from other departments in multi-department adverts

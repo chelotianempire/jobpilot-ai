@@ -70,6 +70,38 @@ def _profile_is_finance(profile):
                     ("target_titles", "skills", "summary", "experience", "education")).lower()
     return bool(_FINANCE_FOCUS_RE.search(text))
 
+_FINANCE_TITLE_WORDS = {"investment", "investments", "finance", "financial",
+                        "accountant", "accountants", "accounting", "accounts",
+                        "treasury", "audit", "auditing", "banking", "bank",
+                        "credit", "tax", "taxation", "payroll", "lending",
+                        "loan", "loans", "insurance", "actuarial", "actuary"}
+
+def finance_track_job(profile, job):
+    """True when a finance-focused candidate faces a finance-track title.
+    "Analyst" alone is not finance ("Data Analyst"); a strong finance word
+    in the title (investment, treasury, accounting, banking, credit, tax…)
+    is required. Used to scope the AI judge's finance-track policy."""
+    if not _profile_is_finance(profile):
+        return False
+    words = set(re.findall(r"[a-z]+", ((job or {}).get("title") or "").lower()))
+    return bool(words & _FINANCE_TITLE_WORDS)
+
+def _deterministic_years(profile, job):
+    """Years check mirroring _cloud_requirements_met: required vs candidate
+    years and the allowance (candidate + 2 stretch, or stated limit + 1)."""
+    p = profile or {}
+    text = " ".join(str((job or {}).get(k) or "") for k in ("title", "description", "requirements"))
+    need = _required_years(text)
+    have = _years((p.get("experience", "") or "") + " " + (p.get("summary", "") or "")
+                  + " " + (p.get("cv_text") or "")) or 0
+    try:
+        _maxy = int(re.sub(r"[^0-9]", "", str(p.get("max_years_exp", "") or "")) or 0) or None
+    except Exception:
+        _maxy = None
+    allowed = max(have + 2, (_maxy or 0) + 1)
+    return {"required": need, "candidate_years": have, "allowed_maximum": allowed,
+            "within_allowance": bool(need is None or need <= allowed)}
+
 # Word-boundary skill matching avoids substring false positives ("hr" inside
 # "through", "aws" inside "laws", "java" inside "javascript").
 _SKILL_RE_CACHE = {}

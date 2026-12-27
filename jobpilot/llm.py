@@ -478,7 +478,15 @@ GATE_JUDGE_SYSTEM = (
     "licence (mandatory CPA/CFA/degree/registration) still counts under (4). "
     "(5) If the relevant duties are a different profession from the candidate's "
     "targets, exclude. (6) Minor gaps a junior/graduate hire would routinely be "
-    "trained on do not block approval. Reply with ONLY a JSON object: "
+    "trained on do not block approval. (7) Finance-track roles: when "
+    "finance_track_role is true, sector-specific finance experience (e.g. "
+    "real-estate investment analysis, property valuation, one banking sector) "
+    "within deterministic_years.allowed_maximum is a trainable gap — do not "
+    "exclude solely for lacking that specific sector experience or a "
+    "finance-cluster skill absent verbatim from the CV. Still exclude when "
+    "the duties are a different profession, a mandatory credential/licence/"
+    "degree is absent, senior scope is evidenced, or years exceed the "
+    "deterministic allowance. Reply with ONLY a JSON object: "
     '{"verdict":"approve|exclude","reason":"one short sentence naming the relevant '
     'track and the decisive fact","confidence":0.0}. Approve only when the '
     "relevant-track duties credibly match the confirmed facts; when genuinely "
@@ -497,23 +505,31 @@ def judge_gate_override(settings, profile, job, result=None, gate_reasons=()):
     facts["target_titles"] = str(profile.get("target_titles") or "")[:600]
     facts["max_years_experience_limit"] = str(profile.get("max_years_exp") or "")
     facts["home_country"] = str(profile.get("home_country") or "")
+    _fin_track = False
+    _det_years = {}
     try:
-        from .matching import FINANCE_SKILLS, _profile_is_finance
+        from .matching import FINANCE_SKILLS, _deterministic_years, _profile_is_finance, finance_track_job
         if _profile_is_finance(profile):
             facts["finance_skills_treated_as_covered"] = ", ".join(sorted(FINANCE_SKILLS))
+        _fin_track = bool(finance_track_job(profile, job))
+        if _fin_track:
+            _det_years = _deterministic_years(profile, job)
     except Exception:
         pass
     facts = {k: v for k, v in facts.items() if str(v or "").strip()}
     job_facts = {k: str((job or {}).get(k) or "")[:3500] for k in
                  ("title", "company", "location", "description", "requirements", "closing_at")
                  if str((job or {}).get(k) or "").strip()}
-    payload = json.dumps({"confirmed_profile_facts": facts, "job_facts": job_facts,
-                          "deterministic_gate_reasons": [str(r)[:200] for r in (gate_reasons or [])[:3]],
-                          "local_match": {"score": (result or {}).get("score"),
-                                          "band": (result or {}).get("band"),
-                                          "explanation": (result or {}).get("explanation", [])[:8],
-                                          "missing": (result or {}).get("missing", [])[:8]}},
-                         ensure_ascii=False)[:8000]
+    _payload_obj = {"confirmed_profile_facts": facts, "job_facts": job_facts,
+                    "finance_track_role": _fin_track,
+                    "deterministic_gate_reasons": [str(r)[:200] for r in (gate_reasons or [])[:3]],
+                    "local_match": {"score": (result or {}).get("score"),
+                                    "band": (result or {}).get("band"),
+                                    "explanation": (result or {}).get("explanation", [])[:8],
+                                    "missing": (result or {}).get("missing", [])[:8]}}
+    if _fin_track:
+        _payload_obj["deterministic_years"] = _det_years
+    payload = json.dumps(_payload_obj, ensure_ascii=False)[:8000]
     try:
         text, _entry = chat_auto(settings, "matching", GATE_JUDGE_SYSTEM, payload,
                                  max_tokens=180, timeout=30)

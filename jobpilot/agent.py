@@ -300,6 +300,15 @@ def _append_match_note(job_id, note):
         pass
 
 
+# Bump _RECHECK_POLICY whenever eligibility policy changes (gates/skills/
+# judge rules): previously rechecked failed drafts become candidates again
+# under the new fingerprint, unchanged ones are skipped without loops.
+_RECHECK_POLICY = "eligibility-recheck-v3-financejudge"
+# Bump when the AI judge system prompt/payload policy changes so stale
+# cached verdicts (14d) under the old key are never reused.
+_AI_JUDGE_CACHE_PREFIX = "ai-gate-judge:v2-financetrack:"
+
+
 def _profile_fingerprint(profile):
     blob = "|".join(str(profile.get(k) or "") for k in
                     ("target_titles", "skills", "experience", "summary", "max_years_exp",
@@ -376,7 +385,7 @@ def _ai_scan_verdict(settings, profile, job, res, reasons=()):
     (None, note). Confident verdicts cached 14d per profile fingerprint;
     inconclusive verdicts are never cached (retry next run)."""
     reasons = list(reasons or [])
-    key = "ai-gate-judge:" + (db.dedupe_key(job) or str(job.get("id") or ""))
+    key = _AI_JUDGE_CACHE_PREFIX + (db.dedupe_key(job) or str(job.get("id") or ""))
     cached = discovery._hunt_state_get(key, {}) or {}
     fp = _profile_fingerprint(profile)
     decision = None
@@ -1034,7 +1043,7 @@ class Agent:
         if not _cloud_mode():
             return stats
         threshold = int(settings.get("match_threshold") or profile.get("match_threshold") or 55)
-        _fp = "eligibility-recheck-v2-finance-skills:" + _profile_fingerprint(profile)
+        _fp = _RECHECK_POLICY + ":" + _profile_fingerprint(profile)
         # -- 1) system-discarded failed email drafts -------------------------
         try:
             rows = db.rows("""SELECT a.id AS app_id, a.job_id AS job_id, a.recipient

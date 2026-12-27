@@ -1819,6 +1819,23 @@ try:
         assert _ok_rc and _det_rc == "sent", (_ok_rc, _det_rc)
     assert db.row("SELECT status FROM applications WHERE id='recheckinv01'")["status"] == "Submitted"
     assert any(a.get("subject", "").startswith("Application for Investment Analyst") for a in _rc_sent), _rc_sent
+    # Policy bump: a draft already rechecked under the v2 fingerprint is
+    # rechecked again under v3 (judge policy changed), then sent normally.
+    _rc_jid4 = _failed_draft_rc("Investment Analyst", "RecheckV3Co", _inv_desc_rc,
+                                "hr@recheckv3.co.ke", "skills coverage 40% < 60%", "recheckv301")
+    _old_fp_rc = "eligibility-recheck-v2-finance-skills:" + _agent_mod._profile_fingerprint(db.get_profile())
+    db.add_event("recheckv301", "Eligibility recheck", f"[{_old_fp_rc}] old-policy recheck recorded earlier")
+    _st3 = _agent_mod.AGENT.recheck_failed_applications(db.get_profile(), {"match_threshold": "55"})
+    assert db.row("SELECT status FROM applications WHERE id='recheckv301'")["status"] == "Awaiting approval", _st3
+    _aw3 = _agent_mod.AGENT._approve_awaiting_drafts(db.get_profile(), {"match_threshold": "55"})
+    for _wait3 in range(50):
+        if db.row("SELECT status FROM applications WHERE id='recheckv301'")["status"] == "Submitted":
+            break
+        _time_rc.sleep(0.1)
+    if db.row("SELECT status FROM applications WHERE id='recheckv301'")["status"] != "Submitted":
+        _ok3, _det3 = _agent_mod.submit_application("recheckv301")
+        assert _ok3 and _det3 == "sent", (_ok3, _det3)
+    assert db.row("SELECT status FROM applications WHERE id='recheckv301'")["status"] == "Submitted"
 finally:
     _agent_mod.mailer.smtp_missing, _agent_mod.mailer.send_email = _rc_sm, _rc_se
     if _rc_prev is None: _osmod.environ.pop("JOBPILOT_CLOUD", None)
@@ -3009,7 +3026,7 @@ assert _agent_mod._soft_gate_reasons(["skills coverage 50% < 60%", "title does n
     == ["skills coverage 50% < 60%", "title does not match your target roles"]
 assert _agent_mod._soft_gate_reasons(["senior/management scope (x)", "skills coverage 50% < 60%"]) \
     == ["skills coverage 50% < 60%"]
-_jkey = "ai-gate-judge:" + db.dedupe_key({"url": "https://probe.example/gate-judge-probe"})
+_jkey = _agent_mod._AI_JUDGE_CACHE_PREFIX + db.dedupe_key({"url": "https://probe.example/gate-judge-probe"})
 db.execute("DELETE FROM hunt_state WHERE k=?", (_jkey,))
 _jjob = {"url": "https://probe.example/gate-judge-probe", "title": "Management Trainee",
          "company": "JudgeCo", "description": _nhc_text, "requirements": "",
@@ -3066,7 +3083,7 @@ try:
                      "company": f"PreSendCo{n}"}
     for _n in (1, 2, 3):
         db.execute("DELETE FROM hunt_state WHERE k=?",
-                   ("ai-gate-judge:" + db.dedupe_key(_pj(_n)),))
+                   (_agent_mod._AI_JUDGE_CACHE_PREFIX + db.dedupe_key(_pj(_n)),))
     _agent_mod.llm.configured_for = lambda settings, agent: False
     _agent_mod.llm.judge_gate_override = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("must not be called"))
     assert _agent_mod._ai_presend_ok({}, _nhc_prof, _pj(1), {"score": 80}) == (True, "")
@@ -3080,5 +3097,63 @@ try:
     assert _agent_mod._ai_presend_ok({}, _nhc_prof, _pj(3), {"score": 80})[0] is False
 finally:
     _agent_mod.llm.configured_for, _agent_mod.llm.judge_gate_override = _saved_cfg3, _saved_judge3
+
+# Finance-track judge policy (Vellmont Investment Analyst, 2026-12-27): the
+# judge receives a deterministic finance_track_role flag + years allowance;
+# sector-specific finance experience within the allowance must not exclude,
+# while non-finance titles / non-finance profiles never get the flag. Cache
+# and recheck policy versions were bumped so pre-change cached excludes and
+# recheck fingerprints are not reused.
+from jobpilot.matching import finance_track_job as _ftj, _deterministic_years as _dety
+assert _agent_mod._AI_JUDGE_CACHE_PREFIX.startswith("ai-gate-judge:v2")
+assert _agent_mod._RECHECK_POLICY.startswith("eligibility-recheck-v3")
+assert _ftj(_fin_prof, {"title": "Investment Analyst"}) is True
+assert _ftj(_fin_prof, {"title": "Data Analyst"}) is False
+assert _ftj(_fin_prof, {"title": "HVAC Technician"}) is False
+assert _ftj(_nonfin_prof, {"title": "Investment Analyst"}) is False
+assert _ftj(_fin_prof, {"title": "Senior Financial & Investment Analyst (PhD Level)"}) is True  # credential still judges separately
+_det_v = _dety(_fin_prof, {"title": "Investment Analyst",
+                           "description": "Requires 2+ years real estate investment analysis and property valuation experience."})
+assert _det_v["required"] == 2 and _det_v["within_allowance"] is True, _det_v
+_cap_j = {}
+_saved_jcfg, _saved_jchat = llm.configured_for, llm.chat_auto
+try:
+    llm.configured_for = lambda settings, agent: True
+    def _cap_chat(settings, agent, system, payload, **k):
+        _cap_j["system"] = system; _cap_j["payload"] = payload
+        return ('{"verdict":"approve","reason":"finance track","confidence":0.8}', {})
+    llm.chat_auto = _cap_chat
+    _jout = llm.judge_gate_override({}, _fin_prof,
+                                    {"title": "Investment Analyst", "company": "Vellmont Advisory Ltd",
+                                     "description": "Requires 2+ years real estate investment analysis and property valuation experience.",
+                                     "location": "Nairobi"}, {"score": 81}, ())
+    assert _jout and _jout["verdict"] == "approve", _jout
+    _pay_j = json.loads(_cap_j["payload"])
+    assert _pay_j["finance_track_role"] is True and _pay_j["deterministic_years"]["within_allowance"] is True, _pay_j
+    assert "Finance-track roles" in _cap_j["system"]
+    llm.judge_gate_override({}, _fin_prof,
+                            {"title": "Data Analyst", "company": "DataCo",
+                             "description": "Dashboards and SQL.", "location": "Nairobi"}, {"score": 70}, ())
+    assert json.loads(_cap_j["payload"])["finance_track_role"] is False
+finally:
+    llm.configured_for, llm.chat_auto = _saved_jcfg, _saved_jchat
+# Cache bump: a verdict cached under the OLD key must be ignored (judge re-asked).
+_cache_job = {"id": "v3cachejob", "url": "https://probe.example/v3-cache-probe",
+              "title": "Investment Analyst", "company": "CacheProbeCo",
+              "description": _inv_desc_rc, "requirements": "", "location": "Nairobi, Kenya",
+              "apply_email": "hr@cacheprobe.co.ke", "source": "ProbeCache", "published_at": ""}
+_old_jkey = "ai-gate-judge:" + db.dedupe_key(_cache_job)
+_disc._hunt_state_set(_old_jkey, {"fingerprint": _agent_mod._profile_fingerprint(_fin_prof),
+                                      "checked_at": db.now_iso(),
+                                      "decision": {"verdict": "exclude", "reason": "old cached exclude", "confidence": 0.9}})
+_saved_judge4 = _agent_mod.llm.judge_gate_override
+try:
+    _agent_mod.llm.judge_gate_override = lambda *a, **k: {"verdict": "approve", "reason": "fresh finance-track approve", "confidence": 0.9}
+    _cv, _cn = _agent_mod._ai_scan_verdict({}, _fin_prof, _cache_job, {})
+    assert _cv == "approve", (_cv, _cn)  # old-key cached exclude not reused
+finally:
+    _agent_mod.llm.judge_gate_override = _saved_judge4
+    db.execute("DELETE FROM hunt_state WHERE k=?", (_old_jkey,))
+    db.execute("DELETE FROM hunt_state WHERE k=?", (_agent_mod._AI_JUDGE_CACHE_PREFIX + db.dedupe_key(_cache_job),))
 
 print("ALL CORE TESTS PASSED")

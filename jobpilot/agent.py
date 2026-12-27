@@ -125,7 +125,15 @@ def _cloud_requirements_met(job, res, profile):
         if cov < 0.6:
             reasons.append(f"skills coverage {cov:.0%} < 60%")
     comps = res.get("components") or {}
-    if comps.get("role", 0) < 9 and not discovery.hunt_title_match(profile, job):
+    # Title check uses an exact target-phrase match, NOT loose hunt roots:
+    # roots substring-match unrelated professions ("techn" from Accounting
+    # Technician matched "Field Technician — Fiber Network", which sailed
+    # through with 1 detected skill and no judge consult, 2026-12-27).
+    # Root-only matches become soft failures routed to the AI gate judge.
+    _title_l = (job.get("title") or "").lower()
+    _phrase_hit = any(t.replace("-", " ") in _title_l
+                      for t in discovery.hunt_terms(profile))
+    if comps.get("role", 0) < 9 and not _phrase_hit:
         reasons.append("title does not match your target roles")
     if comps.get("education", 0) < 10 and any(w in text for w in ("bachelor", "master", "phd", "degree required", "qualification required")):
         reasons.append("education requirement unmet")
@@ -355,18 +363,13 @@ def _soft_gate_reasons(reasons):
             or str(r).startswith("title does not match")]
 
 
-def _ai_soft_gate_judge(settings, profile, job, res, reasons):
-    """AI judgment for soft-gate failures in cloud mode (nothing should sit
-    awaiting manual approval when a configured Matching Agent can judge it).
-    Returns (verdict, note): 'approve'/'exclude' at confidence >= 0.5, else
-    (None, note) — inconclusive or unavailable, so callers keep the safe
-    path (awaiting retry / reviewed cooldown). Cached 14d per profile like
-    the advisory review. Hard reasons are never sent to the judge."""
+def _ai_scan_verdict(settings, profile, job, res, reasons=()):
+    """Core AI scan: the Matching Agent judges the FULL posting against the
+    confirmed profile facts (duties, not title roots/keywords). Returns
+    (verdict, note): 'approve'/'exclude' at confidence >= 0.5, else
+    (None, note). Confident verdicts cached 14d per profile fingerprint;
+    inconclusive verdicts are never cached (retry next run)."""
     reasons = list(reasons or [])
-    if not reasons or len(_soft_gate_reasons(reasons)) != len(reasons):
-        return None, ""
-    if not llm.configured_for(settings, "matching"):
-        return None, ""
     key = "ai-gate-judge:" + (db.dedupe_key(job) or str(job.get("id") or ""))
     cached = discovery._hunt_state_get(key, {}) or {}
     fp = _profile_fingerprint(profile)
@@ -404,6 +407,34 @@ def _ai_soft_gate_judge(settings, profile, job, res, reasons):
     if verdict == "exclude" and conf >= 0.5:
         return "exclude", note
     return None, note + " (inconclusive)"
+
+
+def _ai_soft_gate_judge(settings, profile, job, res, reasons):
+    """AI judgment for soft-gate failures in cloud mode (nothing should sit
+    awaiting manual approval when a configured Matching Agent can judge it).
+    Returns (verdict, note): 'approve'/'exclude' at confidence >= 0.5, else
+    (None, note) — inconclusive or unavailable, so callers keep the safe
+    path (awaiting retry / reviewed cooldown). Hard reasons are never sent
+    to the judge."""
+    reasons = list(reasons or [])
+    if not reasons or len(_soft_gate_reasons(reasons)) != len(reasons):
+        return None, ""
+    return _ai_scan_verdict(settings, profile, job, res, reasons)
+
+
+def _ai_presend_ok(settings, profile, job, res, judge_reasons=()):
+    """Required pre-send AI scan for cloud auto-sends: when a Matching Agent
+    is configured, NOTHING is approved/sent without its approve verdict on
+    the full posting — deterministic gates/roots alone never approve.
+    Returns (allowed, note). No AI configured -> deterministic path (True).
+    Configured but exclude/inconclusive/error -> (False, note): the caller
+    blocks this run (awaiting retry / reviewed cooldown), never sends."""
+    if not llm.configured_for(settings, "matching"):
+        return True, ""
+    verdict, note = _ai_scan_verdict(settings, profile, job, res, judge_reasons)
+    if verdict == "approve":
+        return True, note
+    return False, note or "AI pre-send scan inconclusive"
 
 
 def _generate_smart(settings, profile, job, attachments, style="standard"):
@@ -772,6 +803,14 @@ class Agent:
                         _append_match_note(job["id"], _jnote + " — soft gate overridden for unattended send")
                     else:
                         blocked += 1; continue
+                # Required pre-send AI scan before any unattended conversion.
+                _pre_ok, _pre_note = _ai_presend_ok(
+                    settings, profile, job, _res, _why if not _met else ())
+                if not _pre_ok:
+                    _append_match_note(job["id"], _pre_note)
+                    blocked += 1; continue
+                if _pre_note:
+                    _append_match_note(job["id"], _pre_note)
             _att_bytes, att_names = _cv_attachments()
             gen = _generate_smart(settings, profile, job, att_names)
             gen, repairs, checks = repair_application_draft(gen, profile, job, email,
@@ -1081,6 +1120,7 @@ class Agent:
                 _discard(f"score {res.get('score')} ({res.get('band')}) below cloud threshold {threshold} or not eligible")
                 continue
             _met, _reasons = _cloud_requirements_met(job, res, profile)
+            _jv = None
             if not _met:
                 # Soft-only failures (skills-coverage % / title wording) go to
                 # the AI gate judge instead of manual limbo: approve -> falls
@@ -1097,9 +1137,9 @@ class Agent:
                     _append_match_note(job["id"], _jnote + " — soft gate overridden for unattended send")
                     db.add_event(app["id"], "AI gate judge approved",
                                  _jnote + f" Deterministic soft reasons overridden: "
-                                 f"{'; '.join(_reasons[:2])}. Remaining hard checks "
-                                 f"(scope/years/education), AI review and the "
-                                 f"checklist still apply before sending.")
+                                 f"{'; '.join(_reasons[:3])}. Remaining hard checks "
+                                 f"(scope/years/education), the pre-send AI scan "
+                                 f"and the checklist still apply before sending.")
                 elif _jv == "exclude":
                     _discard(f"AI gate judge excluded ({_jnote}); deterministic "
                              f"reasons: {'; '.join(_reasons[:2])}")
@@ -1112,12 +1152,24 @@ class Agent:
                 else:
                     _discard("; ".join(_reasons[:3]) or "requirements gate not met")
                     continue
-            _ai_ok, _ai_note = _ai_review_ok(settings, profile, job, res)
-            if not _ai_ok:
-                if _ai_note:
-                    _append_match_note(job["id"], _ai_note)
-                _discard(_ai_note or "AI review excluded this match")
-                continue
+            # Required pre-send AI scan (when a Matching Agent is configured):
+            # the judge reads the FULL posting against the confirmed facts —
+            # deterministic roots/keywords alone never approve a cloud send.
+            # Confident exclude -> discard on the AI's reason; inconclusive/
+            # unavailable -> keep awaiting for the next run's retry.
+            if llm.configured_for(settings, "matching"):
+                _sv, _snote = _ai_scan_verdict(settings, profile, job, res,
+                                               _reasons if not _met else ())
+                if _sv == "exclude":
+                    _append_match_note(job["id"], _snote)
+                    _discard(f"AI pre-send scan excluded ({_snote})")
+                    continue
+                if _sv != "approve":
+                    _append_match_note(job["id"], _snote + " — AI pre-send scan inconclusive, kept awaiting retry (not discarded)")
+                    stats["blocked"] += 1
+                    continue
+                if _jv != "approve":
+                    _append_match_note(job["id"], _snote + " — AI pre-send scan approved")
             _gen = {"subject": app.get("subject") or "", "body": app.get("body") or "",
                     "cover_letter": app.get("cover_letter") or ""}
             # Correct before deciding: repair in place first; if still failing,
@@ -1904,18 +1956,22 @@ class Agent:
                     self._pipe_inc("cloud_skipped_expired")
                     _mark_fresh_state(job_id, "expired", "deadline " + _cl)
                     return res
-                # Advisory Matching Agent for borderline Review-band jobs:
-                # only an explicit, confident AI 'exclude' blocks here. Every
-                # deterministic requirement, email, duplicate and checklist
-                # gate still applies unchanged.
-                _ai_ok, _ai_note = _ai_review_ok(settings, profile, job, res)
-                if not _ai_ok:
+                # Required pre-send AI scan (when a Matching Agent is
+                # configured): the judge reads the FULL posting against the
+                # confirmed facts before anything is approved/sent — title
+                # roots and keyword gates alone never approve a cloud send.
+                # Exclude/inconclusive blocks this run (reviewed cooldown,
+                # retried next scan); every deterministic requirement, email,
+                # duplicate and checklist gate still applies unchanged.
+                _pre_ok, _pre_note = _ai_presend_ok(
+                    settings, profile, job, res, _reasons if not _met else ())
+                if not _pre_ok:
                     self._pipe_inc("ai_review_skipped")
-                    _mark_fresh_state(job_id, "reviewed", _ai_note, 24)
-                    _append_match_note(job_id, _ai_note)
+                    _mark_fresh_state(job_id, "reviewed", _pre_note, 24)
+                    _append_match_note(job_id, _pre_note)
                     return res
-                if _ai_note:
-                    _append_match_note(job_id, _ai_note)
+                if _pre_note:
+                    _append_match_note(job_id, _pre_note)
             app = prepare_application(job_id, db.get_profile(), auto_approve=auto_approve)
             if app:
                 _auto_ok = bool(auto_approve and app.get("method") == "email" and app.get("status") == "Prepared")

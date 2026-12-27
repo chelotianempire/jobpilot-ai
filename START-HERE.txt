@@ -78,7 +78,10 @@ instead of waiting for manual approval (approve -> auto-send, exclude ->
 discarded with the AI's reason, AI unavailable -> retried next run), jobs
 previously closed for soft reasons alone are reopened for that AI
 recheck, and dd-mm-yyyy deadlines ("on or before 30-12-2026") are now
-recognised.
+recognised. The title gate now requires an exact target-phrase match
+(loose keyword roots no longer approve roles by themselves), and when the
+AI Matching Agent is configured every cloud auto-send must pass an AI
+pre-send scan of the full posting first.
 
 v1.1.26 expands Kenyan coverage: Vacancy.co.ke, Work.ke, Jobooro,
 CareerJet KE and Indeed KE join the job boards; the employer watchlist now

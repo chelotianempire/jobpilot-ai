@@ -453,11 +453,13 @@ def review_match(settings, profile, job, result=None):
 
 
 GATE_JUDGE_SYSTEM = (
-    "You are JobPilot's cloud gate judge. A deterministic keyword gate blocked an "
-    "unattended application ONLY for soft reasons (a skills-coverage percentage "
-    "and/or title wording). Decide from the CONFIRMED profile facts and the posting "
-    "text whether this candidate can credibly do the duties of the track relevant "
-    "to their profile. Rules you must apply: (1) Multi-track adverts: judge ONLY "
+    "You are JobPilot's cloud gate judge. An unattended application is about to be "
+    "approved and sent with no human review. Decide from the CONFIRMED profile "
+    "facts and the FULL posting text whether this candidate can credibly do the "
+    "duties of the track relevant to their profile. The deterministic gate "
+    "reasons supplied (if any) are soft keyword signals only (skills-coverage "
+    "percentage and/or title wording) — do not rubber-stamp them; judge the real "
+    "duties. Rules you must apply: (1) Multi-track adverts: judge ONLY "
     "the track matching the candidate's target titles/skills (e.g. Accounts/"
     "Finance); other departments' skills are irrelevant — never count them "
     "against the candidate. (2) Generic or vague titles: judge the actual duties "

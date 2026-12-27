@@ -18,6 +18,13 @@
   (senior scope, years, education) are never AI-overridable.
 - **dd-mm-yyyy deadlines recognised** (`on or before 30-12-2026`,
   `Submit by 5/1/2027`) with deadline-context guarding against bare dates.
+- **Exact-phrase title gate + mandatory pre-send AI scan:** loose hunt
+  roots (e.g. `techn` matching "Field Technician") no longer approve a
+  role on their own — the gate requires an exact target-phrase title match,
+  and when a Matching Agent is configured every cloud auto-send must pass
+  an AI scan of the full posting against the confirmed profile first
+  (approve → send; exclude → discard/blocked; inconclusive → retry next
+  run). Nothing is approved on keyword roots alone.
 
 ## v1.1.26 - Expanded Kenyan sources: 5 new boards, full employer watchlist, freshness buckets
 

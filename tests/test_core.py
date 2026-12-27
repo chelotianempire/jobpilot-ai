@@ -2856,5 +2856,41 @@ try:
                                           ["senior/management scope (leads a team)"])[0] is None
 finally:
     _agent_mod.llm.configured_for, _agent_mod.llm.judge_gate_override = _saved_cfg2, _saved_judge
+# Root-match trap: "techn" (from Accounting Technician) substring-matches
+# "Field Technician", and <3 detected skills skips coverage — the gate must
+# still flag the title (soft) so the AI judge decides, never auto-pass.
+_fiber_prof = {**_nhc_prof, "target_titles": "Accountant, Finance Officer, Accounting Technician"}
+_fiber_job = {"title": "Field Technician- Fiber Network", "company": "Techminds Technologies",
+              "description": "Install and maintain fiber services, resolve tickets, communication and safety documentation.",
+              "requirements": "", "location": "Nairobi Region Kenya Department", "arrangement": "",
+              "salary": "", "apply_email": "hr@techminds.co.ke", "source": "CareerPoint Kenya",
+              "published_at": "", "url": "https://probe.example/fiber-tech"}
+assert _disc.hunt_title_match(_fiber_prof, _fiber_job) is True  # loose root hits
+_fiber_met, _fiber_reasons = _agent_mod._cloud_requirements_met(
+    _fiber_job, score_job(_fiber_prof, _fiber_job), _fiber_prof)
+assert not _fiber_met and "title does not match your target roles" in _fiber_reasons, _fiber_reasons
+assert _agent_mod._soft_gate_reasons(_fiber_reasons) == _fiber_reasons  # judge-eligible
+# Pre-send AI scan is mandatory when configured: approve -> send allowed,
+# exclude/inconclusive -> blocked; no AI configured -> deterministic path.
+_saved_cfg3, _saved_judge3 = _agent_mod.llm.configured_for, _agent_mod.llm.judge_gate_override
+try:
+    _pj = lambda n: {**_jjob, "url": f"https://probe.example/presend-{n}",
+                     "company": f"PreSendCo{n}"}
+    for _n in (1, 2, 3):
+        db.execute("DELETE FROM hunt_state WHERE k=?",
+                   ("ai-gate-judge:" + db.dedupe_key(_pj(_n)),))
+    _agent_mod.llm.configured_for = lambda settings, agent: False
+    _agent_mod.llm.judge_gate_override = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("must not be called"))
+    assert _agent_mod._ai_presend_ok({}, _nhc_prof, _pj(1), {"score": 80}) == (True, "")
+    _agent_mod.llm.configured_for = lambda settings, agent: True
+    _agent_mod.llm.judge_gate_override = lambda *a, **k: {"verdict": "approve", "reason": "duties match", "confidence": 0.9}
+    assert _agent_mod._ai_presend_ok({}, _nhc_prof, _pj(1), {"score": 80})[0] is True
+    _agent_mod.llm.judge_gate_override = lambda *a, **k: {"verdict": "exclude", "reason": "fiber duties, not finance", "confidence": 0.9}
+    _ok3, _note3 = _agent_mod._ai_presend_ok({}, _nhc_prof, _pj(2), {"score": 80})
+    assert _ok3 is False and "fiber" in _note3, (_ok3, _note3)
+    _agent_mod.llm.judge_gate_override = lambda *a, **k: None
+    assert _agent_mod._ai_presend_ok({}, _nhc_prof, _pj(3), {"score": 80})[0] is False
+finally:
+    _agent_mod.llm.configured_for, _agent_mod.llm.judge_gate_override = _saved_cfg3, _saved_judge3
 
 print("ALL CORE TESTS PASSED")

@@ -1086,12 +1086,33 @@ def hunt_relevance(profile, job):
     if re.search(r"\b(senior|sr\.?|lead|principal|chief|director|executive|head of|vp|vice president|manager)\b", title):
         score -= 4
     # Reply-driven learning: employers who replied/interviewed get a boost —
-    # hunt where this candidate demonstrably gets traction.
+    # hunt where this candidate demonstrably gets traction. Title words from
+    # interview-track roles boost similar titles (+2 each, cap +6), and
+    # learned employer listing styles boost fetch priority: employers whose
+    # listings needed detail pages for a usable email (+3), generic-title
+    # aggregator style (+3, detail evidences the real role), quoted-subject
+    # style (+1). Fetch ordering only — never gates or scoring.
     try:
         _re = _hunt_state_get("reply_employers", []) or []
         _comp = (job.get("company") or "").strip().lower()
         if _comp and any(str(x).strip().lower() == _comp for x in _re if str(x).strip()):
             score += 5
+        _tw = _hunt_state_get("reply_title_words", {}) or {}
+        if isinstance(_tw, dict) and _tw:
+            _twords = set(re.findall(r"[a-z]+", title))
+            _hits = sum(1 for w in _twords if int(_tw.get(w) or 0) > 0)
+            score += min(6, 2 * _hits)
+        _styles = _hunt_state_get("employer_styles", {}) or {}
+        if isinstance(_styles, dict) and _comp:
+            _ck = " ".join(w for w in re.findall(r"[a-z0-9]+", _comp)
+                           if w not in ("ltd", "limited", "company", "co"))
+            _st = _styles.get(_ck) or {}
+            if int(_st.get("email_in_detail") or 0) >= 1:
+                score += 3
+            if int(_st.get("generic_title") or 0) >= 1:
+                score += 3
+            if int(_st.get("quoted_subject") or 0) >= 1:
+                score += 1
     except Exception:
         pass
     return score

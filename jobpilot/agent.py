@@ -335,6 +335,121 @@ def _note_reply_employer(company):
         pass
 
 
+def _traction_snapshot():
+    """Learned outcome traction from inbox replies: employers that replied/
+    interviewed plus finance title words from interview-track roles."""
+    try:
+        emp = discovery._hunt_state_get("reply_employers", []) or []
+        words = discovery._hunt_state_get("reply_title_words", {}) or {}
+        return (list(emp) if isinstance(emp, list) else [],
+                dict(words) if isinstance(words, dict) else {})
+    except Exception:
+        return [], {}
+
+
+def _traction_fingerprint():
+    emp, words = _traction_snapshot()
+    blob = ",".join(sorted(str(x).strip().lower() for x in emp)) + "|" + \
+        ",".join(f"{k}:{int(words.get(k) or 0)}" for k in sorted(words))
+    import hashlib
+    return hashlib.sha256(blob.encode("utf-8", "ignore")).hexdigest()[:12]
+
+
+def _note_traction(company, title=""):
+    """Record outcome traction from an Interview/Assessment/Offer reply:
+    the employer (existing learning) plus finance title words of the role
+    that got traction, so hunting and the AI judge can favour similar
+    finance roles. Positive signals only; counts capped."""
+    _note_reply_employer(company)
+    try:
+        from .matching import _FINANCE_TITLE_WORDS
+        words = set(re.findall(r"[a-z]+", (title or "").lower())) & _FINANCE_TITLE_WORDS
+        if not words:
+            return
+        cur = discovery._hunt_state_get("reply_title_words", {}) or {}
+        if not isinstance(cur, dict):
+            cur = {}
+        for w in words:
+            cur[w] = int(cur.get(w) or 0) + 1
+        if len(cur) > 80:  # keep the strongest signals only
+            cur = dict(sorted(cur.items(), key=lambda kv: -int(kv[1]))[:80])
+        discovery._hunt_state_set("reply_title_words", cur)
+    except Exception:
+        pass
+
+
+_STYLE_LOCK = threading.Lock()
+
+
+def _employer_styles():
+    try:
+        styles = discovery._hunt_state_get("employer_styles", {}) or {}
+        return styles if isinstance(styles, dict) else {}
+    except Exception:
+        return {}
+
+
+def _record_employer_style(job, signals=(), count_listing=False):
+    """Scan-time employer-style learning: remember how each employer's
+    listings are written (generic aggregator titles, quoted subjects,
+    Method-of-Application segments, email in listing vs only in detail,
+    form-only) so later scans can prioritise fetching/detail evidence and
+    retitle vague titles from such employers more effectively. Counts are
+    best-effort (concurrent producers may lose an increment)."""
+    company = (job.get("company") or "").strip()
+    if not company:
+        return
+    try:
+        key = _company_key(company)
+        if not key:
+            return
+        with _STYLE_LOCK:
+            styles = _employer_styles()
+            entry = styles.get(key) or {}
+            for s in signals or ():
+                entry[s] = int(entry.get(s) or 0) + 1
+            if count_listing:
+                entry["listings"] = int(entry.get("listings") or 0) + 1
+            styles[key] = entry
+            if len(styles) > 300:
+                for _old in list(styles)[:100]:
+                    styles.pop(_old, None)
+            discovery._hunt_state_set("employer_styles", styles)
+    except Exception:
+        pass
+
+
+def _employer_style(company):
+    try:
+        return _employer_styles().get(_company_key(company or "") or "", {}) or {}
+    except Exception:
+        return {}
+
+
+def _company_generic_style(company):
+    """True when scans have seen this employer use generic/category titles
+    (aggregator style) — its vague titles get full retitle evidence."""
+    return int(_employer_style(company).get("generic_title") or 0) >= 1
+
+
+def _listing_style_signals(job):
+    sigs = []
+    try:
+        if _is_generic_title(job.get("title") or ""):
+            sigs.append("generic_title")
+        desc = job.get("description") or ""
+        if desc:
+            if discovery.find_subject_quote(desc):
+                sigs.append("quoted_subject")
+            if re.search(r"method of application [a-z0-9 ]{3,70}? job type", _norm_role_text(desc)):
+                sigs.append("method_segment")
+        if _usable_board_email((job.get("apply_email") or "").strip()):
+            sigs.append("email_in_listing")
+    except Exception:
+        pass
+    return sigs
+
+
 def _ai_review_ok(settings, profile, job, res):
     """Advisory Matching-Agent check for cloud Review-band jobs. Returns
     (allowed, reason). No AI configured -> deterministic gate alone (never a
@@ -387,7 +502,9 @@ def _ai_scan_verdict(settings, profile, job, res, reasons=()):
     reasons = list(reasons or [])
     key = _AI_JUDGE_CACHE_PREFIX + (db.dedupe_key(job) or str(job.get("id") or ""))
     cached = discovery._hunt_state_get(key, {}) or {}
-    fp = _profile_fingerprint(profile)
+    # Traction joins the fingerprint: new interview traction re-judges
+    # borderline roles instead of reusing a stale cached verdict.
+    fp = _profile_fingerprint(profile) + ":" + _traction_fingerprint()
     decision = None
     if isinstance(cached, dict) and cached.get("fingerprint") == fp:
         checked = _parse_utc(cached.get("checked_at"))
@@ -1713,6 +1830,10 @@ class Agent:
                         else:
                             _fresh2.append(j)
                     batch = _fresh2
+                    # Scan-time employer-style learning: record how this
+                    # scan's fresh listings are written, per employer.
+                    for _sj in batch:
+                        _record_employer_style(_sj, _listing_style_signals(_sj), count_listing=True)
                     # Freshest first: ≤24h, then ≤7d, then ≤30d, then older/
                     # undated (stable — fetcher order breaks ties). Conversion
                     # workers drain the queue in this order.
@@ -1822,6 +1943,17 @@ class Agent:
                                         pass
                                 finally:
                                     _pool2.shutdown(wait=False, cancel_futures=True)
+                        # Employer-style outcome of detail enrichment:
+                        # email only in detail vs form-only, per employer.
+                        for _ei in _enriched_idx:
+                            try:
+                                _record_employer_style(
+                                    batch[_ei],
+                                    ("email_in_detail",) if _usable_board_email(
+                                        (batch[_ei].get("apply_email") or "").strip())
+                                    else ("form_only",))
+                            except Exception:
+                                pass
                     _form_on = formsubmit.enabled(settings)
                     for _bidx, j in enumerate(batch):
                         # Generic aggregator titles ("Vacancies", "Careers",
@@ -2305,9 +2437,9 @@ class Agent:
                 db.log_activity("inbox", f"{cat} detected", m["subject"])
                 notify.push("inbox", f"{cat} detected", m["subject"], "inbox")
                 if app_id:
-                    _jr = db.row("SELECT j.company FROM applications a JOIN jobs j "
+                    _jr = db.row("SELECT j.company, j.title FROM applications a JOIN jobs j "
                                  "ON j.id=a.job_id WHERE a.id=?", (app_id,)) or {}
-                    _note_reply_employer(_jr.get("company") or "")
+                    _note_traction(_jr.get("company") or "", _jr.get("title") or "")
             if app_id and cat not in ("Other",):
                 db.execute("UPDATE applications SET status=?,updated_at=? WHERE id=?",
                            ({"Interview":"Interview","Assessment":"Assessment requested","Offer":"Offer received",
@@ -3008,12 +3140,28 @@ def _retitle_generic_job(job, profile, text=None):
     if not isinstance(job, dict):
         return job
     _generic = _is_generic_title(job.get("title") or "")
+    # Employer-style learning: employers whose listings scans have seen use
+    # generic aggregator titles get full retitle evidence for vague titles
+    # too — but a title carrying an exact hunt phrase still never retitles.
+    _style_generic = False
+    try:
+        _style_generic = _company_generic_style(job.get("company") or "")
+    except Exception:
+        pass
     if not _generic:
         try:
-            if discovery.hunt_title_match(profile, job):
-                return job
+            _tl = (job.get("title") or "").lower()
+            _exact = any(t.replace("-", " ") in _tl for t in discovery.hunt_terms(profile))
         except Exception:
+            _exact = False
+        if _exact:
             return job
+        if not _style_generic:
+            try:
+                if discovery.hunt_title_match(profile, job):
+                    return job
+            except Exception:
+                return job
     _txt = text if text else " ".join(
         [job.get("description") or "", job.get("requirements") or ""])
     try:
@@ -3021,8 +3169,10 @@ def _retitle_generic_job(job, profile, text=None):
         # Support Engineer") is only replaced when the posting's own
         # Method/Job-Title section evidences a target role — a passing body
         # mention must never overwrite it. Generic titles, which evidence no
-        # role at all, may also use heading-context phrase evidence.
-        _role = _extract_generic_role_title(profile, _txt, segment_only=not _generic)
+        # role at all, may also use heading-context phrase evidence — as may
+        # vague titles from employers learned to use generic aggregator style.
+        _role = _extract_generic_role_title(profile, _txt,
+                                            segment_only=not (_generic or _style_generic))
     except Exception:
         return job
     if not _role:

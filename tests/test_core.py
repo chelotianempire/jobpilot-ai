@@ -3156,4 +3156,66 @@ finally:
     db.execute("DELETE FROM hunt_state WHERE k=?", (_old_jkey,))
     db.execute("DELETE FROM hunt_state WHERE k=?", (_agent_mod._AI_JUDGE_CACHE_PREFIX + db.dedupe_key(_cache_job),))
 
+# Outcome traction + employer-style learning: interview replies record the
+# employer and finance title words; hunt relevance boosts similar titles and
+# learned employer styles (generic-title / email-in-detail employers);
+# vague titles from generic-style employers get full retitle evidence while
+# exact titles never retitle; the judge payload carries interview traction
+# and its cache fingerprint follows traction changes.
+_disc._hunt_state_set("reply_employers", [])
+_disc._hunt_state_set("reply_title_words", {})
+_disc._hunt_state_set("employer_styles", {})
+_tj_base = _disc.hunt_relevance(_fin_prof, {"title": "Investment Analyst", "company": "OtherCo", "description": "", "category": ""})
+_agent_mod._note_traction("TractionCo Ltd", "Investment Analyst")
+assert int((_disc._hunt_state_get("reply_title_words", {}) or {}).get("investment") or 0) == 1
+_tj_after = _disc.hunt_relevance(_fin_prof, {"title": "Investment Analyst", "company": "OtherCo", "description": "", "category": ""})
+assert _tj_after - _tj_base >= 2, (_tj_base, _tj_after)
+_sj = {"title": "Ongoing Recruitment", "company": "StyleLearnCo Ltd",
+       "description": "Method of Application Finance Accountant Job Type Full-time. Excel required.",
+       "apply_email": ""}
+_sigs = _agent_mod._listing_style_signals(_sj)
+assert "generic_title" in _sigs and "method_segment" in _sigs, _sigs
+_agent_mod._record_employer_style(_sj, _sigs, count_listing=True)
+assert _agent_mod._company_generic_style("StyleLearnCo Ltd") is True
+_gj = {"title": "Ongoing Recruitment", "company": "StyleLearnCo Ltd", "description": "", "category": ""}
+_oj = {"title": "Ongoing Recruitment", "company": "OtherCo", "description": "", "category": ""}
+assert _disc.hunt_relevance(_fin_prof, _gj) - _disc.hunt_relevance(_fin_prof, _oj) >= 3
+_rng_desc = "Open Jobs: Treasury Accountant Job Type: Full-time. Qualification: Bachelor degree. Experience: 2 years. Location: Nairobi. Apply by email with your CV today please."
+assert _agent_mod._retitle_generic_job({"title": "Join Our Team", "company": "NoStyleCo", "description": _rng_desc}, _fin_prof).get("title") == "Join Our Team"
+assert _agent_mod._retitle_generic_job({"title": "Join Our Team", "company": "StyleLearnCo Ltd", "description": _rng_desc}, _fin_prof).get("title") == "Treasury Accountant"
+assert _agent_mod._retitle_generic_job({"title": "Accountant", "company": "StyleLearnCo Ltd", "description": _rng_desc}, _fin_prof).get("title") == "Accountant"
+_cap_t = {}
+_saved_tcfg, _saved_tchat = llm.configured_for, llm.chat_auto
+try:
+    llm.configured_for = lambda s, a: True
+    def _cap_tchat(settings, agent, system, payload, **k):
+        _cap_t["payload"] = payload
+        return ('{"verdict":"approve","reason":"traction finance","confidence":0.8}', {})
+    llm.chat_auto = _cap_tchat
+    llm.judge_gate_override({}, _fin_prof,
+                            {"title": "Investment Analyst", "company": "StyleLearnCo Ltd",
+                             "description": _inv_desc_rc, "location": "Nairobi"}, {"score": 81}, ())
+    _facts_t = json.loads(_cap_t["payload"])["confirmed_profile_facts"]
+    assert "TractionCo Ltd" in _facts_t.get("interview_traction", "") and "investment" in _facts_t.get("interview_traction", ""), _facts_t
+finally:
+    llm.configured_for, llm.chat_auto = _saved_tcfg, _saved_tchat
+_tfp_job = {"id": "tractioncache", "url": "https://probe.example/traction-cache", "title": "Investment Analyst",
+            "company": "TractionCacheCo", "description": _inv_desc_rc, "requirements": "",
+            "location": "Nairobi, Kenya", "apply_email": "hr@tractioncache.co.ke", "source": "ProbeTraction", "published_at": ""}
+_tkey = _agent_mod._AI_JUDGE_CACHE_PREFIX + db.dedupe_key(_tfp_job)
+_disc._hunt_state_set(_tkey, {"fingerprint": _agent_mod._profile_fingerprint(_fin_prof),
+                              "checked_at": db.now_iso(),
+                              "decision": {"verdict": "exclude", "reason": "stale pre-traction exclude", "confidence": 0.9}})
+_saved_judge5 = _agent_mod.llm.judge_gate_override
+try:
+    _agent_mod.llm.judge_gate_override = lambda *a, **k: {"verdict": "approve", "reason": "traction approve", "confidence": 0.9}
+    _tv, _tn = _agent_mod._ai_scan_verdict({}, _fin_prof, _tfp_job, {})
+    assert _tv == "approve", (_tv, _tn)
+finally:
+    _agent_mod.llm.judge_gate_override = _saved_judge5
+    db.execute("DELETE FROM hunt_state WHERE k=?", (_tkey,))
+_disc._hunt_state_set("reply_employers", [])
+_disc._hunt_state_set("reply_title_words", {})
+_disc._hunt_state_set("employer_styles", {})
+
 print("ALL CORE TESTS PASSED")

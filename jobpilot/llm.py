@@ -516,6 +516,22 @@ def judge_gate_override(settings, profile, job, result=None, gate_reasons=()):
             _det_years = _deterministic_years(profile, job)
     except Exception:
         pass
+    try:
+        # Learned outcome traction (interview replies): context only — the
+        # judge still decides duties/credentials from confirmed facts.
+        from . import discovery as _disc_t
+        _t_emp = _disc_t._hunt_state_get("reply_employers", []) or []
+        _t_words = _disc_t._hunt_state_get("reply_title_words", {}) or {}
+        _t_bits = []
+        if _t_emp:
+            _t_bits.append("employers: " + ", ".join(str(x) for x in list(_t_emp)[-10:]))
+        if isinstance(_t_words, dict) and _t_words:
+            _t_bits.append("title words: " + ", ".join(
+                sorted(_t_words, key=lambda w: -int(_t_words.get(w) or 0))[:15]))
+        if _t_bits:
+            facts["interview_traction"] = "; ".join(_t_bits)[:600]
+    except Exception:
+        pass
     facts = {k: v for k, v in facts.items() if str(v or "").strip()}
     job_facts = {k: str((job or {}).get(k) or "")[:3500] for k in
                  ("title", "company", "location", "description", "requirements", "closing_at")

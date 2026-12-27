@@ -2292,7 +2292,8 @@ assert _scope_api.get("apply_scope") == "local" and _scope_api.get("restrict_cit
 # Scan source selection + batch filter follow Local / International mode.
 _presrc = db.get_settings().get("sources") or ""
 _presmode = db.get_settings().get("automation_mode") or "hybrid"
-_prethresh = db.get_settings().get("match_threshold") or "70"
+_prethresh = db.get_settings().get("match_threshold") or "55"
+assert _prethresh == "55", _prethresh  # match floor lowered 70 -> 55 (review band now sendable in cloud)
 _orig_rem_fetch = _agent_mod.discovery.FETCHERS["remotive"]
 _orig_mj_fetch_scan = _agent_mod.discovery.FETCHERS["myjobmag"]
 _skip_calls = {"global": 0, "local": 0}

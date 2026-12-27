@@ -88,7 +88,7 @@ def init_schema(c):
       home_country TEXT DEFAULT '', apply_scope TEXT DEFAULT 'all',
       restrict_city TEXT DEFAULT '', restrict_country TEXT DEFAULT '',
       max_years_exp TEXT DEFAULT '',
-      automation_mode TEXT DEFAULT 'hybrid', match_threshold INTEGER DEFAULT 70,
+      automation_mode TEXT DEFAULT 'hybrid', match_threshold INTEGER DEFAULT 55,
       updated_at TEXT DEFAULT '');
     CREATE TABLE IF NOT EXISTS documents(id TEXT PRIMARY KEY, filename TEXT, category TEXT,
       mime TEXT, size INTEGER, storage_path TEXT, extracted_text TEXT DEFAULT '',
@@ -348,7 +348,7 @@ def execute(sql, args=()):
 # settings -----------------------------------------------------------------
 DEFAULT_SETTINGS = {
     "agent_enabled": "false", "agent_interval": "300", "automation_mode": "hybrid",
-    "match_threshold": "70", "sources": "remotive,remoteok,arbeitnow,myjobmag,brightermonday,jobwebkenya,careerpoint,jobsinkenya,careers,corporate_staffing,ajiraplex,fuzu,linkedin,reliefweb,jobicy,himalayas,wwr",
+    "match_threshold": "55", "sources": "remotive,remoteok,arbeitnow,myjobmag,brightermonday,jobwebkenya,careerpoint,jobsinkenya,careers,corporate_staffing,ajiraplex,fuzu,linkedin,reliefweb,jobicy,himalayas,wwr",
     "career_pages": "\n".join(DEFAULT_CAREER_PAGES),
     # ReliefWeb jobs API: pre-approved appname (Settings -> Automation).
     # Blank = unapproved default; the fetcher parks the source quietly.
@@ -462,7 +462,7 @@ def update_profile(patch):
             v = patch[f]
             if f == "match_threshold":
                 try: v = max(0, min(100, int(v)))
-                except Exception: v = 70
+                except Exception: v = 55
             elif f == "apply_scope":
                 v = str(v or "all").strip().lower()
                 if v not in ("all", "local", "international", "restricted"): v = "all"

@@ -520,7 +520,7 @@ class Agent:
         account become real cloud sends instead of blocking forever."""
         settings = db.get_settings(); profile = db.get_profile(); profile["cv_text"] = db.get_cv_text()
         converted = expired = still = blocked = queued = closed_no_email = 0
-        threshold = int(settings.get("match_threshold") or profile.get("match_threshold") or 70)
+        threshold = int(settings.get("match_threshold") or profile.get("match_threshold") or 55)
         apps = db.rows("""SELECT a.id, a.job_id FROM applications a
                           WHERE a.method='manual' AND COALESCE(a.submitted_at,'')=''
                             AND a.status NOT IN ('Failed / expired', 'Closed')
@@ -823,7 +823,7 @@ class Agent:
         stats = {"checked": 0, "approved": 0, "queued": 0, "blocked": 0, "closed_dup": 0, "discarded": 0}
         if not _cloud_mode():
             return stats
-        threshold = int(settings.get("match_threshold") or profile.get("match_threshold") or 70)
+        threshold = int(settings.get("match_threshold") or profile.get("match_threshold") or 55)
         att_bytes, att_names = _cv_attachments()
         rows = db.rows("SELECT id, job_id FROM applications WHERE status='Awaiting approval' "
                        "AND method='email' ORDER BY created_at ASC LIMIT ?", (int(limit),))
@@ -1546,7 +1546,7 @@ class Agent:
           (db.new_id(), job_id, res["score"], res["band"], json.dumps(res["explanation"]),
            json.dumps(res["missing"]), res["recommendation"], db.now_iso(), res.get("scope", "unknown")))
         mode = settings.get("automation_mode") or profile.get("automation_mode") or "hybrid"
-        threshold = int(settings.get("match_threshold") or profile.get("match_threshold") or 70)
+        threshold = int(settings.get("match_threshold") or profile.get("match_threshold") or 55)
         cloud = _cloud_mode()
         if cloud: mode = "auto"  # unattended: eligible at threshold auto-approves + sends; no human queue
         existing = db.row("SELECT id FROM applications WHERE job_id=?", (job_id,))

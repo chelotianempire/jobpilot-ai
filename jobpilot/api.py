@@ -624,7 +624,7 @@ class Handler(BaseHTTPRequestHandler):
             # keep profile mode/threshold in sync
             if "automation_mode" in patch or "match_threshold" in patch:
                 db.update_profile({"automation_mode": s.get("automation_mode","hybrid"),
-                                   "match_threshold": s.get("match_threshold",70)})
+                                   "match_threshold": s.get("match_threshold",55)})
             return self._ok(_pub_settings(s))
         if path == "/api/agent/start":
             try:

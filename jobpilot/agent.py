@@ -771,6 +771,7 @@ class Agent:
             if _tried >= 100:
                 break
             _tried += 1
+            job = _retitle_generic_job(job, profile)
             try:
                 res = score_job(profile, job)
             except Exception:
@@ -878,6 +879,7 @@ class Agent:
                                   f"same position already sent (application {_dup.get('id','')})", 0)
                 stats["closed_dup"] += 1
                 continue
+            job = _retitle_generic_job(job, profile)
             try:
                 res = score_job(profile, job)
             except Exception:
@@ -1361,6 +1363,11 @@ class Agent:
                                     _pool2.shutdown(wait=False, cancel_futures=True)
                     _form_on = formsubmit.enabled(settings)
                     for _bidx, j in enumerate(batch):
+                        # Generic aggregator titles ("Vacancies", "Careers",
+                        # "Submit CVs ...") get the specific role their
+                        # enriched detail text evidences, before persist/scoring.
+                        j = _retitle_generic_job(j, profile)
+                        batch[_bidx] = j
                         if _cloud_mode() and not _form_on:
                             _em = _usable_board_email((j.get("apply_email") or "").strip())
                             if not _em:
@@ -1538,6 +1545,19 @@ class Agent:
     def _score_and_maybe_apply(self, job_id, profile, settings, dry_extra=False):
         job = db.row("SELECT * FROM jobs WHERE id=?", (job_id,))
         if not job: return None
+        if _is_generic_title(job.get("title") or ""):
+            # Stored/drain/sweep listings keep the title they were persisted
+            # with: retitle from the stored text first, and only fetch the
+            # detail page when this row was never enriched.
+            _new = _retitle_generic_job(job, profile)
+            if _new.get("title") == job.get("title") and not (job.get("enriched_at") or ""):
+                try:
+                    _em0, _cl0, _q0, _txt2, _f0 = _detail_enrich(job, force=False)
+                except Exception:
+                    _txt2 = ""
+                if _txt2:
+                    _new = _retitle_generic_job(_new, profile, _txt2)
+            job = _new
         res = score_job(profile, job)
         db.execute("""INSERT INTO matches(id,job_id,score,band,explanation,missing,recommendation,created_at,scope)
           VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET score=excluded.score,band=excluded.band,
@@ -2304,6 +2324,137 @@ def _detail_cache_put(url, email, closing, quote):
                    (url, email or "", closing or "", quote or "", db.now_iso(), _DETAIL_CACHE_V))
     except Exception:
         pass
+
+_GENERIC_TITLE_CORES = {
+    "vacancies", "vacancy", "careers", "career", "jobs", "job", "job vacancies",
+    "latest jobs", "latest vacancies", "fresh jobs", "new jobs", "new recruitment",
+    "recruitment", "hiring", "open positions", "current vacancies", "join us",
+    "work with us", "opportunities", "career opportunities", "jobs in kenya",
+    "kenya jobs", "submit cvs", "submit cv", "submit your cv", "submit your cvs",
+    "submit your application", "latest recruitment",
+}
+_GENERIC_TITLE_PREFIXES = ("submit cv", "submit your cv", "latest recruitment",
+                           "new recruitment", "vacancies at", "careers at", "jobs at",
+                           "latest jobs", "job vacancies")
+
+
+def _is_generic_title(title):
+    """Aggregator/category pages (MyJobMag/JobWebKenya) often carry no role at
+    all in the title — 'Vacancies', 'Careers', 'Submit CVs – New Recruitment'.
+    Such listings can never pass the title gate as-is, however target-shaped
+    their body is."""
+    core = re.split(r"[|\u2013\u2014\-:]", title or "")[0].strip().lower()
+    core = re.sub(r"\s+at\s+.+$", "", core).strip()
+    core = re.sub(r"\s+", " ", core)
+    return core in _GENERIC_TITLE_CORES or any(
+        core.startswith(p) for p in _GENERIC_TITLE_PREFIXES)
+
+
+def _norm_role_text(s):
+    s = (s or "").lower().replace("&", " and ")
+    s = re.sub(r"[^a-z0-9\u00e0-\u00ff]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _role_phrases(profile):
+    phrases, seen = [], set()
+    for term in discovery.hunt_terms(profile):
+        ph = _norm_role_text((term or "").replace("-", " "))
+        if ph and ph not in seen:
+            seen.add(ph); phrases.append(ph)
+    if isinstance(profile, dict):
+        for seg in re.split(r"[,;\n]", profile.get("target_titles") or ""):
+            ph = _norm_role_text(seg)
+            if ph and ph not in seen:
+                seen.add(ph); phrases.append(ph)
+    return phrases
+
+
+def _role_display(ph):
+    return ph.title().replace(" And ", " & ")
+
+
+_ROLE_MARKERS_BEFORE = ("method of application", "open jobs", "job title",
+                        "position title", "role title", "we are hiring",
+                        "hiring for", "vacancy for")
+_ROLE_MARKERS_AFTER = ("job type", "qualification", "experience", "location",
+                       "job field", "method of application", "key responsibilities",
+                       "job purpose", "job summary", "reporting to", "deadline")
+_ROLE_SEGMENT_WORDS = {"assistant", "officer", "clerk", "analyst", "manager",
+                       "trainee", "intern", "cashier", "controller", "accountant",
+                       "auditor", "associate", "administrator", "executive", "consultant"}
+_GENERIC_ROLE_WORDS = {"assistant", "officer", "junior", "senior", "clerk", "manager",
+                       "lead", "principal", "executive", "trainee", "associate",
+                       "chief", "head", "staff"}
+
+
+def _extract_generic_role_title(profile, text):
+    """Specific target role evidenced by a generic-titled listing's detail
+    text, or '' when none is evidenced. Two evidence tiers, both requiring
+    real posting structure (never a bare mention in prose):
+    1. a 'Method of Application <Role> Job Type' (or 'Job Title: <Role> ...')
+       segment that carries a target root plus a role word — the role whose
+       own detail section follows, e.g. 'Finance & Administration Assistant'
+       on a 'Vacancies' page (preferred over list mentions);
+    2. a target/hunt phrase sitting in a role-heading context (preceded by
+       'Method of Application'/'Open Jobs'/... or followed by 'Job Type'/
+       'Qualification'/... template markers)."""
+    norm = _norm_role_text(text)
+    if len(norm) < 40:
+        return ""
+    phrases = _role_phrases(profile)
+    best = None
+    for ph in phrases:
+        for m in re.finditer(r"(?<![a-z0-9])" + re.escape(ph) + r"(?![a-z0-9])", norm):
+            before = norm[max(0, m.start() - 70):m.start()]
+            after = norm[m.end():m.end() + 90]
+            ctx = (2 if any(k in before for k in _ROLE_MARKERS_BEFORE) else 0) \
+                + (2 if any(k in after for k in _ROLE_MARKERS_AFTER) else 0)
+            if not ctx:
+                continue
+            cand = (ctx, len(ph), -m.start(), ph)
+            if best is None or cand[:3] > best[:3]:
+                best = cand
+    _phrase_hit = _role_display(best[3]) if best else ""
+    roots = set()
+    for ph in phrases:
+        for w in ph.split():
+            if len(w) >= 3 and w not in _GENERIC_ROLE_WORDS:
+                roots.add(w[:5] if len(w) >= 5 else w)
+    for pat in (r"method of application ([a-z0-9 ]{3,70}?) job type",
+                r"job title ([a-z0-9 ]{3,70}?) (?:job type|qualification|experience|location|job field)"):
+        for m in re.finditer(pat, norm):
+            seg = m.group(1).strip()
+            words = seg.split()
+            if not (2 <= len(words) <= 7) or not (set(words) & _ROLE_SEGMENT_WORDS):
+                continue
+            if any(any(w.startswith(r) or r.startswith(w) for r in roots) for w in words):
+                return _role_display(seg)
+    return _phrase_hit
+
+
+def _retitle_generic_job(job, profile, text=None):
+    """Replace a generic listing title with the specific target role its
+    detail text evidences (see _extract_generic_role_title), persisting the
+    fix on stored rows. Specific titles are never touched, and scoring, the
+    requirements gate, dedupe and checklist all still apply unchanged."""
+    if not isinstance(job, dict) or not _is_generic_title(job.get("title") or ""):
+        return job
+    _txt = text if text else " ".join(
+        [job.get("description") or "", job.get("requirements") or ""])
+    try:
+        _role = _extract_generic_role_title(profile, _txt)
+    except Exception:
+        return job
+    if not _role:
+        return job
+    if job.get("id"):
+        try:
+            db.execute("UPDATE jobs SET title=? WHERE id=?", (_role, job["id"]))
+        except Exception:
+            pass
+    return {**job, "title": _role}
+
 
 def _detail_enrich(job, force=False):
     """Fetch/read the posting detail once for application email, deadline,

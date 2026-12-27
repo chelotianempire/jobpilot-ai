@@ -1149,7 +1149,11 @@ _cloud_jobs = [
     {"title": "Soap Sales Rep", "company": "CloudSalesCo", "url": "https://probe.example/cloud-sales",
      "description": "Sales role selling soap products across Nairobi shops. Salary KES 40,000.",
      "requirements": "", "location": "Nairobi, Kenya", "arrangement": "On-site",
-     "salary": "KES 40,000", "apply_email": "", "source": "ProbeCloud", "published_at": ""}]
+     "salary": "KES 40,000", "apply_email": "", "source": "ProbeCloud", "published_at": ""},
+    {"title": "Vacancies", "company": "CloudGenericCo", "url": "https://probe.example/cloud-generic",
+     "description": "CloudGenericCo vacancies. View all jobs at CloudGenericCo. Nairobi.",
+     "requirements": "", "location": "Nairobi, Kenya", "arrangement": "On-site",
+     "salary": "$6,000", "apply_email": "", "source": "ProbeCloud", "published_at": ""}]
 _agent_mod.discovery.FETCHERS["myjobmag"] = lambda: list(_cloud_jobs)
 _orig_detail2 = _agent_mod.discovery._fetch_html_browser
 _agent_mod.discovery._fetch_html_browser = lambda url, timeout=15: (
@@ -1157,6 +1161,8 @@ _agent_mod.discovery._fetch_html_browser = lambda url, timeout=15: (
     if "cloud-detail" in (url or "")
     else "<html><body><p>To apply, email sales@cloudsales.co.ke with your CV.</p></body></html>"
     if "cloud-sales" in (url or "")
+    else "<html><body><p>Open Jobs Accountant Office Cleaner</p><p>Method of Application Accountant Job Type Full Time Qualification BCom Experience 2 years Location Nairobi</p><p>To apply, send your application to hr@cloudgeneric.co.ke with your CV. Excel, QuickBooks, accounting, bachelor degree, 3 years experience, salary $6,000, Nairobi.</p></body></html>"
+    if "cloud-generic" in (url or "")
     else "<html><body><p>Apply on our careers page online.</p></body></html>")
 db.set_settings({"sources": "myjobmag", "automation_mode": "approval"})  # cloud overrides approval-first to auto
 db.update_profile({"full_name": "Jane Doe", "email": "jane@example.com", "phone": "+254711122233",
@@ -1190,6 +1196,15 @@ assert _dapp_row and _dapp_row["recipient"] == "hr@clouddetail.co.ke" and _dapp_
 _sales_row = db.row("SELECT apply_email FROM jobs WHERE company='CloudSalesCo'")
 assert _sales_row and _sales_row["apply_email"] == "sales@cloudsales.co.ke", _sales_row
 assert db.row("SELECT a.id FROM applications a JOIN jobs j ON j.id=a.job_id WHERE j.company='CloudSalesCo'") is None
+# Generic-title extraction: a "Vacancies" aggregator page whose detail text
+# evidences the Accountant role (role-heading context) is retitled to that
+# role before persist/scoring, so it passes the title gate like a specific
+# posting — every other gate still applies.
+assert _agent_mod._is_generic_title("Vacancies") and _agent_mod._is_generic_title("Submit CVs \u2013 New Recruitment")
+assert not _agent_mod._is_generic_title("Accountant") and not _agent_mod._is_generic_title("Senior Accountant")
+_grow = db.row("SELECT j.title AS title, a.recipient AS recipient, a.origin AS origin FROM jobs j LEFT JOIN applications a ON a.job_id=j.id WHERE j.company='CloudGenericCo'")
+assert _grow and _grow["title"] == "Accountant", _grow
+assert _grow["recipient"] == "hr@cloudgeneric.co.ke" and _grow["origin"] == "cloud", _grow
 
 # Cloud daily report: builds, saves, and emails via the configured sender
 _sent_cap = {}

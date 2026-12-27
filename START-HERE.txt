@@ -1,4 +1,4 @@
-JobPilot AI v1.1.25 - quick start
+JobPilot AI v1.1.26 - quick start
 ================================
 
 1. Double-click JobPilotAI.exe
@@ -69,6 +69,18 @@ v1.1.19 fixes the Cloud Hub "Pause schedule" button: GitHub needs PUT for
 enable/disable, and a POST produced a misleading 404. Daily cloud reports now
 cover only work since the last successful report, so yesterday's activity is
 not repeated today.
+
+v1.1.26 expands Kenyan coverage: Vacancy.co.ke, Work.ke, Jobooro,
+CareerJet KE and Indeed KE join the job boards; the employer watchlist now
+also covers the remaining banks, microfinance/lenders, fintechs, insurers,
+recruitment agencies, state corporations, Nairobi County, universities and
+retail/manufacturing/logistics employers. Scans process the freshest
+postings first (24h/7d/30d buckets in the scan detail), record the actual
+application URL next to the listing URL, drop outside-Kenya/worldwide-remote
+listings from Kenyan sources, and report career pages that failed to load.
+The Cloud Hub and Cloud Command pages now wrap long target-role/source
+lists inside their cards. Existing settings are kept — new sources and
+watchlist pages are appended automatically.
 
 v1.1.25 fixes intermittent cloud bundle save failures: GitHub push
 protection was randomly flagging substrings in the encrypted bundle's

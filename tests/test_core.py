@@ -1941,18 +1941,33 @@ db._migrate_sources(_mc)
 _msrc = _mc.execute("SELECT v FROM settings WHERE k='sources'").fetchone()[0]
 assert all(x in _msrc.split(",") for x in ("careerpoint", "jobsinkenya", "corporate_staffing",
                                              "ajiraplex", "fuzu", "linkedin", "reliefweb",
-                                             "jobicy", "himalayas", "wwr")), _msrc
+                                             "jobicy", "himalayas", "wwr",
+                                             "vacancyco", "workke", "jobooro",
+                                             "careerjet", "indeedke")), _msrc
 assert "serpapi" not in _msrc.split(",") and "adzuna" not in _msrc.split(","), _msrc
-assert _mc.execute("SELECT v FROM settings WHERE k='sources_version'").fetchone()[0] == "7"
+assert _mc.execute("SELECT v FROM settings WHERE k='sources_version'").fetchone()[0] == "8"
 # Seeded employer watchlist: fills an empty career_pages once, never overwrites user edits
 _mc.execute("CREATE TABLE IF NOT EXISTS settings2(k TEXT PRIMARY KEY, v TEXT)")
 _cp = _mc.execute("SELECT v FROM settings WHERE k='career_pages'").fetchone()
 db._migrate_career_pages(_mc)
 _cp2 = _mc.execute("SELECT v FROM settings WHERE k='career_pages'").fetchone()[0]
 assert "safaricom.co.ke/careers" in _cp2 and "kcbgroup.com/careers" in _cp2, _cp2
+assert all(x in _cp2 for x in ("summitrecruitment.com/careers", "peoplelink.co.ke/jobs",
+                                "psckjobs.go.ke", "centralbank.go.ke/careers",
+                                "kpa.co.ke/careers", "nssf.or.ke/careers",
+                                "strathmore.edu/vacancies", "carrefourkenya.com/careers",
+                                "bidcoafrica.com/careers")), _cp2
 _mc.execute("UPDATE settings SET v='https://custom.example/careers' WHERE k='career_pages'")
 db._migrate_career_pages(_mc)
 assert _mc.execute("SELECT v FROM settings WHERE k='career_pages'").fetchone()[0] == "https://custom.example/careers"
+# v2 -> v3: defaults appended after (not instead of) the user's pages.
+_mc.execute("INSERT OR REPLACE INTO settings(k,v) VALUES('career_pages_version','2')")
+_mc.execute("UPDATE settings SET v='https://custom.example/careers\nhttps://www.safaricom.co.ke/careers' WHERE k='career_pages'")
+db._migrate_career_pages(_mc)
+_cp3 = _mc.execute("SELECT v FROM settings WHERE k='career_pages'").fetchone()[0]
+assert _cp3.startswith("https://custom.example/careers") and "kpa.co.ke/careers" in _cp3 \
+    and "nssf.or.ke/careers" in _cp3, _cp3[:200]
+assert _mc.execute("SELECT v FROM settings WHERE k='career_pages_version'").fetchone()[0] == "3"
 _mc.close()
 
 # Stored employer emails survive detail pages that omit/fail the email, and
@@ -2674,5 +2689,101 @@ try:
     assert _mj_raised and len(_mj_calls) == 4, (_mj_raised, _mj_calls)  # feed + 3 pages, then bail
 finally:
     _agent_mod.discovery._fetch_html = _orig_fetch_html
+
+# --- Expanded Kenyan sources (2026-12-27): parsers, apply-URL, Kenya gate ---
+assert {"vacancyco", "workke", "jobooro", "careerjet", "indeedke"} <= set(_disc.FETCHERS), sorted(_disc.FETCHERS)
+for _bk in ("myjobmag", "brightermonday", "jobwebkenya", "careerpoint", "jobsinkenya",
+            "corporate_staffing", "ajiraplex", "fuzu", "vacancyco", "workke",
+            "jobooro", "careerjet", "indeedke"):
+    assert _bk in db.DEFAULT_SETTINGS["sources"].split(",") and _bk in _disc.KENYAN_SOURCE_KEYS, _bk
+    assert _bk in _agent_mod._LOCAL_BOARDS, _bk
+_cp_all = "\n".join(db.DEFAULT_CAREER_PAGES)
+for _expect in ("summitrecruitment.com/careers", "recoursfour.com/careers",
+                "peoplelink.co.ke/jobs", "flexi-personnel.com/careers",
+                "workforceafrica.com/career", "careerdirections.co.ke/careers",
+                "stratostaff.com/careers", "britesmanagement.com/jobs",
+                "reedsafrica.co.ke/careers", "publicservice.go.ke/careers",
+                "psckjobs.go.ke", "neaims.go.ke", "kra.go.ke/careers",
+                "centralbank.go.ke/careers", "treasury.go.ke/careers",
+                "kcbgroup.com/careers", "equitygroupholdings.com/careers",
+                "co-opbank.co.ke/careers", "absakenya.co.ke/careers",
+                "ncbagroup.com/careers", "dtbafrica.com/careers", "imbank.com/careers",
+                "stanbicbank.co.ke/careers", "familybank.co.ke/careers",
+                "nationalbank.co.ke/careers", "sbmbank.co.ke/careers",
+                "boakenya.com/careers", "kwft.co.ke/careers", "faulu.co.ke/careers",
+                "4gcapital.com/careers", "musoni.co.ke/careers", "tala.co.ke/careers",
+                "branch.co/careers", "mkopa.com/careers", "watucredit.com/careers",
+                "mogo.co.ke/careers", "safaricom.co.ke/careers", "pesapal.com/careers",
+                "cellulant.io/careers", "flutterwave.com/careers", "onafriq.com/careers",
+                "britam.com/careers", "jubileeinsurance.com/careers", "cic.co.ke/careers",
+                "icealion.com/careers", "apainsurance.org/careers",
+                "madison.co.ke/careers", "kenindia.com/careers"):
+    assert _expect in _cp_all, _expect
+_vc = _disc.parse_vacancyco_page(
+    '<a href="/jobs/accountant-acme-abc123">Accountant \u2013 Acme Ltd, Nairobi</a>'
+    '<a href="/about">About us page link</a>')
+assert _vc and _vc[0]["title"] == "Accountant" and _vc[0]["company"] == "Acme Ltd" \
+    and _vc[0]["location"] == "Nairobi" and _vc[0]["source"] == "Vacancy.co.ke", _vc
+_wk = _disc.parse_workke_page(
+    '<a href="/jobs/accountant-nairobi-a1b2c3">Acme Ltd \u00b7 Nairobi Accountant Closing 31 December 2026</a>')
+assert _wk and _wk[0]["title"] == "Accountant" and _wk[0]["company"] == "Acme Ltd" \
+    and _wk[0]["location"] == "Nairobi" and _wk[0]["closing_at"] == "2026-12-31", _wk
+_gb = _disc.parse_generic_board_page(
+    '<a href="/viewjob?jk=123">Accountant at Acme</a>'
+    '<a href="/rc/clk?jk=9">Remote Finance Officer Worldwide</a>'
+    '<a href="/jobs">Find Jobs</a>',
+    "https://ke.indeed.com/", "Indeed KE")
+assert len(_gb) == 2 and _gb[0]["title"] == "Accountant" and _gb[0]["company"] == "Acme" \
+    and _gb[1]["location"] == "Worldwide", _gb
+assert _disc.find_apply_url('<a href="/apply/9">Details</a><a href="/x">Apply Now</a>',
+                            "https://probe.example/job/1") == "https://probe.example/apply/9"
+assert _disc.find_apply_url('<a href="/posting/1">Apply Now</a>',
+                            "https://probe.example/job/1") == "https://probe.example/posting/1"
+assert _disc.find_apply_url('<a href="/posting/1">Read more</a>',
+                            "https://probe.example/job/1") == ""
+# Board service addresses from the new boards are never employer emails.
+assert _disc._clean_email("services@vacancy.co.ke") == ""
+assert _disc._clean_email("support@work.ke") == ""
+assert _disc._clean_email("jobs@careerjet.co.ke") == ""
+assert not _agent_mod._usable_board_email("no-reply@indeed.com")
+# Freshness buckets: <=24h / <=7d / <=30d / older / undated.
+_now = _dtmod.datetime.now(_dtmod.timezone.utc)
+_rk = lambda d: _agent_mod._published_rank({"published_at": d})
+assert _rk(_now.isoformat()) == 0 and _rk((_now - _dtmod.timedelta(days=3)).date().isoformat()) == 1
+assert _rk((_now - _dtmod.timedelta(days=10)).date().isoformat()) == 2
+assert _rk((_now - _dtmod.timedelta(days=40)).date().isoformat()) == 3 and _rk("") == 4
+assert {"fresh_24h", "fresh_7d", "fresh_30d", "fresh_undated", "career_page_failures"} \
+    <= set(_agent_mod.Agent._fresh_pipeline())
+# Kenya gate: positively outside-Kenya listings from Kenyan sources are
+# excluded (incl. worldwide-remote accepting Kenyan applicants); unplaced
+# and Kenyan-evidenced listings stay.
+_ke_prof = {"home_country": "Kenya", "apply_scope": "all"}
+assert _disc.based_outside_kenya({"location": "London", "title": "Accountant"}, _ke_prof) is True
+assert _disc.based_outside_kenya({"location": "Worldwide", "arrangement": "Remote",
+                                  "title": "Accountant"}, _ke_prof) is True
+assert _disc.based_outside_kenya({"location": "Worldwide", "title": "Accountant Nairobi"}, _ke_prof) is False
+assert _disc.based_outside_kenya({"location": "Nairobi, Kenya", "title": "Accountant"}, _ke_prof) is False
+assert _disc.based_outside_kenya({"location": "", "title": "Accountant"}, _ke_prof) is False
+assert _disc.job_matches_search(_ke_prof, {"location": "London", "title": "Accountant"}, source="indeedke") is False
+assert _disc.job_matches_search(_ke_prof, {"location": "London", "title": "Accountant"}, source="remotive") is True
+assert _disc.job_matches_search({"home_country": "Kenya", "apply_scope": "local"},
+                                {"location": "Worldwide", "arrangement": "Remote", "title": "Accountant"}) is False
+assert _disc.job_matches_search({"home_country": "Kenya", "apply_scope": "local"},
+                                {"location": "Nairobi, Kenya", "title": "Accountant"}) is True
+# _detail_enrich returns the actual application URL and caches it.
+_orig_browser_au = _disc._fetch_html_browser
+_au_html = ("<html><body><main><p>Accountant role at Acme in Nairobi, reconciliations and "
+            "payables. " * 3 + "</p><a href=\"https://probe.example/apply/123\">Apply Now</a>"
+            "</main></body></html>")
+_disc._fetch_html_browser = lambda url, timeout=15: _au_html
+try:
+    _au_job = {"id": "", "url": "https://probe.example/au-probe", "source": "ProbeBoard",
+               "description": "", "apply_email": ""}
+    _em_a, _cl_a, _q_a, _txt_a, _fetched_a, _au_a = _agent_mod._detail_enrich(_au_job)
+    assert _fetched_a is True and _au_a == "https://probe.example/apply/123", (_fetched_a, _au_a)
+    _em_b, _cl_b, _q_b, _txt_b, _fetched_b, _au_b = _agent_mod._detail_enrich(_au_job)
+    assert _fetched_b is False and _au_b == "https://probe.example/apply/123", (_fetched_b, _au_b)
+finally:
+    _disc._fetch_html_browser = _orig_browser_au
 
 print("ALL CORE TESTS PASSED")

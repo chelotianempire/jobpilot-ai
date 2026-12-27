@@ -98,6 +98,7 @@ def init_schema(c):
     CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, title TEXT, company TEXT,
       description TEXT DEFAULT '', requirements TEXT DEFAULT '', location TEXT DEFAULT '',
       arrangement TEXT DEFAULT '', salary TEXT DEFAULT '', url TEXT, apply_email TEXT DEFAULT '',
+      apply_url TEXT DEFAULT '',
       source TEXT DEFAULT '', published_at TEXT DEFAULT '', closing_at TEXT DEFAULT '',
       discovered_at TEXT, last_verified TEXT DEFAULT '', status TEXT DEFAULT 'discovered',
       dedupe_key TEXT UNIQUE, fingerprint TEXT DEFAULT '', enriched_at TEXT DEFAULT '',
@@ -129,7 +130,7 @@ def init_schema(c):
       mode TEXT DEFAULT '');
     CREATE TABLE IF NOT EXISTS detail_cache(url TEXT PRIMARY KEY, apply_email TEXT DEFAULT '',
       closing_at TEXT DEFAULT '', quote TEXT DEFAULT '', fetched_at TEXT,
-      v INTEGER DEFAULT 0);
+      apply_url TEXT DEFAULT '', v INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS hunt_state(k TEXT PRIMARY KEY, v TEXT);
     """)
     c.execute("INSERT OR IGNORE INTO profile(id,updated_at) VALUES(1,?)", (now_iso(),))
@@ -156,7 +157,11 @@ def init_schema(c):
                   "ALTER TABLE jobs ADD COLUMN state_reason TEXT DEFAULT ''",
                   "ALTER TABLE jobs ADD COLUMN state_at TEXT DEFAULT ''",
                   "ALTER TABLE jobs ADD COLUMN next_check_at TEXT DEFAULT ''",
-                  "ALTER TABLE jobs ADD COLUMN last_seen_at TEXT DEFAULT ''"):
+                  "ALTER TABLE jobs ADD COLUMN last_seen_at TEXT DEFAULT ''",
+                   # Actual application URL (detail-page Apply link), kept
+                   # alongside the original listing URL in `url`.
+                   "ALTER TABLE jobs ADD COLUMN apply_url TEXT DEFAULT ''",
+                   "ALTER TABLE detail_cache ADD COLUMN apply_url TEXT DEFAULT ''"):
         try: c.execute(stmt)
         except sqlite3.OperationalError: pass
     _migrate_sources(c)
@@ -249,19 +254,104 @@ DEFAULT_CAREER_PAGES = [
     "https://www.eabl.com/careers",
     "https://www.publicservice.go.ke/careers",
     "https://www.kra.go.ke/careers",
+    # Probe-verified (parseable job links) 2026-12-27: agencies + banks +
+    # lenders/fintech + insurers.
+    "https://www.peoplelink.co.ke/jobs",
+    "https://www.sbmbank.co.ke/careers",
+    "https://www.tala.co.ke/careers",
+    "https://branch.co/careers",
+    "https://www.britam.com/careers",
+    "https://www.madison.co.ke/careers",
+    "https://www.kenindia.com/careers",
+    "https://www.workforceafrica.com/career",
+    "https://britesmanagement.com/jobs",
+    "https://www.boakenya.com/careers",
+    "https://www.mogo.co.ke/careers",
+    # Government / public institutions.
+    "https://www.psckjobs.go.ke/",
+    "https://neaims.go.ke/",
+    "https://www.centralbank.go.ke/careers",
+    "https://www.treasury.go.ke/careers",
+    # Remaining banks.
+    "https://www.dtbafrica.com/careers",
+    "https://www.imbank.com/careers",
+    "https://familybank.co.ke/careers",
+    "https://www.nationalbank.co.ke/careers",
+    # Microfinance / lending.
+    "https://www.kwft.co.ke/careers",
+    "https://www.faulu.co.ke/careers",
+    "https://www.4gcapital.com/careers",
+    "https://musoni.co.ke/careers",
+    "https://www.mkopa.com/careers",
+    "https://www.watucredit.com/careers",
+    # Fintech / payments.
+    "https://www.pesapal.com/careers",
+    "https://cellulant.io/careers",
+    "https://www.flutterwave.com/careers",
+    "https://www.onafriq.com/careers",
+    # Insurance / pensions.
+    "https://www.jubileeinsurance.com/careers",
+    "https://www.cic.co.ke/careers",
+    "https://icealion.com/careers",
+    "https://www.apainsurance.org/careers",
+    # Recruitment agencies (conventional /careers paths; unreachable from
+    # the probing network — the careers fetcher health-tracks failures and
+    # rotates pages, and GitHub runners may reach them).
+    "https://www.summitrecruitment.com/careers",
+    "https://www.recoursfour.com/careers",
+    "https://flexi-personnel.com/careers",
+    "https://careerdirections.co.ke/careers",
+    "https://stratostaff.com/careers",
+    "https://reedsafrica.co.ke/careers",
+    # Probe-verified 2026-12-27 (HTTP 200): state corporations, county,
+    # universities, retail and manufacturing/logistics employers.
+    "https://www.kpa.co.ke/careers",
+    "https://www.ntsa.go.ke/careers",
+    "https://www.iebc.or.ke/careers",
+    "https://www.kephis.go.ke/careers",
+    "https://www.nssf.or.ke/careers",
+    "https://www.sha.go.ke/vacancies",
+    "https://krc.co.ke/careers",
+    "https://nairobi.go.ke/vacancies",
+    "https://www.ku.ac.ke/careers",
+    "https://www.strathmore.edu/vacancies",
+    "https://www.daystar.ac.ke/vacancies",
+    "https://www.carrefourkenya.com/careers",
+    "https://www.bidcoafrica.com/careers",
+    "https://www.sameerafrica.com/careers",
+    "https://siginon.com/careers",
+    # Hosts live but bot-walled (403) from the probing network — kept and
+    # health-tracked; other networks (cloud runners) may reach them.
+    "https://www.kplc.co.ke/careers",
+    "https://www.kaa.go.ke/careers",
+    "https://www.quickmart.co.ke/careers",
 ]
 
 
 def _migrate_career_pages(c):
     try:
         marker = c.execute("SELECT v FROM settings WHERE k='career_pages_version'").fetchone()
-        if marker and str(marker[0]).strip() == "1":
+        try:
+            version = int(str(marker[0]).strip() or 0) if marker else 0
+        except Exception:
+            version = 0
+        if version >= 3:
             return
         r = c.execute("SELECT v FROM settings WHERE k='career_pages'").fetchone()
-        if not (r and str(r[0] or "").strip()):
-            c.execute("INSERT OR REPLACE INTO settings(k,v) VALUES('career_pages',?)",
-                      ("\n".join(DEFAULT_CAREER_PAGES),))
-        c.execute("INSERT OR REPLACE INTO settings(k,v) VALUES('career_pages_version','1')")
+        urls = [u.strip() for u in str(r[0] or "").splitlines() if u.strip()] if r else []
+        if not urls:
+            urls = list(DEFAULT_CAREER_PAGES)
+        else:
+            # v2/v3: append any new default watchlist pages (agencies, govt,
+            # banks, lenders, fintechs, insurers, state corporations,
+            # counties, universities, retail/manufacturing/logistics)
+            # without dropping or reordering the user's existing pages.
+            have = {u.rstrip("/").lower() for u in urls}
+            urls.extend(u for u in DEFAULT_CAREER_PAGES
+                        if u.rstrip("/").lower() not in have)
+        c.execute("INSERT OR REPLACE INTO settings(k,v) VALUES('career_pages',?)",
+                  ("\n".join(urls),))
+        c.execute("INSERT OR REPLACE INTO settings(k,v) VALUES('career_pages_version','3')")
     except Exception:
         pass
 
@@ -317,6 +407,14 @@ def _migrate_sources(c):
             for _k in ("serpapi_key", "adzuna_app_id", "adzuna_app_key"):
                 c.execute("DELETE FROM settings WHERE k=?", (_k,))
             version = 7
+        if version < 8 and any(x in cur for x in ("myjobmag", "brightermonday", "careerpoint")):
+            # Expanded Kenyan boards: vacancy.co.ke, work.ke, Jobooro,
+            # CareerJet KE, Indeed KE (public pages only; failures are
+            # health-tracked and backed off automatically).
+            for extra in ("vacancyco", "workke", "jobooro", "careerjet", "indeedke"):
+                if extra not in cur:
+                    cur.append(extra)
+            version = 8
         if version:
             c.execute("INSERT OR REPLACE INTO settings(k,v) VALUES('sources_version',?)", (str(version),))
         seen = []
@@ -348,7 +446,7 @@ def execute(sql, args=()):
 # settings -----------------------------------------------------------------
 DEFAULT_SETTINGS = {
     "agent_enabled": "false", "agent_interval": "300", "automation_mode": "hybrid",
-    "match_threshold": "55", "sources": "remotive,remoteok,arbeitnow,myjobmag,brightermonday,jobwebkenya,careerpoint,jobsinkenya,careers,corporate_staffing,ajiraplex,fuzu,linkedin,reliefweb,jobicy,himalayas,wwr",
+    "match_threshold": "55", "sources": "remotive,remoteok,arbeitnow,myjobmag,brightermonday,jobwebkenya,careerpoint,jobsinkenya,careers,corporate_staffing,ajiraplex,fuzu,linkedin,reliefweb,jobicy,himalayas,wwr,vacancyco,workke,jobooro,careerjet,indeedke",
     "career_pages": "\n".join(DEFAULT_CAREER_PAGES),
     # ReliefWeb jobs API: pre-approved appname (Settings -> Automation).
     # Blank = unapproved default; the fetcher parks the source quietly.
@@ -597,39 +695,43 @@ def _upsert_job_impl(job):
           description=CASE WHEN ? THEN ? ELSE description END,
           requirements=?,location=?,arrangement=?,salary=?,
           apply_email=CASE WHEN ?<>'' THEN ? ELSE apply_email END,
+          apply_url=CASE WHEN ?<>'' THEN ? ELSE apply_url END,
           closing_at=CASE WHEN ?<>'' THEN ? ELSE closing_at END,
           source=?,published_at=?,last_verified=?,last_seen_at=? WHERE id=?""",
           (job.get("title",""), job.get("company",""), _take_desc, _nd,
            job.get("requirements","")[:4000], job.get("location",""), job.get("arrangement",""),
            job.get("salary",""), job.get("apply_email",""), job.get("apply_email",""),
+           job.get("apply_url",""), job.get("apply_url",""),
            (job.get("closing_at","") or "")[:10], (job.get("closing_at","") or "")[:10],
            job.get("source",""), job.get("published_at",""), ts, ts, ex["id"]))
         return ex["id"], False
     # Cross-site duplicate check (same listing, different board/URL).
     # Light first pass (no descriptions); fetch text only for real candidates.
     nt = _title_tokens(job.get("title",""))
-    for old in rows("SELECT id,title,company,location,apply_email FROM jobs"):
+    for old in rows("SELECT id,title,company,location,apply_email,apply_url FROM jobs"):
         if not _company_compat(old.get("company",""), job.get("company","")): continue
         ot = _title_tokens(old.get("title",""))
         if ot != nt and _jaccard(ot, nt) < 0.85: continue
-        full = row("SELECT id,title,company,description,location,apply_email FROM jobs WHERE id=?", (old["id"],)) or old
+        full = row("SELECT id,title,company,description,location,apply_email,apply_url FROM jobs WHERE id=?", (old["id"],)) or old
         if _is_same_listing(full, job):
             patch_email = job.get("apply_email","") if not old.get("apply_email") else old.get("apply_email","")
+            patch_apply = job.get("apply_url","") or old.get("apply_url","")
             _nd = (job.get("description") or "")[:12000]
             _od = full.get("description") or ""
             _take_desc = bool(_nd) and (len(_nd) > len(_od) or _looks_polluted_desc(_od))
-            execute("""UPDATE jobs SET last_verified=?,apply_email=?,last_seen_at=?,
+            execute("""UPDATE jobs SET last_verified=?,apply_email=?,
+                       apply_url=CASE WHEN ?<>'' THEN ? ELSE apply_url END,last_seen_at=?,
                        description=CASE WHEN ? THEN ? ELSE description END WHERE id=?""",
-                    (ts, patch_email, ts, _take_desc, _nd, old["id"]))
+                    (ts, patch_email, patch_apply, patch_apply, ts, _take_desc, _nd, old["id"]))
             return old["id"], False
     jid = new_id()
     execute("""INSERT INTO jobs(id,title,company,description,requirements,location,arrangement,
-      salary,url,apply_email,source,published_at,closing_at,discovered_at,last_verified,dedupe_key,status,fingerprint,
+      salary,url,apply_email,apply_url,source,published_at,closing_at,discovered_at,last_verified,dedupe_key,status,fingerprint,
       pipeline_state,state_reason,state_at,next_check_at,last_seen_at)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'discovered',?,'active','',?,?,?)""",
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'discovered',?,'active','',?,?,?)""",
       (jid, job.get("title",""), job.get("company",""), (job.get("description","") or "")[:12000],
        job.get("requirements","")[:4000], job.get("location",""), job.get("arrangement",""),
-       job.get("salary",""), job.get("url",""), job.get("apply_email",""), job.get("source",""),
+       job.get("salary",""), job.get("url",""), job.get("apply_email",""), job.get("apply_url",""), job.get("source",""),
        job.get("published_at",""), (job.get("closing_at","") or "")[:10], ts, ts, key,
        job_fingerprint(job), ts, "", ts))
     return jid, True

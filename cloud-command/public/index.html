@@ -36,7 +36,11 @@
   .ov-sub{font-size:12.5px;color:var(--muted);margin-top:4px;word-break:break-word}
   .kv-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:10px}
   .kv{background:var(--card2);border:1px solid var(--line);border-radius:10px;padding:10px 12px;min-width:0}
-  .kv .k{font-size:12px;color:var(--muted)} .kv .v{font-size:14px;margin-top:3px;word-break:break-word}
+  .kv .k{font-size:12px;color:var(--muted)} .kv .v{font-size:14px;margin-top:3px;word-break:break-word;overflow-wrap:anywhere;min-width:0}
+  .kv.wide{grid-column:1/-1}
+  .chips{display:flex;flex-wrap:wrap;gap:5px;margin-top:2px;min-width:0}
+  .chip{display:inline-block;max-width:100%;overflow-wrap:anywhere;background:#081020;border:1px solid var(--line);
+    border-radius:99px;padding:2px 9px;font-size:12.5px;line-height:1.5}
   .dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px}
   .dot.good{background:var(--green)} .dot.bad{background:var(--red)} .dot.warn{background:var(--amber)}
   .mini-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px}
@@ -403,10 +407,12 @@ function renderHub(data){
 
   // Readiness & profile
   const kv = [];
-  const addKV = (k, v, cls="") => kv.push(`<div class="kv"><div class="k">${esc(k)}</div><div class="v ${cls}">${v}</div></div>`);
+  const addKV = (k, v, cls="") => kv.push(`<div class="kv ${cls}"><div class="k">${esc(k)}</div><div class="v">${v}</div></div>`);
+  const chips = v => { const parts = String(v || "").split(/[,;\n]+/).map(s => s.trim()).filter(Boolean);
+    return parts.length ? `<div class="chips">${parts.map(p => `<span class="chip">${esc(p)}</span>`).join("")}</div>` : "—"; };
   const dot = ok => `<span class="dot ${ok ? "good" : "bad"}"></span>`;
   addKV("Candidate", esc(prof.full_name || "—") + (prof.email ? `<div class="hint">${esc(prof.email)}</div>` : ""));
-  addKV("Target roles", esc(prof.target_titles || "—"));
+  addKV("Target roles", chips(prof.target_titles), "wide");
   addKV("Apply scope", esc(prof.apply_scope || "—")
     + (prof.restrict_city || prof.restrict_country ? ` <span class="hint">· ${esc([prof.restrict_city, prof.restrict_country].filter(Boolean).join(" / "))}</span>` : "")
     + (prof.locations_pref ? ` <span class="hint">· ${esc(prof.locations_pref)}</span>` : ""));
@@ -415,7 +421,7 @@ function renderHub(data){
   addKV("AI ready", `${dot(!!ready.ai_ready)} ${ready.ai_ready ? "Yes" : "No (deterministic templates)"}`);
   addKV("Report email", esc(ready.report_email || "Not configured"));
   addKV("Daily report", `${ready.cloud_report_enabled ? "Enabled" : "Disabled"} · ${esc(ready.daily_report_time || "—")}${ready.last_report_date ? `<div class="hint">Last emailed date: ${esc(ready.last_report_date)}</div>` : ""}`);
-  addKV("Sources", esc(ready.sources || "—"));
+  addKV("Sources", chips(ready.sources), "wide");
   addKV("CV attachment", `${dot(!!stats.cv_attached)} ${stats.cv_attached ? esc((stats.cv_files || []).join(", ")) : "Not attached"}${stats.cv_in_vault ? "" : '<div class="hint">No CV document in vault</div>'}`);
   addKV("Automation mode", esc(ready.automation_mode || "—"));
   $("#readiness").innerHTML = kv.join("");

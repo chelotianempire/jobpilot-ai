@@ -10,7 +10,8 @@ _PREPARE_LOCK = threading.RLock()  # serialize draft creation (idempotency under
 _SEND_LOCK = threading.RLock()     # serialize duplicate check + SMTP send + Submitted update
 _DETAIL_SEM = threading.BoundedSemaphore(8)  # global cap on detail-page fetches across sources
 _LOCAL_BOARDS = {"myjobmag", "brightermonday", "jobwebkenya", "careerpoint", "jobsinkenya",
-                 "careers", "corporate_staffing", "ajiraplex"}
+                 "careers", "corporate_staffing", "ajiraplex", "fuzu", "vacancyco",
+                 "workke", "jobooro", "careerjet", "indeedke"}
 _DETAIL_CACHE_TTL = timedelta(hours=24)
 # Page-chrome signatures from older full-page detail enrichment; fresh clean
 # descriptions may replace these even when shorter.
@@ -101,10 +102,30 @@ def _parse_utc(value):
         return None
 
 
+def _published_rank(job):
+    """Recency bucket for enrichment ordering: 0 = posted within 24h,
+    1 = within 7 days, 2 = within 30 days, 3 = older, 4 = unknown date.
+    Freshest relevant listings are detail-enriched first within the
+    shared budget."""
+    _dt = _parse_utc(job.get("published_at") or "")
+    if _dt is None:
+        return 4
+    _age = (datetime.now(timezone.utc) - _dt).total_seconds()
+    if _age <= 86400:
+        return 0
+    if _age <= 7 * 86400:
+        return 1
+    if _age <= 30 * 86400:
+        return 2
+    return 3
+
+
 # Two-lane cadence: email-rich fast-lane boards run EVERY scan (new ads
 # roll off their latest-N windows quickly); slow-lane sources run every
 # second due scan so the shared detail-enrichment budget stays focused.
-_FAST_SOURCES = {"careerpoint", "corporate_staffing", "jobsinkenya", "myjobmag", "brightermonday"}
+_FAST_SOURCES = {"careerpoint", "corporate_staffing", "jobsinkenya", "myjobmag",
+                 "brightermonday", "vacancyco", "workke", "jobooro", "careerjet",
+                 "indeedke", "careers"}
 _SLOW_SOURCES = {"remotive", "remoteok", "arbeitnow", "linkedin", "reliefweb",
                  "jobicy", "himalayas", "wwr"}
 
@@ -373,6 +394,8 @@ class Agent:
                 "handoffs": 0, "duplicates_skipped": 0, "in_bucket": 0, "sending_now": 0,
                 "cloud_skipped_no_email": 0, "cloud_skipped_below": 0, "cloud_skipped_expired": 0,
                 "cloud_skipped_requirements": 0, "stale_skipped": 0, "search_skipped": 0,
+                "fresh_24h": 0, "fresh_7d": 0, "fresh_30d": 0, "fresh_undated": 0,
+                "career_page_failures": 0,
                  "fresh_skipped_seen": 0, "fresh_skipped_no_email": 0, "fresh_skipped_applied": 0,
                  "fresh_skipped_closed": 0, "fresh_skipped_expired": 0, "source_deferred": 0,
                  "ai_review_skipped": 0, "handoffs_closed": 0,
@@ -1266,10 +1289,23 @@ class Agent:
                     for j in batch:
                         if not discovery._job_is_fresh(j, 30):
                             self._pipe_inc("stale_skipped")
-                        elif not discovery.job_matches_search(profile, j):
+                        elif not discovery.job_matches_search(profile, j, source=_key):
                             self._pipe_inc("search_skipped")
                         else:
                             _fresh.append(j)
+                            # Recency buckets (24h / 7d / 30d) for reporting;
+                            # undated or open-deadline older postings land in
+                            # fresh_undated (rank 3/4).
+                            _rk = _published_rank(j)
+                            self._pipe_inc({0: "fresh_24h", 1: "fresh_7d",
+                                            2: "fresh_30d"}.get(_rk, "fresh_undated"))
+                    if _key == "careers":
+                        try:
+                            _cf = discovery._hunt_state_get("career_page_failures", {}) or {}
+                            if _cf:
+                                self._pipe_inc("career_page_failures", len(_cf))
+                        except Exception:
+                            pass
                     # Fresh-only gate: already-applied/expired/closed listings
                     # and listings inside a no-email/seen cooldown never reach
                     # enrichment or rescoring again this scan.
@@ -1288,6 +1324,10 @@ class Agent:
                         else:
                             _fresh2.append(j)
                     batch = _fresh2
+                    # Freshest first: ≤24h, then ≤7d, then ≤30d, then older/
+                    # undated (stable — fetcher order breaks ties). Conversion
+                    # workers drain the queue in this order.
+                    batch.sort(key=_published_rank)
                     _fetched = len(batch)
                     _enriched_idx = set()
                     if _cloud_mode() and batch:
@@ -1317,14 +1357,15 @@ class Agent:
                             _need = []  # scan-wide enrichment budget spent
                         if _need:
                             _need.sort(key=lambda i: (-discovery.hunt_relevance(profile, batch[i]),
-                                                      -(1 if batch[i].get("published_at") else 0)))
+                                                      _published_rank(batch[i])))
                             # No top-N cap: the shared deadline bounds the work.
                             def _one(idx):
                                 j = batch[idx]
                                 return idx, _detail_enrich({"id": "", "url": j.get("url", ""),
                                                             "source": j.get("source", ""),
                                                             "description": j.get("description", ""),
-                                                            "apply_email": j.get("apply_email", "")})
+                                                            "apply_email": j.get("apply_email", ""),
+                                                            "apply_url": j.get("apply_url", "")})
                             _pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="detail")
                             try:
                                 _futs = {_pool.submit(_one, i): i for i in _need}
@@ -1332,7 +1373,7 @@ class Agent:
                                     _budget = max(30, min(600, int(_enrich_remain)))
                                     for _fut in as_completed(_futs, timeout=_budget):
                                         try:
-                                            idx, (_em2, _cl, _q, _txt, _fetched_d) = _fut.result()
+                                            idx, (_em2, _cl, _q, _txt, _fetched_d, _au2) = _fut.result()
                                         except Exception:
                                             continue
                                         if idx < 0 or idx >= len(batch):
@@ -1345,6 +1386,8 @@ class Agent:
                                         _em2 = _usable_board_email((_em2 or "").strip())
                                         if _em2:
                                             batch[idx]["apply_email"] = _em2
+                                        if _au2:
+                                            batch[idx]["apply_url"] = _au2
                                         if _txt and len(_txt) > len(batch[idx].get("description") or ""):
                                             batch[idx]["description"] = _txt[:12000]
                                         if _cl:
@@ -1368,7 +1411,7 @@ class Agent:
                                     try:
                                         for _fut in as_completed(_futs2, timeout=max(30, min(600, int(_remain2)))):
                                             try:
-                                                idx, (_em2, _cl, _q, _txt, _fetched_d) = _fut.result()
+                                                idx, (_em2, _cl, _q, _txt, _fetched_d, _au2) = _fut.result()
                                             except Exception:
                                                 continue
                                             if idx < 0 or idx >= len(batch):
@@ -1378,6 +1421,8 @@ class Agent:
                                             _em2 = _usable_board_email((_em2 or "").strip())
                                             if _em2:
                                                 batch[idx]["apply_email"] = _em2
+                                            if _au2:
+                                                batch[idx]["apply_url"] = _au2
                                             if _txt and len(_txt) > len(batch[idx].get("description") or ""):
                                                 batch[idx]["description"] = _txt[:12000]
                                             if _cl:
@@ -1522,6 +1567,9 @@ class Agent:
                                                        "fresh_skipped_applied","fresh_skipped_closed",
                                                        "fresh_skipped_expired")) else "")
                        + (f"; {snap.get('source_deferred',0)} low-yield source(s) deferred" if snap.get("source_deferred") else "")
+                       + (f"; fresh buckets: {snap.get('fresh_24h',0)} ≤24h, {snap.get('fresh_7d',0)} ≤7d, {snap.get('fresh_30d',0)} ≤30d, {snap.get('fresh_undated',0)} undated/open-deadline"
+                          if any(snap.get(k) for k in ("fresh_24h", "fresh_7d", "fresh_30d", "fresh_undated")) else "")
+                       + (f"; {snap.get('career_page_failures',0)} career page(s) failed to load (tracked in source health)" if snap.get("career_page_failures") else "")
                        + (f"; AI review blocked {snap.get('ai_review_skipped',0)}" if snap.get("ai_review_skipped") else "")
                       + (f"; cloud email-only: skipped {snap.get('cloud_skipped_no_email', 0)} no-email, {snap.get('cloud_skipped_below', 0)} below-threshold, {snap.get('cloud_skipped_expired', 0)} expired, {snap.get('cloud_skipped_requirements', 0)} unmet-requirements" if _cloud_mode() else "")
                       + (f"; corrected resends: {_rs.get('resent', 0)} sent, {_rs.get('failed', 0)} failed, {_rs.get('blocked', 0)} blocked" if _rs and (_rs.get('resent') or _rs.get('failed') or _rs.get('blocked')) else "")
@@ -1585,7 +1633,7 @@ class Agent:
                     and _is_generic_title(job.get("title") or "") \
                     and not (job.get("enriched_at") or ""):
                 try:
-                    _em0, _cl0, _q0, _txt2, _f0 = _detail_enrich(job, force=False)
+                    _em0, _cl0, _q0, _txt2, _f0, _au0 = _detail_enrich(job, force=False)
                 except Exception:
                     _txt2 = ""
                 if _txt2:
@@ -2327,7 +2375,7 @@ def _apply_section_email(text):
             start = i + len(marker)
     return ""
 
-_DETAIL_CACHE_V = 2  # bump invalidates caches built with older extraction
+_DETAIL_CACHE_V = 3  # bump invalidates caches built with older extraction (v3 adds apply_url)
 
 def _detail_cache_get(url):
     if not url: return None
@@ -2347,14 +2395,16 @@ def _detail_cache_get(url):
         return None
     return r
 
-def _detail_cache_put(url, email, closing, quote):
+def _detail_cache_put(url, email, closing, quote, apply_url=""):
     if not url: return
     try:
-        db.execute("""INSERT INTO detail_cache(url,apply_email,closing_at,quote,fetched_at,v)
-                      VALUES(?,?,?,?,?,?) ON CONFLICT(url) DO UPDATE SET
+        db.execute("""INSERT INTO detail_cache(url,apply_email,closing_at,quote,fetched_at,apply_url,v)
+                      VALUES(?,?,?,?,?,?,?) ON CONFLICT(url) DO UPDATE SET
                       apply_email=excluded.apply_email, closing_at=excluded.closing_at,
-                      quote=excluded.quote, fetched_at=excluded.fetched_at, v=excluded.v""",
-                   (url, email or "", closing or "", quote or "", db.now_iso(), _DETAIL_CACHE_V))
+                      quote=excluded.quote, fetched_at=excluded.fetched_at,
+                      apply_url=excluded.apply_url, v=excluded.v""",
+                   (url, email or "", closing or "", quote or "", db.now_iso(),
+                    apply_url or "", _DETAIL_CACHE_V))
     except Exception:
         pass
 
@@ -2512,68 +2562,75 @@ def _retitle_generic_job(job, profile, text=None):
 
 
 def _detail_enrich(job, force=False):
-    """Fetch/read the posting detail once for application email, deadline,
-    quoted subject and fuller description. Returns (email, closing, quote,
-    text, fetched). Results are cached on the job row (enriched_at) and, for
-    not-yet-saved cloud listings, in detail_cache for 24h. An already-stored
-    valid employer email is never erased when the detail page omits it."""
+    """Fetch/read the posting detail once for application email, actual
+    application URL, deadline, quoted subject and fuller description.
+    Returns (email, closing, quote, text, fetched, apply_url) — fetched=True
+    only when the detail page was actually retrieved this call. Results are
+    cached on the job row (enriched_at) and, for not-yet-saved cloud
+    listings, in detail_cache for 24h. An already-stored valid employer
+    email/apply_url is never erased when the detail page omits it."""
     url = (job.get("url") or "").strip()
     desc = job.get("description") or ""
     jid = job.get("id") or ""
     stored_email = _usable_board_email((job.get("apply_email") or "").strip())
+    stored_url = (job.get("apply_url") or "").strip()
     cached = None
     if jid:
         try:
-            cached = db.row("SELECT enriched_at, description, apply_email, closing_at FROM jobs WHERE id=?", (jid,))
+            cached = db.row("SELECT enriched_at, description, apply_email, closing_at, apply_url FROM jobs WHERE id=?", (jid,))
         except Exception:
             cached = None
         if cached and not stored_email:
             stored_email = _usable_board_email((cached.get("apply_email") or "").strip())
+        if cached and not stored_url:
+            stored_url = (cached.get("apply_url") or "").strip()
         if cached and cached.get("enriched_at") and not force:
             d = cached.get("description") or desc
             em = (stored_email or _apply_section_email(d) or
                   _usable_board_email(discovery.find_apply_email(d)))
-            return em, (cached.get("closing_at") or "")[:10], discovery.find_subject_quote(d), d, False
+            return em, (cached.get("closing_at") or "")[:10], discovery.find_subject_quote(d), d, False, stored_url
     stored_closing = ((cached or {}).get("closing_at") or job.get("closing_at") or "")[:10]
     if not url:
-        return stored_email, stored_closing, discovery.find_subject_quote(desc), desc, False
+        return stored_email, stored_closing, discovery.find_subject_quote(desc), desc, False, stored_url
     src = (job.get("source") or "").strip()
     if src == "Fuzu":
         # Fuzu cards are JSON-LD; extract_detail_text() only sees page chrome.
         _fz = discovery.fuzu_detail({**job, "apply_email": stored_email or ""})
         _fz_email = _usable_board_email((_fz.get("apply_email") or "").strip())
+        _fz_au = ((_fz.get("apply_url") or "").strip() or stored_url)
         _fz_desc = (_fz.get("description") or desc)[:12000]
         _fz_closing = (_fz.get("closing_at") or "")[:10] or stored_closing
         if jid:
             try:
                 db.execute("""UPDATE jobs SET
                   apply_email=CASE WHEN ?<>'' THEN ? ELSE apply_email END,
+                  apply_url=CASE WHEN ?<>'' THEN ? ELSE apply_url END,
                   closing_at=CASE WHEN ?<>'' THEN ? ELSE closing_at END,
                   description=CASE WHEN ?<>'' THEN ? ELSE description END,
                   enriched_at=?, last_verified=? WHERE id=?""",
-                  (_fz_email, _fz_email, _fz_closing, _fz_closing, _fz_desc, _fz_desc,
+                  (_fz_email, _fz_email, _fz_au, _fz_au, _fz_closing, _fz_closing, _fz_desc, _fz_desc,
                    db.now_iso(), db.now_iso(), jid))
             except Exception:
                 pass
         else:
-            _detail_cache_put(url, _fz_email, _fz_closing, discovery.find_subject_quote(_fz_desc))
+            _detail_cache_put(url, _fz_email, _fz_closing, discovery.find_subject_quote(_fz_desc), _fz_au)
         return (_fz_email or stored_email, _fz_closing,
-                discovery.find_subject_quote(_fz_desc), _fz_desc, True)
+                discovery.find_subject_quote(_fz_desc), _fz_desc, True, _fz_au)
     if src in ("Remotive", "RemoteOK", "Arbeitnow", "CareerPoint Kenya"):
         # Public API/feed sources already deliver the full posting body; a
         # detail-page fetch would only add page chrome and false emails.
         return (stored_email, discovery.find_deadline(desc) or stored_closing,
-                discovery.find_subject_quote(desc), desc, False)
+                discovery.find_subject_quote(desc), desc, False, stored_url)
     if not jid and not force:
         c = _detail_cache_get(url)
         if c is not None:
             em = _usable_board_email(c.get("apply_email") or "") or stored_email
-            return em, (c.get("closing_at") or "")[:10], c.get("quote") or "", "", False
+            return em, (c.get("closing_at") or "")[:10], c.get("quote") or "", "", False, (c.get("apply_url") or stored_url)
     try:
         with _DETAIL_SEM:
             raw = discovery._fetch_html_browser(url, timeout=15)
     except Exception:
-        return stored_email, stored_closing, discovery.find_subject_quote(desc), desc, False
+        return stored_email, stored_closing, discovery.find_subject_quote(desc), desc, False, stored_url
     text = discovery.extract_detail_text(raw, src, url)
     full_text = discovery.strip_html(raw) if text != discovery.strip_html(raw) else text
     email = _usable_board_email(_apply_section_email(text) or discovery.find_apply_email(text))
@@ -2585,6 +2642,7 @@ def _detail_enrich(job, force=False):
     email = email or stored_email
     closing = discovery.find_deadline(text) or discovery.find_deadline(full_text) or stored_closing
     quote = discovery.find_subject_quote(text) or discovery.find_subject_quote(full_text)
+    apply_url = discovery.find_apply_url(raw, url) or stored_url
     fuller = text[:12000]
     if jid:
         _polluted = any(m in (desc or "").lower() for m in _JUNK_DESC_MARKERS)
@@ -2592,28 +2650,29 @@ def _detail_enrich(job, force=False):
         try:
             db.execute("""UPDATE jobs SET
                 apply_email = CASE WHEN ? <> '' THEN ? ELSE apply_email END,
+                apply_url = CASE WHEN ? <> '' THEN ? ELSE apply_url END,
                 closing_at = CASE WHEN ? <> '' THEN ? ELSE closing_at END,
                 description = CASE WHEN ? THEN ? ELSE description END,
                 enriched_at = ?, last_verified = ?
                 WHERE id = ?""",
-                (email, email, closing, closing, _set_desc, fuller, db.now_iso(), db.now_iso(), jid))
+                (email, email, apply_url, apply_url, closing, closing, _set_desc, fuller, db.now_iso(), db.now_iso(), jid))
         except Exception:
             pass
     else:
-        _detail_cache_put(url, email, closing, quote)
-    return email, closing, quote, fuller, True
+        _detail_cache_put(url, email, closing, quote, apply_url)
+    return email, closing, quote, fuller, True, apply_url
 
 def _enrich_job_listing_ex(job, force=False):
     """(email, closing, quote, fetched): fetched=True only when the detail
     page was actually retrieved this call. Callers must not apply no-email
     cooldowns on fetched=False caused by a network failure — the next scan
     should simply retry (self-healing after wifi/internet disruptions)."""
-    _em, _cl, _q, _txt, _fetched = _detail_enrich(job, force=force)
+    _em, _cl, _q, _txt, _fetched, _au = _detail_enrich(job, force=force)
     return _em, _cl, _q, _fetched
 
 def _enrich_job_listing(job, force=False):
     """Backwards-compatible wrapper: (email, closing, quote)."""
-    email, closing, quote, _txt, _fetched = _detail_enrich(job, force=force)
+    email, closing, quote, _txt, _fetched, _au = _detail_enrich(job, force=force)
     return email, closing, quote
 
 def _prepare_application_impl(job_id, profile, auto_approve=False):

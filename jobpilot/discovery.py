@@ -53,7 +53,9 @@ BOARD_EMAIL_DOMAINS = ("myjobmag.co.ke", "myjobmag.com", "brightermonday.co.ke",
                        "jobwebkenya.com", "careerpointkenya.co.ke", "jobsinkenya.co.ke",
                        "kenyanjobs.blogspot.com", "fuzu.com", "corporatestaffing.co.ke",
                        "ajiraplex.com", "jobopenings.co.ke", "cazini.co.ke",
-                       "onlinejobs.christech.co.ke", "christech.co.ke", "linkedin.com")
+                       "onlinejobs.christech.co.ke", "christech.co.ke", "linkedin.com",
+                       "vacancy.co.ke", "work.ke", "jobooro.com", "careerjet.co.ke",
+                       "careerjet.com", "indeed.com")
 _BAD_EMAIL_LOCAL = ("noreply", "no-reply", "no_reply", "donotreply", "do-not-reply",
                     "do_not_reply", "mailer-daemon", "postmaster", "privacy", "dpo",
                     "dataprotection", "data-protection", "abuse", "example",
@@ -868,7 +870,57 @@ def search_target(profile=None):
     return {"mode": mode, "city": city, "city_slug": _slug_term(city), "country": country}
 
 
-def job_matches_search(profile, job):
+# Kenyan monitors: listings positively based outside Kenya (another country/
+# city, or worldwide-remote wording with no Kenyan place evidence) are
+# excluded even in All scope — Kenyan boards/searches with l=Kenya readily
+# surface international-remote jobs that merely accept Kenyan applicants.
+KENYAN_SOURCE_KEYS = {"myjobmag", "brightermonday", "jobwebkenya", "careerpoint",
+                      "jobsinkenya", "corporate_staffing", "ajiraplex", "fuzu",
+                      "vacancyco", "workke", "jobooro", "careerjet", "indeedke",
+                      "careers"}
+
+
+def _kenya_evidence(job):
+    """True when the listing's own place text names Kenya or a Kenyan town
+    (location/arrangement/title, or an explicit Location line in the body)."""
+    primary = " ".join([(job.get("location") or ""), (job.get("arrangement") or ""),
+                        (job.get("title") or "")]).lower()
+    if re.search(r"\bkenya\b", primary):
+        return True
+    for town in _KENYA_TOWNS:
+        if re.search(r"\b" + re.escape(town) + r"\b", primary):
+            return True
+    desc = (job.get("description") or "")[:2500].lower()
+    for m in re.finditer(r"(?:job\s+)?(?:location|duty\s+station)\s*[:\-]\s*([^\n;|]{1,80})", desc):
+        loc = m.group(1)
+        if re.search(r"\bkenya\b", loc) or any(
+                re.search(r"\b" + re.escape(t) + r"\b", loc) for t in _KENYA_TOWNS):
+            return True
+    return False
+
+
+def based_outside_kenya(job, profile=None):
+    """Positive evidence the job is based outside Kenya (home country =
+    Kenya only): classified international/worldwide with no Kenyan place
+    evidence. Unknown/unplaced listings are kept — nothing to exclude on."""
+    if not isinstance(job, dict):
+        return False
+    p = profile if isinstance(profile, dict) else current_profile()
+    try:
+        from .matching import classify_scope, _home_country_key
+        if (_home_country_key(p) or "") != "kenya":
+            return False
+    except Exception:
+        return False
+    if _kenya_evidence(job):
+        return False
+    try:
+        return classify_scope(job, p) in ("international", "worldwide")
+    except Exception:
+        return False
+
+
+def job_matches_search(profile, job, source=""):
     """Batch-stage search targeting for Local / International mode + city.
 
     Local + city: keep only listings that mention the selected city (title,
@@ -876,13 +928,17 @@ def job_matches_search(profile, job):
     Local without city: drop clearly international listings.
     International + city: keep non-home listings mentioning that city.
     International without city: drop home-country listings.
-    Other scopes (all/restricted) keep everything for normal scoring."""
+    Other scopes (all/restricted) keep everything for normal scoring, except
+    Kenyan sources (source in KENYAN_SOURCE_KEYS): positively outside-Kenya
+    listings are dropped there too."""
     if not isinstance(job, dict):
         return False
     p = profile if isinstance(profile, dict) else current_profile()
     t = search_target(p)
     mode = t["mode"]
     if mode not in ("local", "international"):
+        if (source or "").strip().lower() in KENYAN_SOURCE_KEYS:
+            return not based_outside_kenya(job, p)
         return True
     try:
         from .matching import classify_scope, _city_matches_job, _place_tokens
@@ -890,6 +946,8 @@ def job_matches_search(profile, job):
         return True
     city_toks = _place_tokens(t["city"])
     if mode == "local":
+        if based_outside_kenya(job, p):
+            return False
         if city_toks:
             return _city_matches_job(job, city_toks)
         try:
@@ -1890,8 +1948,10 @@ def parse_career_page(html_text, page_url):
         seen.add(url)
         ctx = strip_html(html_text[max(0, m.start() - 500):m.start() + 900])
         lm = re.search(r"[Ll]ocation\s*[:\-]\s*([A-Z][A-Za-z]+(?:\s+[A-Z][A-Za-z]+){0,2}(?:\s*,\s*[A-Z][A-Za-z]+){0,2})", ctx)
+        _host = (urllib.parse.urlparse(page_url).hostname or "").lower()
+        _loc = lm.group(1).strip() if lm else ("Kenya" if _host.endswith(".ke") else "")
         out.append({"title": title, "company": company, "description": ctx[:1200], "requirements": "",
-                    "location": lm.group(1).strip() if lm else "", "arrangement": "", "salary": "",
+                    "location": _loc, "arrangement": "", "salary": "",
                     "url": url, "apply_email": find_apply_email(ctx), "source": "Company careers",
                     "published_at": ""})
         if len(out) >= 60:
@@ -2154,10 +2214,16 @@ def fetch_career_pages():
     except Exception:
         return []
     urls = [u.strip() for u in re.split(r"[\s,;]+", raw) if u.strip().lower().startswith("http")]
+    if len(urls) > 1:
+        # Rotate the watchlist order each run so a slow/blocked page can
+        # never permanently starve the pages behind it (expanded list ~50).
+        _off = (_hunt_run_no("career-pages") * 7) % len(urls)
+        urls = urls[_off:] + urls[:_off]
     seen, last_err = {}, None
+    _page_failures = {}
     started = time.time()
-    for u in urls[:20]:  # bound requests per scan
-        if time.time() - started > 90:
+    for u in urls[:60]:  # bound requests per scan
+        if time.time() - started > 240:
             break
         try:
             ats, tok, extra = _ats_target(u)
@@ -2222,6 +2288,18 @@ def fetch_career_pages():
                     seen[j["url"]] = j
         except Exception as e:
             last_err = e
+            try:
+                _host = (urllib.parse.urlparse(u).hostname or u)
+            except Exception:
+                _host = u
+            _page_failures[_host] = f"{type(e).__name__}: {e}"[:160]
+    # Per-page failures are tracked (not just swallowed) so a scan can
+    # report which watchlist pages failed; the whole source only fails
+    # when nothing at all could be read.
+    try:
+        _hunt_state_set("career_page_failures", _page_failures)
+    except Exception:
+        pass
     if not seen and urls and last_err is not None:
         raise last_err
     return list(seen.values())
@@ -2304,6 +2382,8 @@ def fuzu_detail(job, timeout=15):
     loc = _jsonld_location(jp)
     if loc and not (job.get("location") or "").strip(): job["location"] = loc
     if jp.get("datePosted"): job["published_at"] = str(jp["datePosted"])[:10]
+    _au = find_apply_url(raw, url)
+    if _au: job["apply_url"] = _au
     return job
 
 
@@ -2620,6 +2700,241 @@ def fetch_wwr():
                            "WeWorkRemotely", default_location="Remote")
 
 
+# --- Expanded Kenyan boards (2026-12-27) ----------------------------------
+# vacancy.co.ke and work.ke are server-rendered listing pages. Jobooro,
+# CareerJet KE and Indeed KE are fetched as plain public pages with the
+# generic parser below — no CAPTCHA/login bypass of any kind; where a site
+# blocks the fetch it fails cleanly and the agent health-tracks/backoffs it.
+
+def _anchors(html_text):
+    out = []
+    for m in re.finditer(r'<a\s[^>]*href=["\']([^"\']+)["\'][^>]*>(.*?)</a>',
+                         html_text or "", re.S | re.I):
+        href = (m.group(1) or "").strip()
+        if not href or href.startswith(("#", "mailto:", "tel:", "javascript:")):
+            continue
+        txt = re.sub(r"\s+", " ", strip_html(m.group(2) or "")).strip()
+        out.append((href, txt))
+    return out
+
+
+def _board_location(raw_loc, default="Kenya"):
+    loc = re.sub(r"\s+", " ", (raw_loc or "")).strip(" ,")
+    if re.search(r"\bremote\b|worldwide|global|anywhere", loc, re.I):
+        return "Worldwide"
+    return loc or default
+
+
+def _split_board_title(text):
+    """'Title – Company, Location' / 'Title | Company' / 'Title at Company'
+    -> (title, company, location)."""
+    parts = [p.strip() for p in re.split(r"\s[\u2013\u2014]\s|\s\|\s", text or "") if p.strip()]
+    title, rest = "", ""
+    if len(parts) >= 2:
+        title, rest = parts[0], " ".join(parts[1:])
+    elif " at " in (text or ""):
+        title, rest = (text or "").rsplit(" at ", 1)
+    else:
+        title = (text or "").strip()
+    company, loc = "", ""
+    if rest.strip():
+        segs = [s.strip() for s in rest.split(",") if s.strip()]
+        if len(segs) >= 2:
+            company, loc = segs[0], ", ".join(segs[1:])
+        elif segs:
+            company = segs[0]
+    return title.strip(" .-"), company.strip(), _board_location(loc)
+
+
+def parse_vacancyco_page(html_text, base_url="https://vacancy.co.ke/"):
+    """vacancy.co.ke homepage cards: /jobs/<slug>-<hash> anchors whose text
+    is 'Title – Company, Location'."""
+    jobs, seen = [], set()
+    for href, txt in _anchors(html_text):
+        if "/jobs/" not in href or len(txt) < 8:
+            continue
+        url = urllib.parse.urljoin(base_url, href)
+        if url in seen:
+            continue
+        seen.add(url)
+        title, company, location = _split_board_title(txt)
+        if len(title) < 4:
+            continue
+        jobs.append({"title": title, "company": company, "description": "",
+                     "requirements": "", "location": location, "arrangement": "",
+                     "salary": "", "url": url, "apply_email": "", "apply_url": "",
+                     "source": "Vacancy.co.ke", "published_at": ""})
+        if len(jobs) >= 60:
+            break
+    return jobs
+
+
+def fetch_vacancyco():
+    return parse_vacancyco_page(_fetch_html_browser("https://vacancy.co.ke/", timeout=20))
+
+
+_WORKKE_PLACES = ["nairobi", "mombasa", "kisumu", "nakuru", "eldoret", "thika",
+                  "machakos", "kakamega", "meru", "nyeri", "kericho", "narok",
+                  "trans nzoia", "tatu city", "kenya", "various locations"]
+
+
+def parse_workke_page(html_text, base_url="https://work.ke/"):
+    """work.ke category pages: /jobs/<slug>-<company-slug>-<hash6> anchors
+    with text 'Company · Location Title Closes ...'."""
+    jobs, seen = [], set()
+    places = sorted(set(_WORKKE_PLACES + list(_KENYA_TOWNS)), key=len, reverse=True)
+    for href, txt in _anchors(html_text):
+        m = re.match(r"^/jobs/([a-z0-9-]+)$", urllib.parse.urlparse(href).path)
+        if not m or not re.search(r"-[0-9a-f]{6}$", m.group(1)):
+            continue
+        url = urllib.parse.urljoin(base_url, href)
+        if url in seen:
+            continue
+        seen.add(url)
+        company, sep, after = txt.partition("\u00b7")
+        after = (after if sep else txt).strip()
+        closing = find_deadline(txt)
+        after = re.sub(r"\s*(Closes|Closing|Deadline not (provided|stated)|Deadline:?)\b.*$",
+                       "", after, flags=re.I).strip()
+        location, title = "Kenya", after
+        after_l = after.lower()
+        for pl in places:
+            if after_l == pl or after_l.startswith(pl + " "):
+                location = pl.title()
+                title = after[len(pl):].strip(" -\u2013\u2014")
+                break
+        if after_l.startswith("home based"):
+            location = "Worldwide"
+        location = _board_location(location)
+        if len(title) < 4:
+            continue
+        jobs.append({"title": title[:140], "company": company.strip() or "Work.ke",
+                     "description": "", "requirements": "", "location": location,
+                     "arrangement": "", "salary": "", "url": url, "apply_email": "",
+                     "apply_url": "", "source": "Work.ke", "published_at": "",
+                     "closing_at": closing})
+        if len(jobs) >= 80:
+            break
+    return jobs
+
+
+def fetch_workke():
+    """work.ke category index -> entry-level/government/internships/
+    graduate-trainees plus any finance-titled category, parsed per page."""
+    seen, last_err = {}, None
+    cats = {"entry-level", "government", "internships", "graduate-trainees"}
+    try:
+        idx = _fetch_html_browser("https://work.ke/jobs", timeout=20)
+        for href, _t in _anchors(idx):
+            m = re.match(r"^/jobs/([a-z0-9-]+)$", urllib.parse.urlparse(href).path)
+            if m and not re.search(r"-[0-9a-f]{6}$", m.group(1)):
+                slug = m.group(1)
+                if any(k in slug for k in ("account", "financ", "bank", "treasur",
+                                           "payment", "credit", "audit", "tax",
+                                           "payroll", "loan", "lend")):
+                    cats.add(slug)
+    except Exception as e:
+        last_err = e
+    for slug in sorted(cats)[:6]:
+        try:
+            for j in parse_workke_page(
+                    _fetch_html_browser(f"https://work.ke/jobs/{slug}", timeout=20)):
+                if j.get("url"):
+                    seen[j["url"]] = j
+        except Exception as e:
+            last_err = e
+    if not seen and last_err is not None:
+        raise last_err
+    return list(seen.values())
+
+
+_GENERIC_BOARD_SKIP = {"find jobs", "post a job", "search jobs", "jobs", "job",
+                       "view all jobs", "sign in", "login", "register", "home"}
+
+
+def parse_generic_board_page(html_text, base_url, source_name, default_location="Kenya"):
+    """Plain-public-page listings (CareerJet KE / Indeed KE / Jobooro):
+    job-ish anchor hrefs with the posting title as link text."""
+    jobs, seen = [], set()
+    for href, txt in _anchors(html_text):
+        low_h, low_t = href.lower(), txt.lower()
+        if low_t in _GENERIC_BOARD_SKIP or len(txt) < 8:
+            continue
+        if any(x in low_h for x in ("post-a-job", "post-job", "login", "signin",
+                                    "signup", "register", "upload")):
+            continue
+        if not re.search(r"job|vacanc|opening|jk=|jobid|job_id",
+                         low_h + "?" + urllib.parse.urlparse(href).query.lower()):
+            continue
+        if re.search(r"/jobs/?$", urllib.parse.urlparse(href).path.lower()):
+            continue
+        url = urllib.parse.urljoin(base_url, href)
+        if url in seen:
+            continue
+        seen.add(url)
+        title, company = txt[:140], source_name
+        if " at " in txt:
+            t2, c2 = txt.rsplit(" at ", 1)
+            if len(t2.strip()) >= 4 and 0 < len(c2.strip()) <= 60:
+                title, company = t2.strip()[:140], c2.strip()
+        if re.search(r"\bremote\b|worldwide|global|anywhere", txt, re.I):
+            location = "Worldwide"
+        else:
+            location = default_location
+            for town in _KENYA_TOWNS:
+                if re.search(r"\b" + re.escape(town) + r"\b", low_t):
+                    location = town.title()
+                    break
+        jobs.append({"title": title, "company": company, "description": "",
+                     "requirements": "", "location": location, "arrangement": "",
+                     "salary": "", "url": url, "apply_email": "", "apply_url": "",
+                     "source": source_name, "published_at": ""})
+        if len(jobs) >= 60:
+            break
+    return jobs
+
+
+def fetch_jobooro():
+    return parse_generic_board_page(
+        _fetch_html_browser("https://www.jobooro.com/", timeout=20),
+        "https://www.jobooro.com/", "Jobooro")
+
+
+def fetch_careerjet():
+    term = (_rotate_persistent(hunt_terms(current_profile()), "careerjet", 1)
+            or ["accountant"])[0]
+    u = ("https://www.careerjet.co.ke/jobs?q="
+         + urllib.parse.quote(term.replace("-", " ")) + "&l=Kenya")
+    return parse_generic_board_page(_fetch_html_browser(u, timeout=20),
+                                    "https://www.careerjet.co.ke/", "CareerJet KE")
+
+
+def fetch_indeedke():
+    term = (_rotate_persistent(hunt_terms(current_profile()), "indeedke", 1)
+            or ["accountant"])[0]
+    u = ("https://ke.indeed.com/jobs?q="
+         + urllib.parse.quote(term.replace("-", " ")) + "&l=Kenya")
+    return parse_generic_board_page(_fetch_html_browser(u, timeout=20),
+                                    "https://ke.indeed.com/", "Indeed KE")
+
+
+def find_apply_url(html_text, base_url=""):
+    """Actual application URL from a detail page: an href signalling
+    application wins, else an 'Apply now'-style link text. '' when none."""
+    best = ""
+    for href, txt in _anchors(html_text):
+        hl, tl = href.lower(), txt.strip().lower()
+        url = urllib.parse.urljoin(base_url, href) if base_url else href
+        if not url.startswith("http"):
+            continue
+        if "apply" in hl or "application" in hl:
+            return url
+        if not best and ("apply now" in tl or tl in
+                         ("apply", "apply here", "apply online", "submit application")):
+            best = url
+    return best
+
+
 FETCHERS = {
     "remotive": fetch_remotive, "remoteok": fetch_remoteok, "arbeitnow": fetch_arbeitnow,
     "myjobmag": fetch_myjobmag, "brightermonday": fetch_brightermonday,
@@ -2628,6 +2943,8 @@ FETCHERS = {
     "corporate_staffing": fetch_corporate_staffing, "ajiraplex": fetch_ajiraplex,
     "fuzu": fetch_fuzu, "linkedin": fetch_linkedin, "reliefweb": fetch_reliefweb,
     "jobicy": fetch_jobicy, "himalayas": fetch_himalayas, "wwr": fetch_wwr,
+    "vacancyco": fetch_vacancyco, "workke": fetch_workke, "jobooro": fetch_jobooro,
+    "careerjet": fetch_careerjet, "indeedke": fetch_indeedke,
 }
 
 

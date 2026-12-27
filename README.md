@@ -43,13 +43,28 @@ python-docx if installed and degrades gracefully if not.
    local boards for your city/country, International uses global sources
    for the selected city while excluding your home country.
 3. **Find jobs** - the agent fetches live openings from Remotive, RemoteOK,
-   Arbeitnow and Kenyan boards (MyJobMag, BrighterMonday, JobWebKenya,
-   CareerPoint Kenya, Jobs in Kenya, Corporate Staffing, Ajiraplex) plus
-   direct company career pages (no API key), de-duplicates them and scores
+   Arbeitnow and the Kenyan boards (MyJobMag, BrighterMonday, JobWebKenya,
+   CareerPoint Kenya, Jobs in Kenya, Corporate Staffing, Ajiraplex, Fuzu,
+   Vacancy.co.ke, Work.ke, Jobooro, CareerJet KE, Indeed KE) plus your direct
+   employer career watchlist — seeded with Kenyan banks, microfinance/
+   lenders, fintechs/payments, insurers, recruitment agencies (Summit,
+   PeopleLink, Flexi Personnel, Workforce Africa, Brites, Reed's Africa…),
+   government and public institutions (PSC, KRA, CBK, Treasury, state
+   corporations, Nairobi County), universities, and retail/manufacturing/
+   logistics employers (no API key, no login/CAPTCHA bypass — blocked
+   sources fail cleanly, are health-tracked and backed off). Listings are
+   de-duplicated across boards (kept with both the original listing URL and
+   the actual application URL when the detail page shows one) and scored
    each one (skills 25 · experience 20 · education 15 · role 15 · location
    10 · salary 10 · other 5) with written reasons and hard-constraint checks.
-   Each run rotates profile-driven title searches and recent postings (last
-   14 days or open deadline). The first scan runs automatically on first launch.
+   Each run rotates profile-driven title searches (finance, accounting,
+   treasury, payments, credit, loans, banking, reconciliation) and recent
+   postings (last 30 days or open deadline), processed freshest-first —
+   the scan detail reports the ≤24h / ≤7d / ≤30d / undated buckets, and
+   career-watchlist pages that failed to load. Kenyan sources drop
+   vacancies positively based outside Kenya, including international-remote
+   jobs that merely accept Kenyan applicants. The first scan runs
+   automatically on first launch.
 4. **Start agent** (top bar) — from then on it scans in the background
    (default every 5 minutes). Strong eligible matches are auto-prepared in
    Hybrid mode; lower scores wait for your approval.
@@ -369,7 +384,7 @@ pyinstaller --onefile --windowed --name JobPilotAI --add-data "static;static" ma
 is the recommended path — same app, faster startup, no unpacking delay.)
 
 **Windows installer (Inno Setup):** `installer\JobPilotAI.iss` builds
-`release\JobPilotAI-v1.1.25-Setup.exe` (per-user install, Start Menu +
+`release\JobPilotAI-v1.1.26-Setup.exe` (per-user install, Start Menu +
 optional desktop shortcuts, brand icon from `installer\jobpilot.ico`):
 ```powershell
 & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\JobPilotAI.iss

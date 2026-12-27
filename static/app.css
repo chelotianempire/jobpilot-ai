@@ -167,6 +167,7 @@ tr:hover td{background:#101b31}
 .bar i{display:block;height:100%;background:linear-gradient(90deg,var(--accent2),var(--violet));border-radius:99px}
 pre.wrap{white-space:pre-wrap;background:#081020;border:1px solid var(--line);border-radius:12px;padding:14px;font-size:13px;line-height:1.55;max-height:360px;overflow:auto;font-family:inherit}
 .checkitem{display:flex;gap:10px;align-items:flex-start;padding:9px 0;border-bottom:1px solid #141f36;font-size:14px}
+.checkitem>span{min-width:0;overflow-wrap:anywhere;word-break:break-word}
 .checkitem:last-child{border:0}
 .checkitem .ok{color:var(--accent);font-weight:900}
 .muted{color:var(--muted);font-size:13px;line-height:1.55}

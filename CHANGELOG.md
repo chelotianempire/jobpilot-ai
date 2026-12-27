@@ -1,5 +1,38 @@
 # Changelog
 
+## v1.1.26 - Expanded Kenyan sources: 5 new boards, full employer watchlist, freshness buckets
+
+### Highlights
+- **New Kenyan boards** (`vacancyco`, `workke`, `jobooro`, `careerjet`,
+  `indeedke`): Vacancy.co.ke and Work.ke are live-verified parsers;
+  CareerJet KE / Indeed KE / Jobooro are fetched as plain public pages (no
+  CAPTCHA/login bypass — where a site blocks the fetch it fails cleanly,
+  is health-tracked and backed off automatically). All 13 Kenyan boards
+  are in the default source list and the fast lane.
+- **Employer watchlist completed** (migration v3 appends without touching
+  user edits): remaining banks (DTB, I&M, Family, National, SBM, Bank of
+  Africa), microfinance/lenders (KWFT, Faulu, 4G Capital, Musoni, Tala,
+  Branch, M-KOPA, Watu, Mogo), fintechs (Pesapal, Cellulant, Flutterwave,
+  Onafriq), insurers (Britam, Jubilee, CIC, ICEA Lion, APA, Madison,
+  Kenindia), all 9 recruitment agencies, government (PSC, NEAIMS, KRA,
+  CBK, Treasury, KPA, NTSA, IEBC, KEPHIS, NSSF, SHA, KRC, KPLC, KAA,
+  Nairobi County), universities (KU, Strathmore, Daystar) and
+  retail/manufacturing/logistics (Carrefour, QuickMart, Bidco, Sameer,
+  Siginon). The watchlist rotates each scan (60 pages / 240s cap) and
+  per-page failures are tracked in source health.
+- **Freshness prioritisation:** listings are processed freshest-first
+  (≤24h → ≤7d → ≤30d → undated/open-deadline); the scan detail reports the
+  buckets and any career pages that failed to load.
+- **Original + actual URLs:** `jobs.apply_url` stores the detail page's
+  real application link alongside the listing URL (also cached per detail
+  page); cross-site duplicates merge both.
+- **Kenya gate:** Kenyan sources drop vacancies positively based outside
+  Kenya — including international-remote jobs that merely accept Kenyan
+  applicants — in every scope except International.
+- **Cloud pages wrap long lists:** target roles and sources render as
+  contained wrapping chips (full-width cards) on the Cloud Command page,
+  and the app Cloud Hub gained a wrapping target-roles line.
+
 ## v1.1.25 - Hex-encoded bundles: push protection can no longer reject save-back
 
 ### Fixes

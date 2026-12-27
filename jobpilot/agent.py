@@ -1047,7 +1047,11 @@ class Agent:
                                               AND e.event='Discarded — not applicable')
                                 AND NOT EXISTS (SELECT 1 FROM applications s
                                                 WHERE s.job_id=j.id AND s.status='Submitted')
-                              ORDER BY a.updated_at ASC LIMIT ?""", (int(limit),))
+                                AND NOT EXISTS (SELECT 1 FROM app_events e2
+                                                WHERE e2.application_id=a.id
+                                                  AND e2.event='Eligibility recheck'
+                                                  AND e2.detail LIKE ?)
+                              ORDER BY a.updated_at ASC LIMIT ?""", ("%" + _fp + "%", int(limit)))
         except Exception:
             rows = []
         for _r in rows or []:

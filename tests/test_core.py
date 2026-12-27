@@ -1803,12 +1803,22 @@ try:
     assert db.row("SELECT status FROM applications WHERE id='rechecksen01'")["status"] == "Failed / expired"
     assert db.row("SELECT pipeline_state FROM jobs WHERE id=?", (_rc_jid3,))["pipeline_state"] == "active"
     _st2 = _agent_mod.AGENT.recheck_failed_applications(db.get_profile(), {"match_threshold": "55"})
-    assert _st2["resurrected"] == 0 and _st2["jobs_reset"] == 0 and _st2["already_rechecked"] >= 1, _st2
+    assert _st2["resurrected"] == 0 and _st2["jobs_reset"] == 0, _st2  # fp-excluded: no re-evaluation, no loop
     _aw_rc = _agent_mod.AGENT._approve_awaiting_drafts(db.get_profile(), {"match_threshold": "55"})
     assert _aw_rc["queued"] >= 1, _aw_rc
-    _ok_rc, _det_rc = _agent_mod.submit_application("recheckinv01")
-    assert _ok_rc and _det_rc == "sent", (_ok_rc, _det_rc)
-    assert _rc_sent and _rc_sent[-1]["subject"].startswith("Application for Investment Analyst"), _rc_sent
+    # The sweep enqueues to the live Email Agent loop (started by earlier
+    # scan tests), which may submit before a manual submit here — poll for
+    # Submitted first, otherwise submit through the normal guarded path.
+    import time as _time_rc
+    for _wait_rc in range(50):
+        if db.row("SELECT status FROM applications WHERE id='recheckinv01'")["status"] == "Submitted":
+            break
+        _time_rc.sleep(0.1)
+    if db.row("SELECT status FROM applications WHERE id='recheckinv01'")["status"] != "Submitted":
+        _ok_rc, _det_rc = _agent_mod.submit_application("recheckinv01")
+        assert _ok_rc and _det_rc == "sent", (_ok_rc, _det_rc)
+    assert db.row("SELECT status FROM applications WHERE id='recheckinv01'")["status"] == "Submitted"
+    assert any(a.get("subject", "").startswith("Application for Investment Analyst") for a in _rc_sent), _rc_sent
 finally:
     _agent_mod.mailer.smtp_missing, _agent_mod.mailer.send_email = _rc_sm, _rc_se
     if _rc_prev is None: _osmod.environ.pop("JOBPILOT_CLOUD", None)

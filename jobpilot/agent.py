@@ -346,6 +346,66 @@ def _ai_review_ok(settings, profile, job, res):
     return True, reason
 
 
+def _soft_gate_reasons(reasons):
+    """Gate reasons an AI judge may override: keyword-coverage percentage and
+    title wording. Senior scope, years and education are hard reasons and
+    can never be overridden."""
+    return [r for r in (reasons or [])
+            if str(r).startswith("skills coverage")
+            or str(r).startswith("title does not match")]
+
+
+def _ai_soft_gate_judge(settings, profile, job, res, reasons):
+    """AI judgment for soft-gate failures in cloud mode (nothing should sit
+    awaiting manual approval when a configured Matching Agent can judge it).
+    Returns (verdict, note): 'approve'/'exclude' at confidence >= 0.5, else
+    (None, note) — inconclusive or unavailable, so callers keep the safe
+    path (awaiting retry / reviewed cooldown). Cached 14d per profile like
+    the advisory review. Hard reasons are never sent to the judge."""
+    reasons = list(reasons or [])
+    if not reasons or len(_soft_gate_reasons(reasons)) != len(reasons):
+        return None, ""
+    if not llm.configured_for(settings, "matching"):
+        return None, ""
+    key = "ai-gate-judge:" + (db.dedupe_key(job) or str(job.get("id") or ""))
+    cached = discovery._hunt_state_get(key, {}) or {}
+    fp = _profile_fingerprint(profile)
+    decision = None
+    if isinstance(cached, dict) and cached.get("fingerprint") == fp:
+        checked = _parse_utc(cached.get("checked_at"))
+        if checked and (datetime.now(timezone.utc) - checked).total_seconds() < 14 * 86400:
+            decision = cached.get("decision")
+    if not decision:
+        try:
+            decision = llm.judge_gate_override(settings, profile, job, res, reasons)
+        except Exception:
+            decision = None
+        if decision:
+            # Cache only confident verdicts: a low-confidence/inconclusive
+            # judgment must retry next run, not stick for 14 days.
+            try:
+                _conf = float(decision.get("confidence") or 0)
+            except Exception:
+                _conf = 0.0
+            if _conf >= 0.5 and str(decision.get("verdict") or "").lower() in ("approve", "exclude", "eligible"):
+                discovery._hunt_state_set(key, {"fingerprint": fp,
+                                                "checked_at": db.now_iso(),
+                                                "decision": decision})
+    if not decision:
+        return None, "AI gate judge unavailable"
+    verdict = str(decision.get("verdict") or "").lower()
+    try:
+        conf = float(decision.get("confidence") or 0)
+    except Exception:
+        conf = 0.0
+    note = "AI gate judge: " + str(decision.get("reason") or "")[:240]
+    if verdict == "approve" and conf >= 0.5:
+        return "approve", note
+    if verdict == "exclude" and conf >= 0.5:
+        return "exclude", note
+    return None, note + " (inconclusive)"
+
+
 def _generate_smart(settings, profile, job, attachments, style="standard"):
     """Generation Agent: AI model when delegated+configured, local template otherwise."""
     if llm.configured_for(settings, "generation"):
@@ -704,7 +764,14 @@ class Agent:
                     blocked += 1; continue
                 _met, _why = _cloud_requirements_met(job, _res, profile)
                 if not _met:
-                    blocked += 1; continue
+                    _soft = _soft_gate_reasons(_why)
+                    _jv, _jnote = (None, "")
+                    if _soft and len(_soft) == len(_why):
+                        _jv, _jnote = _ai_soft_gate_judge(settings, profile, job, _res, _why)
+                    if _jv == "approve":
+                        _append_match_note(job["id"], _jnote + " — soft gate overridden for unattended send")
+                    else:
+                        blocked += 1; continue
             _att_bytes, att_names = _cv_attachments()
             gen = _generate_smart(settings, profile, job, att_names)
             gen, repairs, checks = repair_application_draft(gen, profile, job, email,
@@ -905,10 +972,11 @@ class Agent:
         positions are closed as applied. Drafts that are not applicable
         (gate/threshold/AI failures, unusable recipient, expired, or content
         still failing after repair+regeneration) are DISCARDed — closed with
-        EXCEPTION: skills-coverage-only failures stay awaiting for the user's
-        local approval (coverage denominators are keyword-based and must
-        never lose a role); jobs once closed for coverage alone are reopened
-        and rechecked above.
+        EXCEPTION: soft-only failures (skills coverage / title wording) go to
+        the AI gate judge — approve falls through to auto-send, exclude
+        discards on the AI's reason, unavailable/inconclusive stays awaiting
+        for the next run's retry; jobs once closed for soft reasons alone are
+        reopened once for that AI recheck.
         the reason recorded and the job marked closed — so the awaiting
         queue only holds actionable drafts. CV-only failures stay awaiting
         (fixable by uploading the CV). Nothing sends on checklist alone."""
@@ -917,20 +985,25 @@ class Agent:
             return stats
         threshold = int(settings.get("match_threshold") or profile.get("match_threshold") or 55)
         att_bytes, att_names = _cv_attachments()
-        # Recovery: jobs closed ONLY by the old skills-coverage discard get a
-        # second chance under the fixed denominator (alternate-track/email
-        # skills no longer count). Their drafts return to Awaiting approval
-        # so the loop below re-gates them this same run; anything still
-        # coverage-only is kept awaiting (never re-discarded) — see below.
+        # Recovery: jobs closed ONLY by soft gate reasons (skills coverage /
+        # title wording) get one AI-judge recheck — the fixed denominator
+        # excludes alternate-track/email skills, and the judge below decides
+        # approve/exclude. The NOT EXISTS guard on the reopen event stops a
+        # reopen->rediscard loop across runs. Drafts return to Awaiting
+        # approval so the loop below re-gates them this same run.
         try:
             _reopen = db.rows("""SELECT j.id AS job_id, a.id AS app_id FROM jobs j
                  JOIN applications a ON a.job_id=j.id
                  WHERE j.pipeline_state='closed'
-                   AND j.state_reason LIKE 'skills coverage%'
+                   AND (j.state_reason LIKE 'skills coverage%'
+                        OR j.state_reason LIKE 'title does not match%')
                    AND a.status='Failed / expired' AND a.method='email'
                    AND (COALESCE(j.closing_at,'')='' OR j.closing_at>=date('now'))
                    AND NOT EXISTS (SELECT 1 FROM applications s
                                     WHERE s.job_id=j.id AND s.status='Submitted')
+                   AND NOT EXISTS (SELECT 1 FROM app_events e
+                                    WHERE e.application_id=a.id
+                                      AND e.event='Reopened — AI gate recheck')
                  LIMIT 50""")
         except Exception:
             _reopen = []
@@ -939,11 +1012,11 @@ class Agent:
                        "WHERE id=? AND status='Failed / expired'",
                        (db.now_iso(), _rr["app_id"]))
             _mark_fresh_state(_rr["job_id"], "prepared",
-                              "reopened: skills-coverage recheck", 0)
-            db.add_event(_rr["app_id"], "Reopened — skills coverage recheck",
-                         "This draft was discarded only for skills coverage; the "
-                         "denominator now excludes alternate-track/email skills. "
-                         "Restored to awaiting approval for recheck — not sent yet.")
+                              "reopened: AI gate recheck", 0)
+            db.add_event(_rr["app_id"], "Reopened — AI gate recheck",
+                         "This draft was discarded only for soft gate reasons "
+                         "(skills coverage / title wording). Restored to awaiting "
+                         "approval for an AI gate-judge recheck — not sent yet.")
         rows = db.rows("SELECT id, job_id FROM applications WHERE status='Awaiting approval' "
                        "AND method='email' ORDER BY created_at ASC LIMIT ?", (int(limit),))
         for _r in rows:
@@ -1009,19 +1082,36 @@ class Agent:
                 continue
             _met, _reasons = _cloud_requirements_met(job, res, profile)
             if not _met:
-                if _reasons and all(r.startswith("skills coverage") for r in _reasons):
-                    # Coverage-only failure must never lose a role: the
-                    # denominator is keyword-based and can be inflated by
-                    # multi-track adverts or incidental mentions. Keep the
-                    # draft awaiting the user's local approval (the local
-                    # send path has no coverage gate) instead of discarding
-                    # and closing the job. Match note dedupes across runs.
+                # Soft-only failures (skills-coverage % / title wording) go to
+                # the AI gate judge instead of manual limbo: approve -> falls
+                # through to checklist/auto-send below; exclude -> discarded
+                # on the AI's stated reason; unavailable/inconclusive -> kept
+                # awaiting for the next run's retry (never discarded on a
+                # keyword denominator alone). Hard reasons always discard.
+                _soft = _soft_gate_reasons(_reasons)
+                _soft_only = bool(_soft) and len(_soft) == len(_reasons)
+                _jv, _jnote = (None, "")
+                if _soft_only:
+                    _jv, _jnote = _ai_soft_gate_judge(settings, profile, job, res, _reasons)
+                if _jv == "approve":
+                    _append_match_note(job["id"], _jnote + " — soft gate overridden for unattended send")
+                    db.add_event(app["id"], "AI gate judge approved",
+                                 _jnote + f" Deterministic soft reasons overridden: "
+                                 f"{'; '.join(_reasons[:2])}. Remaining hard checks "
+                                 f"(scope/years/education), AI review and the "
+                                 f"checklist still apply before sending.")
+                elif _jv == "exclude":
+                    _discard(f"AI gate judge excluded ({_jnote}); deterministic "
+                             f"reasons: {'; '.join(_reasons[:2])}")
+                    continue
+                elif _soft_only:
                     _append_match_note(job["id"], "Cloud gate: " + "; ".join(_reasons[:2])
-                                       + " — kept awaiting your approval (not discarded)")
+                                       + " — AI judge unavailable/inconclusive, kept awaiting retry (not discarded)")
                     stats["blocked"] += 1
                     continue
-                _discard("; ".join(_reasons[:3]) or "requirements gate not met")
-                continue
+                else:
+                    _discard("; ".join(_reasons[:3]) or "requirements gate not met")
+                    continue
             _ai_ok, _ai_note = _ai_review_ok(settings, profile, job, res)
             if not _ai_ok:
                 if _ai_note:
@@ -1773,9 +1863,22 @@ class Agent:
                 # roles are skipped before any email enrichment or sending.
                 _met, _reasons = _cloud_requirements_met(job, res, profile)
                 if not _met:
-                    self._pipe_inc("cloud_skipped_requirements")
-                    _mark_fresh_state(job_id, "reviewed", "; ".join(_reasons[:3]), 24)
-                    return res
+                    # Soft-only failures get the AI gate judge here too:
+                    # approve -> proceed to enrichment/send below; exclude or
+                    # unavailable -> reviewed cooldown and retry next scan
+                    # (never a manual-approval draft for a soft reason).
+                    _soft = _soft_gate_reasons(_reasons)
+                    _jv, _jnote = (None, "")
+                    if _soft and len(_soft) == len(_reasons):
+                        _jv, _jnote = _ai_soft_gate_judge(settings, profile, job, res, _reasons)
+                    if _jv == "approve":
+                        _append_match_note(job_id, _jnote + " — soft gate overridden for unattended send")
+                        db.log_activity("ai", "AI gate judge approved soft-gate job",
+                                        f"{job.get('title','')} at {job.get('company','')} — {_jnote}")
+                    else:
+                        self._pipe_inc("cloud_skipped_requirements")
+                        _mark_fresh_state(job_id, "reviewed", "; ".join(_reasons[:3]), 24)
+                        return res
                 # Email-only cloud pipeline: enrich the posting for an
                 # employer email first; no email -> skip entirely (no handoff).
                 # A board service address stored from the listing excerpt is

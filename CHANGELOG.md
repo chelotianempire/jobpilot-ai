@@ -9,10 +9,13 @@
   email addresses (`recruitment@…`), are excluded from the 60% coverage
   denominator. (NHC Maisha Management Trainee: a Finance applicant scored
   50% because the advert recruited for 8 departments.)
-- **Coverage-only failures are never discarded:** the cloud awaiting sweep
-  keeps such drafts awaiting the user's local approval instead of closing
-  the job; jobs previously closed for coverage alone are reopened and
-  rechecked on the next cloud run.
+- **Coverage-only failures are never discarded on keywords alone:** the
+  cloud sweep sends soft-only failures (skills coverage / title wording) to
+  a trained Matching-Agent judge — approve falls through to auto-send,
+  exclude discards on the AI's stated reason, unavailable/inconclusive
+  stays awaiting the next run's retry. Jobs previously closed for soft
+  reasons alone are reopened once for that AI recheck. Hard gate reasons
+  (senior scope, years, education) are never AI-overridable.
 - **dd-mm-yyyy deadlines recognised** (`on or before 30-12-2026`,
   `Submit by 5/1/2027`) with deadline-context guarding against bare dates.
 

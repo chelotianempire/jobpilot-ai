@@ -452,6 +452,74 @@ def review_match(settings, profile, job, result=None):
             "confidence": max(0.0, min(1.0, confidence))}
 
 
+GATE_JUDGE_SYSTEM = (
+    "You are JobPilot's cloud gate judge. A deterministic keyword gate blocked an "
+    "unattended application ONLY for soft reasons (a skills-coverage percentage "
+    "and/or title wording). Decide from the CONFIRMED profile facts and the posting "
+    "text whether this candidate can credibly do the duties of the track relevant "
+    "to their profile. Rules you must apply: (1) Multi-track adverts: judge ONLY "
+    "the track matching the candidate's target titles/skills (e.g. Accounts/"
+    "Finance); other departments' skills are irrelevant — never count them "
+    "against the candidate. (2) Generic or vague titles: judge the actual duties "
+    "and requirements in the description, not the title words. (3) Seniority is "
+    "evidenced scope (managing a team/department, direct reports, strategy "
+    "ownership), not title adjectives like Senior or Lead. (4) Never invent "
+    "skills, years or qualifications: if the relevant track's duties demonstrably "
+    "require a skill or credential absent from the confirmed facts, exclude. "
+    "(5) If the relevant duties are a different profession from the candidate's "
+    "targets, exclude. (6) Minor gaps a junior/graduate hire would routinely be "
+    "trained on do not block approval. Reply with ONLY a JSON object: "
+    '{"verdict":"approve|exclude","reason":"one short sentence naming the relevant '
+    'track and the decisive fact","confidence":0.0}. Approve only when the '
+    "relevant-track duties credibly match the confirmed facts; when genuinely "
+    "uncertain, exclude with low confidence.")
+
+
+def judge_gate_override(settings, profile, job, result=None, gate_reasons=()):
+    """AI judgment for soft-gate failures (skills coverage / title wording)
+    in cloud mode. Returns {verdict: approve|exclude, reason, confidence} or
+    None when no usable model is configured or the reply is unusable. The
+    caller still applies every hard check (senior scope, years, education),
+    duplicate guards and the send checklist."""
+    if not configured_for(settings, "matching"):
+        return None
+    facts = _facts(profile)
+    facts["target_titles"] = str(profile.get("target_titles") or "")[:600]
+    facts["max_years_experience_limit"] = str(profile.get("max_years_exp") or "")
+    facts["home_country"] = str(profile.get("home_country") or "")
+    facts = {k: v for k, v in facts.items() if str(v or "").strip()}
+    job_facts = {k: str((job or {}).get(k) or "")[:3500] for k in
+                 ("title", "company", "location", "description", "requirements", "closing_at")
+                 if str((job or {}).get(k) or "").strip()}
+    payload = json.dumps({"confirmed_profile_facts": facts, "job_facts": job_facts,
+                          "deterministic_gate_reasons": [str(r)[:200] for r in (gate_reasons or [])[:3]],
+                          "local_match": {"score": (result or {}).get("score"),
+                                          "band": (result or {}).get("band"),
+                                          "explanation": (result or {}).get("explanation", [])[:8],
+                                          "missing": (result or {}).get("missing", [])[:8]}},
+                         ensure_ascii=False)[:8000]
+    try:
+        text, _entry = chat_auto(settings, "matching", GATE_JUDGE_SYSTEM, payload,
+                                 max_tokens=180, timeout=30)
+    except Exception:
+        return None
+    obj = _parse_json_obj(text)
+    if not obj:
+        return None
+    verdict = str(obj.get("verdict") or "").strip().lower()
+    if verdict == "eligible":
+        verdict = "approve"
+    if verdict not in ("approve", "exclude"):
+        return None
+    try: confidence = float(obj.get("confidence", 0.5))
+    except Exception: confidence = 0.5
+    reason = str(obj.get("reason") or "").strip()[:300]
+    if not reason:
+        return None
+    return {"verdict": verdict, "reason": reason,
+            "confidence": max(0.0, min(1.0, confidence))}
+
+
 CATEGORIES = ("Acknowledgement","Interview","Assessment","Document request","Offer","Rejected","Other")
 INBOX_SYSTEM = 'Classify this employer email into exactly one of: ' + ", ".join(CATEGORIES) + ". Reply with only the category name."
 

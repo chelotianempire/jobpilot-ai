@@ -2815,5 +2815,46 @@ assert not any("skills coverage" in r for r in _nhc_reasons), _nhc_reasons
 assert _disc.find_deadline("email your CV on or before 30-12-2026") == "2026-12-30"
 assert _disc.find_deadline("Submit by 5/1/2027 please") == "2027-01-05"
 assert _disc.find_deadline("Invoice dated 15-01-2027 for services rendered.") == ""
+# AI gate judge: soft reasons only, confident verdicts cached, hard reasons
+# never reach the judge, unconfigured AI -> inconclusive (None).
+assert _agent_mod._soft_gate_reasons(["skills coverage 50% < 60%", "title does not match your target roles"]) \
+    == ["skills coverage 50% < 60%", "title does not match your target roles"]
+assert _agent_mod._soft_gate_reasons(["senior/management scope (x)", "skills coverage 50% < 60%"]) \
+    == ["skills coverage 50% < 60%"]
+_jkey = "ai-gate-judge:" + db.dedupe_key({"url": "https://probe.example/gate-judge-probe"})
+db.execute("DELETE FROM hunt_state WHERE k=?", (_jkey,))
+_jjob = {"url": "https://probe.example/gate-judge-probe", "title": "Management Trainee",
+         "company": "JudgeCo", "description": _nhc_text, "requirements": "",
+         "location": "Kenya, Nairobi", "apply_email": "hr@judge.co.ke",
+         "source": "ProbeJudge", "published_at": ""}
+_saved_cfg2, _saved_judge = _agent_mod.llm.configured_for, _agent_mod.llm.judge_gate_override
+try:
+    _agent_mod.llm.configured_for = lambda settings, agent: False
+    assert _agent_mod._ai_soft_gate_judge({}, _nhc_prof, _jjob, {"score": 62},
+                                          ["skills coverage 50% < 60%"])[0] is None
+    _agent_mod.llm.configured_for = lambda settings, agent: True
+    _agent_mod.llm.judge_gate_override = lambda settings, prof, job, result, reasons: {
+        "verdict": "approve", "reason": "Finance-track duties match treasury background",
+        "confidence": 0.9}
+    _jv, _jn = _agent_mod._ai_soft_gate_judge({}, _nhc_prof, _jjob, {"score": 62},
+                                              ["skills coverage 50% < 60%"])
+    assert _jv == "approve" and "Finance-track" in _jn, (_jv, _jn)
+    # Confident verdict is cached for the same profile + listing.
+    _agent_mod.llm.judge_gate_override = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("cached judge expected"))
+    assert _agent_mod._ai_soft_gate_judge({}, _nhc_prof, _jjob, {"score": 62},
+                                          ["skills coverage 50% < 60%"])[0] == "approve"
+    # Low confidence -> inconclusive, and NOT cached (retries next run).
+    db.execute("DELETE FROM hunt_state WHERE k=?", (_jkey,))
+    _agent_mod.llm.judge_gate_override = lambda settings, prof, job, result, reasons: {
+        "verdict": "approve", "reason": "maybe", "confidence": 0.2}
+    assert _agent_mod._ai_soft_gate_judge({}, _nhc_prof, _jjob, {"score": 62},
+                                          ["skills coverage 50% < 60%"])[0] is None
+    assert not db.row("SELECT v FROM hunt_state WHERE k=?", (_jkey,))
+    # Hard reasons never reach the judge.
+    _agent_mod.llm.judge_gate_override = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("judge must not be called"))
+    assert _agent_mod._ai_soft_gate_judge({}, _nhc_prof, _jjob, {"score": 62},
+                                          ["senior/management scope (leads a team)"])[0] is None
+finally:
+    _agent_mod.llm.configured_for, _agent_mod.llm.judge_gate_override = _saved_cfg2, _saved_judge
 
 print("ALL CORE TESTS PASSED")

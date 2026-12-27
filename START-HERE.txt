@@ -72,10 +72,13 @@ not repeated today.
 
 v1.1.27 fixes a lost-application bug: the cloud skills-coverage gate no
 longer counts skills from other departments in multi-department adverts
-(or words inside email addresses) against you, coverage-only failures are
-never discarded (they stay awaiting your approval), jobs previously
-closed for coverage alone are reopened and rechecked, and dd-mm-yyyy
-deadlines ("on or before 30-12-2026") are now recognised.
+(or words inside email addresses) against you; soft gate failures
+(coverage/title wording) are decided by the AI Matching Agent judge
+instead of waiting for manual approval (approve -> auto-send, exclude ->
+discarded with the AI's reason, AI unavailable -> retried next run), jobs
+previously closed for soft reasons alone are reopened for that AI
+recheck, and dd-mm-yyyy deadlines ("on or before 30-12-2026") are now
+recognised.
 
 v1.1.26 expands Kenyan coverage: Vacancy.co.ke, Work.ke, Jobooro,
 CareerJet KE and Indeed KE join the job boards; the employer watchlist now

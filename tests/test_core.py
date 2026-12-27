@@ -1234,12 +1234,27 @@ finally:
 assert _rep["sent"] is True and _sent_cap.get("recipient") == "me@probe.co.ke" and "JobPilot AI cloud-run report" in _rep["report"] and "scheduled cloud runs only" in _rep["report"], _rep.get("detail")
 assert Path(_rep["path"]).exists()
 
-# Cloud requirements gate: senior titles and under-covered skill sets never auto-send
+# Cloud requirements gate: evidenced senior/management scope and
+# under-covered skill sets never auto-send — but a senior-sounding title
+# alone never excludes: 'Senior Accountant' asking 3 years for
+# accountant-level duties is compatible and passes.
 _senior_job = {"title": "Senior Accountant", "company": "CloudSeniorCo", "description": _cloud_desc,
                "requirements": "", "location": "Nairobi, Kenya", "arrangement": "On-site", "salary": "$6,000",
                "apply_email": "hr@cloudsenior.co.ke", "source": "ProbeCloud", "published_at": ""}
 _met_s, _reasons_s = _agent_mod._cloud_requirements_met(_senior_job, score_job(db.get_profile(), _senior_job), db.get_profile())
-assert not _met_s and any("senior" in r for r in _reasons_s), _reasons_s
+assert _met_s, _reasons_s
+_senior_scope_desc = ("Senior Accountant required. Lead a team of accountants, manage the finance "
+                      "department, supervise the accounting staff and own strategic planning. "
+                      "Excel, QuickBooks, accounting, bachelor degree, 8+ years experience, salary $6,000.")
+_senior_scope_job = {**_senior_job, "company": "CloudSeniorScopeCo", "description": _senior_scope_desc}
+_met_ss, _reasons_ss = _agent_mod._cloud_requirements_met(
+    _senior_scope_job, score_job(db.get_profile(), _senior_scope_job), db.get_profile())
+assert not _met_ss and any("senior/management scope" in r for r in _reasons_ss), _reasons_ss
+# Level prioritisation is fetch ordering only: junior titles hunt before
+# senior-titled ones, neither is excluded by the relevance score.
+_rel_j = _disc.hunt_relevance(db.get_profile(), {"title": "Junior Accountant", "description": "", "category": ""})
+_rel_s = _disc.hunt_relevance(db.get_profile(), {"title": "Senior Accountant", "description": "", "category": ""})
+assert _rel_j > _rel_s, (_rel_j, _rel_s)
 _lowcov_job = {"title": "Accountant", "company": "CloudGapCo",
                "description": "Accountant required. Python, JavaScript, SQL, AWS, Docker, Kubernetes, bachelor degree, 3 years experience, salary $6,000.",
                "requirements": "", "location": "Nairobi, Kenya", "arrangement": "On-site", "salary": "$6,000",
@@ -1346,7 +1361,7 @@ try:
     db.execute("UPDATE applications SET subject='...', body='...', cover_letter='...' WHERE id=?",
                (_sw_app["id"],))
     _sen_id, _ = db.upsert_job({"title": "Senior Accountant", "company": "SweepSeniorCo",
-        "url": "https://probe.example/sweep-senior", "description": _cloud_desc, "requirements": "",
+        "url": "https://probe.example/sweep-senior", "description": _senior_scope_desc, "requirements": "",
         "location": "Nairobi, Kenya", "arrangement": "On-site", "salary": "$6,000",
         "apply_email": "hr@sweepsenior.co.ke", "source": "ProbeCloud", "published_at": ""})
     _sen_app = _agent_mod.prepare_application(_sen_id, db.get_profile(), auto_approve=False)
@@ -2019,7 +2034,7 @@ _ms_auto_id, _ = db.upsert_job({"title": "Accountant", "company": "ManualAutoCo"
     "apply_email": "hr@manualauto.co.ke", "source": "ProbeManual", "published_at": ""})
 _seed_manual_probe("manprobe002", _ms_auto_id, "https://probe.example/manual-auto")
 _ms_blk_id, _ = db.upsert_job({"title": "Senior Accountant", "company": "ManualSeniorCo",
-    "url": "https://probe.example/manual-senior", "description": _cloud_desc,
+    "url": "https://probe.example/manual-senior", "description": _senior_scope_desc,
     "location": "Nairobi, Kenya", "arrangement": "On-site", "salary": "$6,000",
     "apply_email": "hr@manualsenior.co.ke", "source": "ProbeManual", "published_at": ""})
 _seed_manual_probe("manprobe003", _ms_blk_id, "https://probe.example/manual-senior")

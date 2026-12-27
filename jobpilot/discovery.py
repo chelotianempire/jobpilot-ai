@@ -1008,6 +1008,14 @@ def hunt_relevance(profile, job):
             score += 3
         elif root in text:
             score += 1
+    # Level prioritisation (fetch ordering only, never an exclusion):
+    # entry/junior/assistant/associate titles are hunted first; senior/
+    # management-titled listings are deprioritised — evidenced scope and
+    # requirements still decide at the scoring/gate stage.
+    if re.search(r"\b(junior|entry level|entry-level|trainee|intern|assistant|associate)\b", title):
+        score += 4
+    if re.search(r"\b(senior|sr\.?|lead|principal|chief|director|executive|head of|vp|vice president|manager)\b", title):
+        score -= 4
     # Reply-driven learning: employers who replied/interviewed get a boost —
     # hunt where this candidate demonstrably gets traction.
     try:

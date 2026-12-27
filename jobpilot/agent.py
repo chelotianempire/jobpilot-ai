@@ -31,19 +31,45 @@ from . import cleanup, db, discovery, formsubmit, generator, llm, mailer, notify
 from .matching import (KNOWN_SKILLS, _required_years, _skill_present, _years,
                        profile_covers_skill, score_job)
 
+_SENIOR_SCOPE_PATTERNS = (
+    (r"\b(?:lead|manage[sd]?|supervis\w+|oversee\w*|head)\b[^.\n]{0,50}"
+     r"\b(?:team|department|unit|staff|direct reports?)\b", "manages a team/department"),
+    (r"\bteam of\s+\d+", "leads a team"),
+    (r"\b\d+\s+(?:direct reports?|subordinates|team members?)\b", "has direct reports"),
+    (r"\b(?:head of|chief|director)\s+(?:finance|accounting|accounts|treasury|financial)\b",
+     "heads the finance function"),
+    (r"\bdepartment\s+(?:head|manager)\b", "department head/manager"),
+    (r"\bstrategic\s+(?:planning|leadership|direction|management)\b", "strategic ownership"),
+)
+
+
+def _senior_scope_evidence(text_l):
+    """Short label when the posting's own text evidences genuinely senior /
+    management scope (team or department ownership, direct reports, heading
+    the finance function, strategic ownership), else ''. A senior-sounding
+    title alone ('Senior Accountant' asking 2-4 years for accountant-level
+    duties) is not evidence — responsibilities and requirements decide."""
+    import re as _re
+    for pat, label in _SENIOR_SCOPE_PATTERNS:
+        if _re.search(pat, text_l or ""):
+            return label
+    return ""
+
+
 def _cloud_requirements_met(job, res, profile):
     """Strict unattended-send gate for cloud mode: most stated requirements
-    must demonstrably be met — no senior-titled roles, asked-for years within
-    the candidate's experience (+1 stretch) or their own stated experience
+    must demonstrably be met — no evidenced senior/management scope (judged
+    on responsibilities, not title words alone), asked-for years within the
+    candidate's experience (+1 stretch) or their own stated experience
     limit, at least 60% of listed skills covered, a target-role title match,
     and education met when demanded.
     Returns (met, reasons[]) — reasons feed the skipped counter/report."""
     import re as _re
     reasons = []
-    title_l = (job.get("title") or "").lower()
-    if _re.search(r"\b(senior|sr\.?|lead|principal|chief|director|executive|head of|vp|vice president)\b", title_l):
-        reasons.append("senior-level title")
     text = ((job.get("title") or "") + " " + (job.get("description") or "") + " " + (job.get("requirements") or "")).lower()
+    _scope = _senior_scope_evidence(text)
+    if _scope:
+        reasons.append(f"senior/management scope ({_scope})")
     need = _required_years(text)
     have = _years((profile.get("experience", "") or "") + " " + (profile.get("summary", "") or "")
                   + " " + (profile.get("cv_text") or "")) or 0

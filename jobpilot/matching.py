@@ -529,7 +529,10 @@ def score_job(profile, job):
     # the title scores partial; text-only overlap scores less.
     _GENERIC_ROLE = {"junior","senior","assistant","associate","officer","manager","lead","principal",
                      "executive","clerk","trainee","head","chief","staff","team","global","international",
-                     "general","deputy","the","and","of"}
+                     "general","deputy","the","and","of","control","sales","customer","client",
+                     "support","service","services","operations","processing","specialist",
+                     "administrator","administration","merchant","digital","back","office",
+                     "branch","corporate","analyst","reporting","monitoring"}
     _phrases = [re.sub(r"\s+", " ", s.strip().lower().replace("-", " "))
                 for s in re.split(r"[,;]", profile.get("target_titles", "")) if s.strip()]
     # Hunting expands the profile titles into a cluster (Accounts Clerk,

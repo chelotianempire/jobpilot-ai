@@ -1153,6 +1153,10 @@ _cloud_jobs = [
     {"title": "Vacancies", "company": "CloudGenericCo", "url": "https://probe.example/cloud-generic",
      "description": "CloudGenericCo vacancies. View all jobs at CloudGenericCo. Nairobi.",
      "requirements": "", "location": "Nairobi, Kenya", "arrangement": "On-site",
+     "salary": "$6,000", "apply_email": "", "source": "ProbeCloud", "published_at": ""},
+    {"title": "Join Our Team", "company": "CloudDescCo", "url": "https://probe.example/cloud-desc-role",
+     "description": "CloudDescCo is hiring. Nairobi.",
+     "requirements": "", "location": "Nairobi, Kenya", "arrangement": "On-site",
      "salary": "$6,000", "apply_email": "", "source": "ProbeCloud", "published_at": ""}]
 _agent_mod.discovery.FETCHERS["myjobmag"] = lambda: list(_cloud_jobs)
 _orig_detail2 = _agent_mod.discovery._fetch_html_browser
@@ -1163,6 +1167,8 @@ _agent_mod.discovery._fetch_html_browser = lambda url, timeout=15: (
     if "cloud-sales" in (url or "")
     else "<html><body><p>Open Jobs Accountant Office Cleaner</p><p>Method of Application Accountant Job Type Full Time Qualification BCom Experience 2 years Location Nairobi</p><p>To apply, send your application to hr@cloudgeneric.co.ke with your CV. Excel, QuickBooks, accounting, bachelor degree, 3 years experience, salary $6,000, Nairobi.</p></body></html>"
     if "cloud-generic" in (url or "")
+    else "<html><body><p>Method of Application Accounts Assistant Job Type Full Time Qualification BCom Experience 2 years Location Nairobi</p><p>To apply, send your application to hr@clouddescrole.co.ke with your CV. Excel, QuickBooks, accounting, bachelor degree, 3 years experience, salary $6,000, Nairobi.</p></body></html>"
+    if "cloud-desc-role" in (url or "")
     else "<html><body><p>Apply on our careers page online.</p></body></html>")
 db.set_settings({"sources": "myjobmag", "automation_mode": "approval"})  # cloud overrides approval-first to auto
 db.update_profile({"full_name": "Jane Doe", "email": "jane@example.com", "phone": "+254711122233",
@@ -1205,6 +1211,13 @@ assert not _agent_mod._is_generic_title("Accountant") and not _agent_mod._is_gen
 _grow = db.row("SELECT j.title AS title, a.recipient AS recipient, a.origin AS origin FROM jobs j LEFT JOIN applications a ON a.job_id=j.id WHERE j.company='CloudGenericCo'")
 assert _grow and _grow["title"] == "Accountant", _grow
 assert _grow["recipient"] == "hr@cloudgeneric.co.ke" and _grow["origin"] == "cloud", _grow
+# Description evidence for a specific (non-generic) title: "Join Our Team"
+# matches no target phrase/root, but its detail text evidences the Accounts
+# Assistant role in its Method-of-Application section — retitled before scoring.
+assert not _agent_mod._is_generic_title("Join Our Team")
+_drow = db.row("SELECT j.title AS title, a.recipient AS recipient, a.origin AS origin FROM jobs j LEFT JOIN applications a ON a.job_id=j.id WHERE j.company='CloudDescCo'")
+assert _drow and _drow["title"] == "Accounts Assistant", _drow
+assert _drow["recipient"] == "hr@clouddescrole.co.ke" and _drow["origin"] == "cloud", _drow
 
 # Cloud daily report: builds, saves, and emails via the configured sender
 _sent_cap = {}

@@ -608,6 +608,7 @@ class Agent:
             if not email:
                 still += 1; continue
             job = {**job, "apply_email": email}
+            job = _retitle_generic_job(job, profile)
             if auto_send:
                 # Unattended send: same strict gate as freshly discovered jobs
                 # (threshold + recommendation + senior/experience/skills/title/education).
@@ -1545,12 +1546,18 @@ class Agent:
     def _score_and_maybe_apply(self, job_id, profile, settings, dry_extra=False):
         job = db.row("SELECT * FROM jobs WHERE id=?", (job_id,))
         if not job: return None
-        if _is_generic_title(job.get("title") or ""):
-            # Stored/drain/sweep listings keep the title they were persisted
-            # with: retitle from the stored text first, and only fetch the
-            # detail page when this row was never enriched.
+        if _is_generic_title(job.get("title") or "") \
+                or not discovery.hunt_title_match(profile, job):
+            # Titles are not the only evidence: when the title matches no
+            # target role, the description may still evidence one (generic
+            # aggregator pages, vague titles). Retitle from the stored text
+            # first; only generic titles fetch the detail page (once, cached)
+            # when this row was never enriched — bucket listings already
+            # carry the producer-enriched description.
             _new = _retitle_generic_job(job, profile)
-            if _new.get("title") == job.get("title") and not (job.get("enriched_at") or ""):
+            if _new.get("title") == job.get("title") \
+                    and _is_generic_title(job.get("title") or "") \
+                    and not (job.get("enriched_at") or ""):
                 try:
                     _em0, _cl0, _q0, _txt2, _f0 = _detail_enrich(job, force=False)
                 except Exception:
@@ -2385,10 +2392,14 @@ _ROLE_SEGMENT_WORDS = {"assistant", "officer", "clerk", "analyst", "manager",
                        "auditor", "associate", "administrator", "executive", "consultant"}
 _GENERIC_ROLE_WORDS = {"assistant", "officer", "junior", "senior", "clerk", "manager",
                        "lead", "principal", "executive", "trainee", "associate",
-                       "chief", "head", "staff"}
+                       "chief", "head", "staff", "control", "sales", "customer",
+                       "client", "support", "service", "services", "operations",
+                       "processing", "specialist", "administrator", "administration",
+                       "merchant", "digital", "back", "office", "branch", "corporate",
+                       "analyst", "reporting", "monitoring"}
 
 
-def _extract_generic_role_title(profile, text):
+def _extract_generic_role_title(profile, text, segment_only=False):
     """Specific target role evidenced by a generic-titled listing's detail
     text, or '' when none is evidenced. Two evidence tiers, both requiring
     real posting structure (never a bare mention in prose):
@@ -2404,7 +2415,9 @@ def _extract_generic_role_title(profile, text):
         return ""
     phrases = _role_phrases(profile)
     best = None
-    for ph in phrases:
+    for ph in (phrases if not segment_only else []):
+        if ph not in norm:
+            continue
         for m in re.finditer(r"(?<![a-z0-9])" + re.escape(ph) + r"(?![a-z0-9])", norm):
             before = norm[max(0, m.start() - 70):m.start()]
             after = norm[m.end():m.end() + 90]
@@ -2434,16 +2447,32 @@ def _extract_generic_role_title(profile, text):
 
 
 def _retitle_generic_job(job, profile, text=None):
-    """Replace a generic listing title with the specific target role its
-    detail text evidences (see _extract_generic_role_title), persisting the
-    fix on stored rows. Specific titles are never touched, and scoring, the
-    requirements gate, dedupe and checklist all still apply unchanged."""
-    if not isinstance(job, dict) or not _is_generic_title(job.get("title") or ""):
+    """Replace a listing title that does not itself evidence a target role
+    (generic aggregator titles like 'Vacancies', or vague/specific titles
+    matching no hunt phrase/root) with the specific target role its detail
+    text evidences (see _extract_generic_role_title), persisting the fix on
+    stored rows. Titles that already match a target role are never touched,
+    a bare prose mention in the body is not enough (role-heading context is
+    required), and scoring, the requirements gate, dedupe and checklist all
+    still apply unchanged."""
+    if not isinstance(job, dict):
         return job
+    _generic = _is_generic_title(job.get("title") or "")
+    if not _generic:
+        try:
+            if discovery.hunt_title_match(profile, job):
+                return job
+        except Exception:
+            return job
     _txt = text if text else " ".join(
         [job.get("description") or "", job.get("requirements") or ""])
     try:
-        _role = _extract_generic_role_title(profile, _txt)
+        # A specific title naming a different role ("Pharmacist", "Operations
+        # Support Engineer") is only replaced when the posting's own
+        # Method/Job-Title section evidences a target role — a passing body
+        # mention must never overwrite it. Generic titles, which evidence no
+        # role at all, may also use heading-context phrase evidence.
+        _role = _extract_generic_role_title(profile, _txt, segment_only=not _generic)
     except Exception:
         return job
     if not _role:

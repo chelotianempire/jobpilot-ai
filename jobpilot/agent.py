@@ -769,11 +769,32 @@ def _generate_smart(settings, profile, job, attachments, style="standard"):
         except Exception:
             got = None
         if got and generator.draft_is_complete(got):
+            # Relevance guardrail: a fluent but generic AI draft that ignores
+            # this posting's requirements loses to the relevance-ranked
+            # local draft (which leads with the most relevant experience).
+            try:
+                _jw = generator._job_words(job)
+                def _rel(_b):
+                    # Exclude the mechanical skills/education/cert lines —
+                    # they keyword-stuff any draft; relevance is about the
+                    # prose actually addressing this posting.
+                    _bl = "\n".join(_l for _l in (_b or "").splitlines()
+                                    if not _l.strip().lower().startswith(
+                                        ("relevant skills:", "education:", "certifications:"))).lower()
+                    return sum(1 for _w in _jw if _w in _bl)
+                _local = generator.generate(profile, job, attachments, style=style)
+                if _rel(got["body"]) + 3 < _rel(_local["body"]):
+                    db.log_activity("ai", "Generation Agent draft ignored relevant experience — using tailored local draft",
+                                    f"{job.get('title','')} at {job.get('company','')} · AI model {model}")
+                    return _local
+            except Exception:
+                pass
             db.log_activity("ai", "Generation Agent (AI) drafted application",
                             f"{job.get('title','')} at {job.get('company','')} · model {model}")
             return got
         db.log_activity("ai", "Generation Agent fell back to local template",
-                        "AI generation failed or returned nothing usable")
+                        ("AI generation failed or returned nothing usable — "
+                         + (getattr(llm, "LAST_GEN_ERROR", "") or "unknown error"))[:320])
     return generator.generate(profile, job, attachments, style=style)
 
 _REGEN_BLOCKED = {"Submitted", "Acknowledged", "Interview", "Assessment requested", "Offer received",
@@ -2594,6 +2615,16 @@ class Agent:
             self._pipe_inc("cloud_skipped_below")  # below eligible/threshold: skipped unattended, never queued for a human
             _mark_fresh_state(job_id, "reviewed", "below unattended threshold", 24)
         elif mode in ("hybrid", "auto") and res["score"] >= 55 and res["recommendation"] != "exclude":
+            # Qualified-only preparation (v1.1.31, model-cost saving): by
+            # default ONLY eligible (70+) jobs are auto-prepared above.
+            # Review-band jobs stay scored/listed for manual preparation
+            # instead of spending AI generation on borderline drafts.
+            # Opt in via Settings -> "Also draft Review-band jobs".
+            if str(settings.get("prepare_review_band_drafts") or "").strip().lower() not in ("1", "true", "yes"):
+                self._pipe_inc("local_gate_skipped")
+                _mark_fresh_state(job_id, "reviewed",
+                                  "review band — not auto-prepared (qualified-only preparation)", 24)
+                return res
             # Review band (55-69, or below a raised threshold): prepare a draft
             # for the user's approval so live scans always surface CV-relevant
             # applications to review. NEVER auto-approved/sent from here —

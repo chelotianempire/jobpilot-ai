@@ -100,11 +100,108 @@ def _usable_company(job):
         return ""
     return c
 
+def _sent_overlap(sentence, job_words):
+    sl = sentence.lower()
+    return sum(1 for w in (job_words or ()) if w in sl)
+
+def job_requirement_sentences(job, profile_texts=(), limit=3):
+    """Top requirement/duty sentences from the posting, ranked by cue words
+    plus overlap with the candidate's own facts — the lines an application
+    must visibly address. Used to ground both the local lead sentence and
+    the AI prompt's tailoring."""
+    desc = str((job or {}).get("description") or "") + " " + str((job or {}).get("requirements") or "")
+    prof_words = set(re.findall(r"[a-z][a-z-]{3,}", " ".join(str(t or "") for t in profile_texts).lower()))
+    _cues = ("responsib", "duties", "required", "requirement", "qualification", "experience",
+             "ability to", "knowledge of", "skills in", "must have", "key responsibilities")
+    scored = []
+    for _i, s in enumerate(_sentences(desc)):
+        sl = s.lower()
+        if len(s) < 25:
+            continue
+        sc = sum(1 for c in _cues if c in sl) * 2
+        sc += sum(1 for w in re.findall(r"[a-z][a-z-]{3,}", sl) if w in prof_words)
+        if sc:
+            scored.append((-sc, _i, s))
+    scored.sort(key=lambda t: (t[0], t[1]))
+    return [_clip_words(s, 220) for _n, _i, s in scored[:limit]]
+
+def lead_sentence(profile, job):
+    """The single most job-relevant sentence from summary or experience —
+    leads the application instead of a generic summary dump. Returns
+    (sentence, source_text) where source_text lets highlights dedupe it."""
+    jw = _job_words(job)
+    cands = []
+    for src_name, txt in (("summary", profile.get("summary", "")), ("experience", profile.get("experience", ""))):
+        for s in _sentences(txt):
+            s = _strip_role_prefix(s).strip()
+            if len(s) < 25:
+                continue
+            sc = _sent_overlap(s, jw) * 3
+            if re.search(r"\d", s): sc += 2
+            if "%" in s: sc += 2
+            if src_name == "experience": sc += 1
+            cands.append((-sc, s, txt))
+    if not cands:
+        return "", ""
+    cands.sort(key=lambda t: t[0])
+    _neg, s, src = cands[0]
+    s = s[0].upper() + s[1:] if s else s
+    s = _clip_words(s, 320)
+    if s and not s.endswith((".", "!", "?", "…")):
+        s += "."
+    return s, src
+
+def job_requirement_sentences(job, profile_texts=(), limit=3):
+    """Top requirement/duty sentences from the posting, ranked by cue words
+    plus overlap with the candidate's own facts — the lines an application
+    must visibly address. Used to ground the AI prompt's tailoring."""
+    desc = str((job or {}).get("description") or "") + " " + str((job or {}).get("requirements") or "")
+    prof_words = set(re.findall(r"[a-z][a-z-]{3,}", " ".join(str(t or "") for t in profile_texts).lower()))
+    _cues = ("responsib", "duties", "required", "requirement", "qualification", "experience",
+             "ability to", "knowledge of", "skills in", "must have", "key responsibilities")
+    scored = []
+    for _i, s in enumerate(_sentences(desc)):
+        sl = s.lower()
+        if len(s) < 25:
+            continue
+        sc = sum(1 for c in _cues if c in sl) * 2
+        sc += sum(1 for w in re.findall(r"[a-z][a-z-]{3,}", sl) if w in prof_words)
+        if sc:
+            scored.append((-sc, _i, s))
+    scored.sort(key=lambda t: (t[0], t[1]))
+    return [_clip_words(s, 220) for _n, _i, s in scored[:limit]]
+
+def lead_sentence(profile, job):
+    """The single most job-relevant sentence from summary or experience —
+    leads the application instead of a generic summary dump. Returns
+    (sentence, source_name) with source_name 'summary' or 'experience'."""
+    jw = _job_words(job)
+    cands = []
+    for src_name, txt in (("summary", profile.get("summary", "")), ("experience", profile.get("experience", ""))):
+        for s in _sentences(txt):
+            s = _strip_role_prefix(s).strip()
+            if len(s) < 25:
+                continue
+            sc = _sent_overlap(s, jw) * 3
+            if re.search(r"\d", s): sc += 2
+            if "%" in s: sc += 2
+            if src_name == "experience": sc += 1
+            cands.append((-sc, s, src_name))
+    if not cands:
+        return "", ""
+    cands.sort(key=lambda t: t[0])
+    _neg, s, src = cands[0]
+    s = s[0].upper() + s[1:] if s else s
+    s = _clip_words(s, 320)
+    if s and not s.endswith((".", "!", "?", "…")):
+        s += "."
+    return s, src
+
 def _highlights(experience, limit=3, job_words=None):
     """Up to `limit` complete, metric-bearing sentences from the experience
     text — the achievements a hiring manager actually scans for. Ranked by
-    metrics AND overlap with this job's own wording, so the same CV
-    surfaces different highlights for different postings."""
+    THIS job's wording first (overlap dominates), then metrics, so the
+    same CV surfaces different highlights for different postings."""
     def score(s):
         sl = s.lower(); sc = 0
         if re.search(r"\d", s): sc += 2
@@ -113,7 +210,7 @@ def _highlights(experience, limit=3, job_words=None):
                                  "branches", "reduced", "increased", "managed",
                                  "delivered", "processed", "reconciled", "led")): sc += 1
         if job_words:
-            sc += sum(1 for w in job_words if w in sl)
+            sc += _sent_overlap(s, job_words) * 3
         return sc
     sents = _sentences(experience)
     ranked = sorted(enumerate(sents), key=lambda p: (-score(p[1]), p[0]))[:limit]
@@ -173,6 +270,14 @@ def generate(profile, job, attachments=(), style="standard"):
                          ("title", "company", "location", "description", "requirements"))
     intro = _clip_sentences(profile.get("summary", ""), _intro_n, _intro_len)
     highlights = _highlights(profile.get("experience", ""), _hl_n, _job_words(job))
+    # Lead with the most job-relevant experience when it clearly beats the
+    # generic summary (e.g. loan/delinquency work for a collections role
+    # instead of opening with a treasury summary). Deduped from highlights.
+    _lead, _lead_src = lead_sentence(profile, job)
+    if _lead and _sent_overlap(_lead, _job_words(job)) >= 3:
+        intro = _lead
+        if _lead_src == "experience":
+            highlights = [h for h in highlights if h.lower()[:60] != _lead.lower()[:60]][:_hl_n]
     edu_first = ""
     for sep in (";", "\n"):
         if sep in (profile.get("education") or ""):

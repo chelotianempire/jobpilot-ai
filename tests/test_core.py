@@ -229,7 +229,10 @@ _gpay = generate(_gp, {"title": "Payroll Officer", "company": "Acme",
 _skills_line = [l for l in _gpay["body"].splitlines() if l.startswith("Relevant skills:")][0]
 assert _skills_line.startswith("Relevant skills: Payroll,"), _skills_line
 _valid_body = ("Dear Hiring Team, I apply for the Accountant role with experience in accounts payable, "
-               "bank reconciliations and financial reporting at Fargo Group Kenya across many branches. "
+               "bank reconciliations and financial reporting at Fargo Group Kenya across many branches, "
+               "processing supplier payments and month-end reconciliations for over twenty clients. "
+               "My background includes statutory compliance, invoice verification and treasury operations "
+               "supporting high monthly transaction volumes. "
                "I would welcome an interview to discuss your requirements in more detail.")
 _calls = []
 def _mock_chat2(*a, **k):
@@ -261,6 +264,35 @@ try:
     assert "accounts payable" in _rep.get("body", "") and _repairs, (_rep, _repairs)
 finally:
     _llmmod.configured_for, _llmmod.chat_auto = _ocfg, _ochat
+
+# Relevance-led drafting (v1.1.31): a collections posting must lead with the
+# loan/delinquency experience, not the treasury summary dump; and a generic
+# AI draft that ignores it loses to the tailored local draft (guardrail).
+_prof_coll = dict(profile,
+    summary="Treasury Accountant with over 1+ year in accounts payable, payments processing, petty cash control, treasury operations, and reconciliations.",
+    experience=("Treasury Accountant, Fargo Group Kenya, July 2025 to July 2026, Managed cash balances, payments, reconciliations, and liquidity planning across 21+ branches, supporting KES 20M+ in monthly transactions.; "
+                "Junior CRO, Numida Technologies Kenya, September to November 2024, Conducted due diligence interviews and analyzed applicant financials.; "
+                "Managed loan repayments and delinquencies for a portfolio of 8+ Million while collaborating with the Product team."))
+_job_coll = {"title": "Loan and Collections Officers", "company": "Fortune Credit LTD", "location": "Nairobi",
+             "description": "Loan and Collections Officers required. Responsibilities include loan recovery, collections of overdue accounts, negotiating repayment plans with customers in arrears, managing a loan portfolio and reducing delinquencies. Credit experience required."}
+_gcoll = generate(_prof_coll, _job_coll, [])
+assert "delinquen" in _gcoll["body"].lower(), _gcoll["body"]
+assert _gcoll["body"].lower().index("delinquen") < _gcoll["body"].lower().index("cash balances"), _gcoll["body"]
+assert "Treasury Accountant with over 1+ year" not in _gcoll["body"].split("\n\n")[1], _gcoll["body"][:400]
+_saved_genapp = _llmmod.generate_application
+_llmmod.configured_for = lambda s, a: True
+_llmmod.generate_application = lambda *a, **k: {
+    "subject": "Application for Loan and Collections Officers - Jane Doe",
+    "body": ("Dear Hiring Team, I am writing to apply for the Loan and Collections Officers position. "
+             "Treasury operations, accounts payable and reconciliations experience across many branches "
+             "and offices with payments processing work. I would welcome the opportunity to discuss "
+             "this role at interview. Thank you for your consideration."),
+    "cover_letter": "Dear Hiring Team, I am writing to apply. Treasury operations experience. Kind regards, Jane Doe"}
+try:
+    _gs = _agent_llm._generate_smart({}, _prof_coll, _job_coll, [])
+    assert "delinquen" in _gs["body"].lower(), _gs["body"][:400]
+finally:
+    _llmmod.configured_for, _llmmod.generate_application = _ocfg, _saved_genapp
 # Clipped highlights drop the role/date header and never end mid-sentence with "…".
 _rich = dict(profile, experience=("Treasury Accountant, Fargo Group Kenya, July 2025 to July 2026, Treasury Operations: "
     "Managed cash balances across 21+ branches supporting KES 20M+ monthly transactions.; "
@@ -379,6 +411,36 @@ _off = {"ai_models_pool": json.dumps([{"id": "a", "base_url": "https://x/v1", "a
 assert not llm.configured_for(_off, "generation")                        # nothing available -> local rules
 _legacy = {"ai_api_key": "k", "ai_model": "some-model", "ai_base_url": "https://api.example.com/v1"}
 assert llm.get_pool(_legacy)[0]["id"] == "legacy" and llm.pick_model(_legacy, "inbox")["model"] == "some-model"
+# Speed-first fallthrough ordering: free-router/slow entries rank LAST even
+# when listed first; Groq/Gemini-class fast models answer first.
+_speed_pool = {"ai_models_pool": json.dumps([
+    {"id": "or", "base_url": "https://openrouter.ai/api/v1", "api_key": "k", "model": "openrouter/free", "enabled": True},
+    {"id": "gq", "base_url": "https://api.groq.com/openai/v1", "api_key": "k", "model": "openai/gpt-oss-20b", "enabled": True},
+    {"id": "gm", "base_url": "https://generativelanguage.googleapis.com/v1beta/openai", "api_key": "k", "model": "gemini-3.5-flash-lite", "enabled": True}])}
+_ranked_gen = [e["model"] for e in llm.rank_pool(_speed_pool, "generation")]
+assert _ranked_gen[0] == "openai/gpt-oss-20b" and _ranked_gen[-1] == "openrouter/free", _ranked_gen
+assert llm.rank_pool(_speed_pool, "document")[0]["model"] == "gemini-3.5-flash-lite"
+# Seeded free presets (v1.1.31): verified IDs are preconfigured, appended
+# for existing pools too (keyless = unconfigured until a key is pasted),
+# and one pasted provider key propagates to same-host siblings on save.
+_preset_ids = [p["id"] for p in llm.PRESETS]
+assert {"preset-groq-120b", "preset-groq-qwen", "preset-or-glm",
+        "preset-or-gemma", "preset-or-nemotron"} <= set(_preset_ids), _preset_ids
+_gp2 = llm.get_pool({"ai_models_pool": json.dumps([
+    {"id": "keep-me", "label": "OpenAI", "base_url": "https://api.openai.com/v1",
+     "api_key": "sk-saved", "model": "gpt-4o-mini", "enabled": True}])})
+_gp2_ids = [e["id"] for e in _gp2]
+assert "preset-groq-120b" in _gp2_ids and not llm.entry_configured(
+    [e for e in _gp2 if e["id"] == "preset-groq-120b"][0])
+_propagated = llm.preserve_pool_keys(
+    [{"id": "preset-groq-120b", "base_url": "https://api.groq.com/openai/v1",
+      "model": "openai/gpt-oss-120b", "api_key": ""},
+     {"id": "preset-openai", "base_url": "https://api.openai.com/v1",
+      "model": "gpt-4o-mini", "api_key": ""}],
+    {"ai_models_pool": json.dumps([{"id": "gq", "base_url": "https://api.groq.com/openai/v1",
+                                    "api_key": "gsk-shared", "model": "openai/gpt-oss-20b", "enabled": True}])})
+assert _propagated[0]["api_key"] == "gsk-shared" and _propagated[1]["api_key"] == "", _propagated
+assert llm._is_reasoning_model("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free")
 # preconfigured presets: paste-key rows, ollama usable without a key
 _presets = llm.get_pool({})
 assert _presets[0]["id"] == "preset-openrouter" and not llm.entry_configured(_presets[0])
@@ -734,6 +796,83 @@ try:
 finally:
     llm.urllib.request.urlopen = _orig_uopen
 
+# Fast fallthrough (v1.1.31): 429 retries the SAME model once after
+# Retry-After; unusable content retries a DIFFERENT model (excluded), never
+# the same one — local fallback only after every model has been tried.
+import io as _io2, urllib.error as _urlerr2
+_sleeps = []
+_orig_sleep = llm.time.sleep
+llm.time.sleep = lambda s: _sleeps.append(s)
+_429calls = {"n": 0}
+def _flaky429(req, timeout=0):
+    _429calls["n"] += 1
+    if _429calls["n"] == 1:
+        raise _urlerr2.HTTPError(req.full_url, 429, "Too Many Requests",
+                                 {"Retry-After": "7"}, _io2.BytesIO(b'{"error":{"message":"rate limited"}}'))
+    return _FakeHTTP({"choices": [{"message": {"content": "OK"}}]})
+llm.urllib.request.urlopen = _flaky429
+try:
+    _out429 = llm.chat(_or_pool, "s", "u", model="openrouter/free",
+                       base_url="https://openrouter.ai/api/v1", api_key="k")
+    assert _out429 == "OK" and _429calls["n"] == 2 and _sleeps == [7.0], (_out429, _429calls, _sleeps)
+finally:
+    llm.urllib.request.urlopen = _orig_uopen
+    llm.time.sleep = _orig_sleep
+_fall_calls = []
+def _mock_fall(*a, **k):
+    _fall_calls.append(k)
+    if len(_fall_calls) == 1:
+        return ('{"subject": "...", "body": "...", "cover_letter": "..."}',
+                {"id": "a", "model": "model-a", "base_url": "https://a.example/v1"})
+    return (json.dumps({"subject": "Application for Accountant", "body": _valid_body,
+                        "cover_letter": _valid_body}),
+            {"id": "b", "model": "model-b", "base_url": "https://b.example/v1"})
+_llmmod.configured_for = lambda s, a: True
+_llmmod.chat_auto = _mock_fall
+try:
+    _fg = _llmmod.generate_application({}, profile, job, [], avoid_bodies=["PREV BODY SAMPLE"])
+    assert _fg and "accounts payable" in _fg["body"], _fg
+    assert len(_fall_calls) == 2 and _fall_calls[0].get("timeout") == 20, _fall_calls
+    assert _fall_calls[1].get("exclude_ids") and "a|" in _fall_calls[1]["exclude_ids"][0], _fall_calls
+    assert _llmmod.LAST_GEN_ERROR == ""
+finally:
+    _llmmod.configured_for, _llmmod.chat_auto = _ocfg, _ochat
+# Reasoning-model fixes (v1.1.31): Groq gpt-oss gets reasoning_effort=low
+# (without it, 1398/1400 tokens burn on reasoning and content is empty);
+# a length-truncated empty reply retries once with doubled budget;
+# /models ids with a "models/" prefix still match.
+_cap_bodies = []
+def _cap_req(req, timeout=0):
+    _full = req.full_url or ""
+    if _full.endswith("/models"):
+        return _FakeHTTP({"data": [{"id": "models/gemini-3.5-flash-lite"}]})
+    _cap_bodies.append(json.loads(req.data.decode()) if req.data else {})
+    return _FakeHTTP({"choices": [{"message": {"content": "OK"}}]})
+llm.urllib.request.urlopen = _cap_req
+try:
+    _out_g = llm.chat(_or_pool, "s", "u", model="openai/gpt-oss-20b",
+                      base_url="https://api.groq.com/openai/v1", api_key="k", max_tokens=1400)
+    assert _out_g == "OK" and _cap_bodies[0].get("reasoning_effort") == "low", _cap_bodies
+    assert llm._models_listed({"base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+                               "model": "gemini-3.5-flash-lite", "api_key": "k"}) is True
+finally:
+    llm.urllib.request.urlopen = _orig_uopen
+_len_calls = {"n": 0, "bodies": []}
+def _len_urlopen(req, timeout=0):
+    _len_calls["n"] += 1
+    _len_calls["bodies"].append(json.loads(req.data.decode()))
+    if _len_calls["n"] == 1:
+        return _FakeHTTP({"choices": [{"message": {"content": ""}, "finish_reason": "length"}]})
+    return _FakeHTTP({"choices": [{"message": {"content": "recovered"}, "finish_reason": "stop"}]})
+llm.urllib.request.urlopen = _len_urlopen
+try:
+    _out_len = llm.chat(_or_pool, "s", "u", model="some-model",
+                        base_url="https://api.example.com/v1", api_key="k", max_tokens=900)
+    assert _out_len == "recovered" and _len_calls["n"] == 2 \
+        and _len_calls["bodies"][1].get("max_tokens") == 1800, _len_calls
+finally:
+    llm.urllib.request.urlopen = _orig_uopen
+
 # updater: version math, local-installer detection, manifest parsing,
 # and the startup "Upgrade successful" hook
 from jobpilot import updater as _upd
@@ -1059,10 +1198,17 @@ _review_job_id, _ = db.upsert_job({"title": "Accountant", "company": "ProbeCo",
     "source": "Probe"})
 try:
     _agent_mod.score_job, _agent_mod.prepare_application = _review_score, _fake_prepare
-    db.set_settings({"automation_mode": "hybrid"})
+    db.set_settings({"automation_mode": "hybrid", "prepare_review_band_drafts": "true"})
     _prep_calls.clear()
     _agent_mod.AGENT._score_and_maybe_apply(_review_job_id, db.get_profile(), db.get_settings())
     assert _prep_calls == [{"job_id": _review_job_id, "auto_approve": False}], _prep_calls
+    # Qualified-only (default): the same review-band job is NOT drafted —
+    # no AI generation is spent on borderline jobs.
+    db.set_settings({"prepare_review_band_drafts": "false"})
+    _prep_calls.clear()
+    _agent_mod.AGENT._score_and_maybe_apply(_review_job_id, db.get_profile(), db.get_settings())
+    assert _prep_calls == [], _prep_calls
+    db.set_settings({"prepare_review_band_drafts": "true"})
     # Profession gate (2026-12-27 OB/GYN case): the same 55+ review score on
     # an unrelated title must NOT auto-prepare a draft.
     _unrel_job_id, _ = db.upsert_job({"title": "Obstetrician / Gynecologist", "company": "Probe Hospital",
@@ -1086,7 +1232,7 @@ try:
     assert _prep_calls == [], _prep_calls  # approval-first mode: nothing auto-prepared
 finally:
     _agent_mod.score_job, _agent_mod.prepare_application = _orig_score, _orig_prepare
-    db.set_settings({"automation_mode": "hybrid"})
+    db.set_settings({"automation_mode": "hybrid", "prepare_review_band_drafts": "false"})
 
 # IMAP search criteria must be a real IMAP date — "(SINCE 14d)" is rejected by
 # servers ("Could not parse command"); polling must send e.g. (SINCE 03-Dec-2026)
@@ -1967,7 +2113,7 @@ _rrow = db.row("SELECT a.*, j.title AS job_title FROM applications a JOIN jobs j
 assert _okr and _detr == "sent", (_okr, _detr, dict(_rrow))
 assert _rrow["job_title"] == "Finance Accountant" and _rrow["subject"].startswith("Application for Finance Accountant"), dict(_rrow)
 assert "Ongoing Vacancies" not in _rrow["subject"] and "Ongoing Vacancies" not in _rrow["body"]
-assert len(_sent_g) == 1 and _sent_g[0]["subject"].startswith("Application for Finance Accountant"), _sent_g
+assert any(s["subject"].startswith("Application for Finance Accountant") and s.get("recipient") == "hr@retitlesend.co.ke" for s in _sent_g), _sent_g
 
 # The pre-approval/pre-send checklist rejects signature-only bodies, dangling
 # ellipses, CV-less body text and incomplete contact details; a normal

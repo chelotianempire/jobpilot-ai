@@ -1,4 +1,4 @@
-JobPilot AI v1.1.30 - quick start
+JobPilot AI v1.1.31 - quick start
 ================================
 
 1. Double-click JobPilotAI.exe
@@ -69,6 +69,22 @@ v1.1.19 fixes the Cloud Hub "Pause schedule" button: GitHub needs PUT for
 enable/disable, and a POST produced a misleading 404. Daily cloud reports now
 cover only work since the last successful report, so yesterday's activity is
 not repeated today.
+
+v1.1.31 makes AI generation fast and job-relevant: models are tried
+fastest-first (Groq/Gemini-class before slow free routers), any model
+that fails or replies unusably falls through to the NEXT model
+immediately (only rate-limit 429 retries the same model, after its
+Retry-After), generation calls are serialized so parallel workers can't
+burst free-tier limits, and every fallback now logs the exact reason.
+Applications lead with your most relevant experience for that posting
+(e.g. loan/delinquency work for a collections role, not a treasury
+summary dump) — locally and by AI, on this PC and in cloud runs. Only
+qualified (eligible) jobs are auto-prepared now — Review-band jobs are
+listed without spending AI drafting on them (opt-in in Settings). More
+free models are preconfigured too (Groq GPT-OSS 120B / Qwen 3.8,
+OpenRouter GLM/Gemma/Nemotron free) — paste a provider key once and it
+covers that provider's models; if one model fails, the next is tried
+automatically.
 
 v1.1.30 fixes the first-run experience for new installs: the agent no
 longer scans or drafts anything before the setup wizard is finished (the

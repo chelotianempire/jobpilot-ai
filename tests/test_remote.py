@@ -486,7 +486,8 @@ try:
     from jobpilot import agent as agent_mod
     db.update_profile({"full_name": "Test User", "email": "t@example.com", "skills": "Excel, QuickBooks, Accounting",
                        "target_titles": "Accountant", "home_country": "Kenya", "apply_scope": "all"})
-    db.set_settings({"match_threshold": "55", "automation_mode": "hybrid"})
+    db.set_settings({"match_threshold": "55", "automation_mode": "hybrid",
+                     "prepare_review_band_drafts": "true"})  # opt-in: this block asserts review-band drafting when enabled
     _jid, _ = db.upsert_job({"title": "Accountant", "company": "Acme", "description": "accountant role excel",
                              "url": "https://example.com/review-job", "apply_email": "hr@acme.com", "source": "test"})
     _calls = []

@@ -9,7 +9,7 @@ Failures fall through to the next-best available model, then to the
 built-in local agents. Prompts contain ONLY confirmed profile facts /
 the user's own document text; outputs are shape-validated.
 """
-import json, math, re, time, urllib.error, urllib.request
+import json, math, re, threading, time, urllib.error, urllib.request
 
 AGENTS = ["generation", "document", "matching", "inbox"]
 AGENT_LABELS = {"generation": "Generation Agent", "document": "Document Agent",
@@ -85,6 +85,14 @@ PRESETS = [
     {"id": "preset-deepseek", "label": "DeepSeek", "base_url": "https://api.deepseek.com", "model": "deepseek-chat"},
     {"id": "preset-ollama", "label": "Ollama (local, no key)", "base_url": "http://localhost:11434/v1", "model": "llama3.1"},
     {"id": "preset-openai", "label": "OpenAI", "base_url": "https://api.openai.com/v1", "model": "gpt-4o-mini"},
+    # Extra free/open models verified against each provider's live /models
+    # list + a real generation call (v1.1.31). Same provider key as their
+    # siblings — paste once in any row and it propagates to the others.
+    {"id": "preset-groq-120b", "label": "Groq — GPT-OSS 120B (free tier)", "base_url": "https://api.groq.com/openai/v1", "model": "openai/gpt-oss-120b"},
+    {"id": "preset-groq-qwen", "label": "Groq — Qwen 3.8 27B (free tier)", "base_url": "https://api.groq.com/openai/v1", "model": "qwen/qwen3.8-27b"},
+    {"id": "preset-or-glm", "label": "OpenRouter — GLM 5.3 Free", "base_url": "https://openrouter.ai/api/v1", "model": "z-ai/glm-5.3:free"},
+    {"id": "preset-or-gemma", "label": "OpenRouter — Gemma 4 31B Free", "base_url": "https://openrouter.ai/api/v1", "model": "google/gemma-4-31b-it:free"},
+    {"id": "preset-or-nemotron", "label": "OpenRouter — Nemotron Lightning Free", "base_url": "https://openrouter.ai/api/v1", "model": "nvidia/nemotron-3.5-lightning:free"},
 ]
 
 def get_pool(settings):
@@ -94,7 +102,19 @@ def get_pool(settings):
     try: parsed = json.loads(raw)
     except Exception: parsed = []
     pool = [_norm_entry(e, i) for i, e in enumerate(parsed) if isinstance(e, dict)] if isinstance(parsed, list) else []
-    if pool: return pool
+    if pool:
+        # Append any preconfigured presets not already represented (by id or
+        # base+model) so existing installs SEE new free models in Settings
+        # without hand-entering URLs. Keyless presets stay unconfigured
+        # (rank_pool filters them) until a provider key is pasted once —
+        # preserve_pool_keys then propagates it to same-host siblings.
+        _have_bm = {(e["base_url"], e["model"]) for e in pool}
+        _have_ids = {e["id"] for e in pool}
+        for p in PRESETS:
+            _pe = _norm_entry({**p, "api_key": "", "enabled": True})
+            if (_pe["base_url"], _pe["model"]) not in _have_bm and _pe["id"] not in _have_ids:
+                pool.append(_pe)
+        return pool
     if (settings.get("ai_api_key") or "").strip() and (settings.get("ai_model") or "").strip():
         return [_norm_entry({"id": "legacy", "label": "Default model",
                              "base_url": settings.get("ai_base_url", ""),
@@ -129,13 +149,53 @@ def entry_configured(e):
     return False
 
 
+# Measured per-entry health (latency + consecutive failures), updated by
+# chat_auto on every call. Slow/flaky entries are demoted so the pool tries
+# whoever actually ANSWERS fast first, ability second.
+_ENTRY_HEALTH = {}
+
+def _entry_key(e):
+    return f"{e.get('id')}|{e.get('base_url') or ''}|{e.get('model') or ''}"
+
+def _speed_penalty(e):
+    """Demotion for slow/unpredictable entries: free router pseudo-models
+    (backend unknown, reasoning burn, frequent 429/timeout) and explicit
+    reasoning models. Measured failures/slowness add on top."""
+    m = (e.get("model") or "").lower(); b = (e.get("base_url") or "").lower()
+    pen = 0
+    if "openrouter" in b or "/free" in m or m == "openrouter/free":
+        pen += 50
+    if any(w in m for w in ("o1", "o3", "reasoner", "reasoning", "thinking", "r1")) and "localhost" not in b and "127.0.0.1" not in b:
+        pen += 25
+    h = _ENTRY_HEALTH.get(_entry_key(e)) or {}
+    if h.get("fails"):
+        pen += min(40, h["fails"] * 10)
+    if (h.get("latency") or 0) > 12:
+        pen += 15
+    return pen
+
 def rank_pool(settings, task):
     scored = []
     for idx, e in enumerate(get_pool(settings)):
         if entry_configured(e):
-            scored.append((-model_score(e["model"], task), idx, e))
-    scored.sort(key=lambda t: (t[0], t[1]))
-    return [e for _s, _i, e in scored]
+            _eff = model_score(e["model"], task) - _speed_penalty(e)
+            scored.append((-_eff, _LATENCY_PRIOR(e), idx, e))
+    scored.sort(key=lambda t: (t[0], t[1], t[2]))
+    return [e for _s, _p, _i, e in scored]
+
+def _LATENCY_PRIOR(e):
+    """Coarse speed prior used only as tie-break: measured latency when
+    fresh, else provider/model heuristics (Groq/flash/local fast)."""
+    h = _ENTRY_HEALTH.get(_entry_key(e)) or {}
+    if h.get("latency"):
+        return h["latency"]
+    m = (e.get("model") or "").lower(); b = (e.get("base_url") or "").lower()
+    if "localhost" in b or "127.0.0.1" in b: return 0.5
+    if "groq" in b: return 1.0
+    if "flash" in m or "haiku" in m: return 1.5
+    if "mini" in m or "lite" in m or "nano" in m: return 2.0
+    if "deepseek" in b or "mistral" in b: return 3.0
+    return 4.0
 
 
 def pick_model(settings, task):
@@ -179,12 +239,25 @@ def _provider_msg(detail, fallback=""):
     return msg or fallback
 
 
+def _is_reasoning_model(model):
+    m = (model or "").lower()
+    if re.match(r"^o[134](-|$)", m):
+        return True
+    return any(w in m for w in ("gpt-oss", "reasoner", "reasoning", "thinking", "qwq", "deepseek-r1"))
+
+
 def chat(settings, system, user, max_tokens=900, timeout=45, model=None, base_url=None, api_key=None, temperature=0.4):
     """POST {base}/chat/completions for one specific endpoint. Raises on error.
 
-    Transient failures (429/5xx/network) retry once on the same entry;
-    auth/model errors (401/400/404) fail fast so pool fallthrough and the
-    setup test surface the real provider message immediately."""
+    Reasoning models (Groq gpt-oss, o-series, R1…) are sent with low
+    reasoning effort where the provider supports it — otherwise they burn
+    the whole token budget thinking and return ZERO content with
+    finish_reason=length (measured: 1398/1400 reasoning tokens on Groq,
+    fixed by reasoning_effort=low -> 27). A length-truncated empty reply
+    retries once with doubled budget. Retry policy otherwise: ONLY
+    rate-limit signals (429, and transient 503 capacity) retry the same
+    model after Retry-After; every other failure fails FAST so chat_auto
+    immediately tries the next model."""
     base = _norm_base_url(base_url if base_url is not None else settings.get("ai_base_url"))
     _key = (api_key if api_key is not None else settings.get("ai_api_key", "") or "").strip()
     _model = (model or settings.get("ai_model", "gpt-4o-mini") or "").strip()
@@ -193,12 +266,19 @@ def chat(settings, system, user, max_tokens=900, timeout=45, model=None, base_ur
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         "max_tokens": max_tokens, "temperature": temperature,
     }
+    _reasoning = _is_reasoning_model(_model)
+    _effort_applied = False
     if "openrouter.ai" in base:
         # Free/router reasoning models otherwise spend the whole token budget
         # thinking out loud and never emit the answer; low effort keeps them
         # on-task (extraction/small drafts do not need deep reasoning).
         _body["reasoning"] = {"effort": "low"}
-    body = json.dumps(_body).encode()
+        _effort_applied = True
+    elif _reasoning and ("groq.com" in base or "openai.com" in base):
+        _body["reasoning_effort"] = "low"
+        _effort_applied = True
+    if _reasoning and not _effort_applied:
+        _body["max_tokens"] = max(max_tokens, 2600)
     _headers = {
         "Content-Type": "application/json",
         # Python-urllib's default UA is bot-flagged (e.g. Groq/Cloudflare 403
@@ -207,43 +287,64 @@ def chat(settings, system, user, max_tokens=900, timeout=45, model=None, base_ur
     }
     if _key:
         _headers["Authorization"] = f"Bearer {_key}"
-    raw = None
-    for _attempt in range(2):
-        req = urllib.request.Request(base + "/chat/completions", data=body, method="POST", headers=_headers)
+
+    def _request_once(_b):
+        _data_body = json.dumps(_b).encode()
+        for _attempt in range(2):
+            req = urllib.request.Request(base + "/chat/completions", data=_data_body, method="POST", headers=_headers)
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    return json.loads(r.read().decode("utf-8", "ignore"))
+            except urllib.error.HTTPError as e:
+                detail = ""
+                try: detail = e.read().decode("utf-8", "ignore")
+                except Exception: pass
+                if e.code in (429, 503) and _attempt == 0:
+                    _wait = 4.0 if e.code == 429 else 2.5
+                    try:
+                        _ra = float(((e.headers or {}).get("Retry-After") or ""))
+                        if _ra > 0: _wait = min(20.0, _ra)
+                    except Exception:
+                        pass
+                    time.sleep(_wait); continue
+                raise RuntimeError(f"provider HTTP {e.code}: {_provider_msg(detail, e.reason)}"[:300]) from None
+            except urllib.error.URLError as e:
+                # No same-model retry: chat_auto falls through to the next model.
+                raise RuntimeError(f"connection failed: {e.reason}") from None
+
+    def _extract(_data):
+        # Provider error payloads (OpenRouter etc.) arrive as a top-level
+        # "error" even with HTTP 200 — surface instead of a KeyError.
+        if isinstance(_data, dict) and _data.get("error"):
+            err = _data["error"]
+            msg = err.get("message") if isinstance(err, dict) else str(err)
+            raise RuntimeError(f"provider error: {msg}"[:300])
+        _choices = (_data or {}).get("choices") or []
+        if not _choices:
+            raise RuntimeError("provider returned no choices: " + json.dumps(_data)[:200])
+        _choice = _choices[0] or {}
+        _msg = _choice.get("message") or {}
+        _content = _msg.get("content")
+        if isinstance(_content, list):
+            _content = "".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in _content)
+        return (_content or ""), _choice.get("finish_reason"), _msg
+
+    data = _request_once(_body)
+    content, _finish, message = _extract(data)
+    if _finish == "length" and not content:
+        # Reasoning burned the whole budget (or output truncated to nothing):
+        # retry THIS model once with doubled budget (+low effort if the
+        # provider now accepts it) instead of falling back.
+        _b2 = dict(_body)
+        _b2["max_tokens"] = min(6000, int(_body.get("max_tokens") or max_tokens) * 2)
+        if _reasoning and not _effort_applied and ("groq.com" in base or "openai.com" in base):
+            _b2["reasoning_effort"] = "low"
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                raw = r.read()
-            break
-        except urllib.error.HTTPError as e:
-            # Real provider failures (401 bad key, 404 unknown model, 429 rate
-            # limit) arrive as HTTPError with the explanation in the body —
-            # surface it so "Test AI connection" tells the user what to fix.
-            detail = ""
-            try: detail = e.read().decode("utf-8", "ignore")
-            except Exception: pass
-            if e.code in (429, 500, 502, 503, 504) and _attempt == 0:
-                time.sleep(1.2); continue
-            raise RuntimeError(f"provider HTTP {e.code}: {_provider_msg(detail, e.reason)}"[:300]) from None
-        except urllib.error.URLError as e:
-            if _attempt == 0:
-                time.sleep(1.2); continue
-            raise RuntimeError(f"connection failed: {e.reason}") from None
-    data = json.loads(raw.decode("utf-8", "ignore"))
-    # Provider error payloads (OpenRouter etc.) arrive as a top-level "error"
-    # even with HTTP 200 — surface the message instead of a KeyError.
-    if isinstance(data, dict) and data.get("error"):
-        err = data["error"]
-        msg = err.get("message") if isinstance(err, dict) else str(err)
-        raise RuntimeError(f"provider error: {msg}"[:300])
-    choices = (data or {}).get("choices") or []
-    if not choices:
-        raise RuntimeError("provider returned no choices: " + json.dumps(data)[:200])
-    message = choices[0].get("message") or {}
-    content = message.get("content")
-    # Some providers return content as a list of parts; reasoning/free models
-    # may return content=None with the text only in reasoning_content.
-    if isinstance(content, list):
-        content = "".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in content)
+            _c2, _f2, _m2 = _extract(_request_once(_b2))
+            if _c2:
+                content, _finish, message = _c2, _f2, _m2
+        except Exception:
+            pass
     if not content:
         content = message.get("reasoning_content") or message.get("reasoning") or ""
     return _strip_think(content or "")
@@ -261,8 +362,10 @@ def _models_listed(entry):
         req = urllib.request.Request(base + "/models", headers=_headers)
         with urllib.request.urlopen(req, timeout=10) as r:
             data = json.loads(r.read().decode("utf-8", "ignore"))
-        ids = [m.get("id") for m in (data or {}).get("data") or [] if isinstance(m, dict)]
-        return entry.get("model") in ids if ids else None
+        # Some providers prefix ids ("models/gemini-…") — compare normalized.
+        ids = [str(m.get("id") or "").removeprefix("models/") for m in (data or {}).get("data") or [] if isinstance(m, dict)]
+        _want = str(entry.get("model") or "").removeprefix("models/")
+        return _want in ids if ids else None
     except Exception:
         return None
 
@@ -317,24 +420,55 @@ def preserve_pool_keys(new_pool, settings):
                 e["api_key"] = _old.get("api_key", "")
                 e["id"] = _old.get("id", e.get("id"))
         out.append(e)
+    # One paste per provider: a key saved on any entry fills blank siblings
+    # on the same host (presets of one provider share one account key).
+    # Seed from the SAVED pool first, then let incoming keys override.
+    _host_keys = {}
+    def _host_of(_u):
+        return _u.split("/")[2] if "://" in (_u or "") else (_u or "")
+    for e in old_pool:
+        if e.get("api_key"):
+            _host_keys[_host_of(e.get("base_url") or "")] = e["api_key"]
+    for e in out:
+        if e.get("api_key"):
+            _host_keys[_host_of(e["base_url"])] = e["api_key"]
+    for e in out:
+        if not e.get("api_key"):
+            _host = e["base_url"].split("/")[2] if "://" in e["base_url"] else e["base_url"]
+            if _host in _host_keys:
+                e["api_key"] = _host_keys[_host]
     return out
 
 
-def chat_auto(settings, task, system, user, max_tokens=900, timeout=45, temperature=0.4):
-    """Try available models in ability order until one answers.
+def chat_auto(settings, task, system, user, max_tokens=900, timeout=45, temperature=0.4, exclude_ids=()):
+    """Try available models in ranked (fast-first) order until one answers;
+    ANY failure (transport, timeout, provider error, empty reply) moves
+    straight to the next model. Entries in exclude_ids (keys from
+    _entry_key) are skipped — callers use this when a model answered with
+    unusable content so the retry asks a DIFFERENT model, not the same one.
     Returns (text, entry). Raises the last error when all fail."""
-    ranked = rank_pool(settings, task)
+    _exclude = set(exclude_ids or ())
+    ranked = [e for e in rank_pool(settings, task) if _entry_key(e) not in _exclude]
     if not ranked: raise RuntimeError("no AI models configured")
     last = None
     for e in ranked[:4]:
+        _t0 = time.monotonic()
         try:
             text = chat(settings, system, user, max_tokens=max_tokens, timeout=timeout,
                         model=e["model"], base_url=e["base_url"], api_key=e["api_key"],
                         temperature=temperature)
+            _dt = time.monotonic() - _t0
+            _h = _ENTRY_HEALTH.setdefault(_entry_key(e), {"fails": 0, "latency": 0})
+            _h["fails"] = 0
+            _h["latency"] = _dt if not _h.get("latency") else (_h["latency"] * 0.7 + _dt * 0.3)
             if text:
                 return text, e
             last = RuntimeError(f"model {e['model']} returned an empty reply")
+            _h["fails"] = _h.get("fails", 0) + 1
         except Exception as ex:
+            _h = _ENTRY_HEALTH.setdefault(_entry_key(e), {"fails": 0, "latency": 0})
+            _h["fails"] = _h.get("fails", 0) + 1
+            _h["latency"] = time.monotonic() - _t0
             last = ex
     raise last
 
@@ -450,47 +584,96 @@ from . import generator as _generator
 _meaningful = _generator._meaningful
 
 
+LAST_GEN_ERROR = ""
+_GEN_LOCK = threading.Lock()
+
 def generate_application(settings, profile, job, attachments=(), style="standard", avoid_bodies=()):
     """Returns validated dict or None (caller falls back to local template).
-    Two attempts at rising temperature: the second (stricter, more varied)
-    only runs when the first reply was unusable, so a flaky reasoning model
-    cannot silently downgrade every application to the local template."""
-    if not configured_for(settings, "generation"): return None
+    Fast-first, next-model-on-any-failure: each attempt asks a DIFFERENT
+    model (tried entries are excluded), transport errors fall through
+    inside chat_auto, and the local template is only reached after every
+    configured model has been tried. Calls are serialized so parallel
+    pipeline workers cannot burst free-tier rate limits into 429s.
+    On failure, LAST_GEN_ERROR records why (provider message / unusable
+    reply from model X / all rate-limited) for the activity log."""
+    global LAST_GEN_ERROR
+    if not configured_for(settings, "generation"):
+        LAST_GEN_ERROR = "no AI models configured"
+        return None
     _payload = {"confirmed_facts": _facts(profile),
                 "job": {k: job.get(k, "") for k in ("title", "company", "location", "description")},
                 "attachments": list(attachments)}
+    try:
+        _jw = _generator._job_words(job)
+        _rel = _generator._highlights(profile.get("experience", ""), 5, _jw)
+        _reqs = _generator.job_requirement_sentences(
+            job, [profile.get("summary", ""), profile.get("skills", ""), profile.get("experience", "")])
+        _lead, _lsrc = _generator.lead_sentence(profile, job)
+        if _rel: _payload["most_relevant_experience_for_this_job"] = _rel
+        if _reqs: _payload["job_requirements_to_address"] = _reqs
+        if _lead: _payload["strongest_opening_fact"] = _lead
+    except Exception:
+        pass
     _avoid = [str(b)[:350] for b in (avoid_bodies or []) if str(b or "").strip()][:3]
     if _avoid:
         _payload["previous_applications_do_not_copy"] = _avoid
     user = json.dumps(_payload, ensure_ascii=False)[:10000]
     system = GEN_SYSTEM + ((" " + _STYLE_GUIDANCE[style]) if style in _STYLE_GUIDANCE else "")
+    system += (" TAILORING DATA: lead with the most relevant experience for THIS job "
+               "(payload most_relevant_experience_for_this_job / strongest_opening_fact) — "
+               "rewrite those facts toward the duties in job_requirements_to_address, naming "
+               "them. Never open by dumping the generic summary; never use stock phrases "
+               "('I would welcome the opportunity to discuss how my background fits this "
+               "role', 'Recent highlights:' as a default heading, 'Please find my CV "
+               "attached for your consideration' as the only CV reference) — vary openings, "
+               "headings, structure and closings so no two applications read alike.")
     if _avoid:
         system += (" Previous applications were already sent for OTHER jobs (samples in the "
                    "payload): deliberately differ from them in opening line, structure, "
                    "headings and closing — repeated wording across applications looks "
                    "automated to employers.")
-    for _attempt, _temp in ((0, 0.55), (1, 0.7)):
-        _sys = system if _attempt == 0 else system + (
-            " NOTE: a previous reply was unusable (not valid JSON, placeholder or empty). "
-            "Reply with ONLY the complete JSON object now — full sentences, no placeholders, "
-            "no prose before or after it.")
-        try:
-            text, _entry = chat_auto(settings, "generation", _sys, user,
-                                     max_tokens=1400, temperature=_temp)
+    _tried, _errors = [], []
+    with _GEN_LOCK:
+        for _attempt in range(4):
+            _temp = 0.55 if _attempt == 0 else 0.7
+            _sys = system if _attempt == 0 else system + (
+                " NOTE: a previous reply was unusable (not valid JSON, placeholder or empty). "
+                "Reply with ONLY the complete JSON object now — full sentences, no placeholders, "
+                "no prose before or after it.")
+            try:
+                text, _entry = chat_auto(settings, "generation", _sys, user,
+                                         max_tokens=1400, timeout=20, temperature=_temp,
+                                         exclude_ids=tuple(_tried))
+            except Exception as ex:
+                _errors.append(str(ex))
+                break  # chat_auto already tried every remaining model
+            _tried.append(_entry_key(_entry) if isinstance(_entry, dict) else str(_entry))
             obj = _parse_json_obj(_strip_think(text))
-        except Exception:
-            continue
-        if not isinstance(obj, dict): continue
-        if not _meaningful(obj.get("body"), 80, 15): continue
-        body = _strip_signoff(str(obj["body"]).strip()[:8000], profile)
-        if not _meaningful(body, 80, 15): continue
-        subject = str(obj.get("subject") or "").strip() or f"Application for {job.get('title','the role')}"
-        if not _meaningful(subject, 5, 2):
-            subject = f"Application for {job.get('title','the role')}"
-        cover = str(obj.get("cover_letter") or "").strip()
-        if not _meaningful(cover, 80, 15):
-            cover = body
-        return {"subject": subject[:200], "body": body, "cover_letter": cover[:8000]}
+            if not isinstance(obj, dict):
+                _errors.append(f"unusable reply from {(_entry or {}).get('model')}")
+                continue
+            # Substantive-body bar: free models love returning a 2-sentence
+            # stub that technically "answers" — that is unusable, fall
+            # through to the NEXT model instead of accepting it.
+            if not _meaningful(obj.get("body"), 300, 40):
+                _errors.append(f"placeholder/short body from {(_entry or {}).get('model')}")
+                continue
+            body = _strip_signoff(str(obj["body"]).strip()[:8000], profile)
+            if not _meaningful(body, 260, 35):
+                _errors.append(f"placeholder/short body from {(_entry or {}).get('model')}")
+                continue
+            subject = str(obj.get("subject") or "").strip() or f"Application for {job.get('title','the role')}"
+            if not _meaningful(subject, 5, 2):
+                subject = f"Application for {job.get('title','the role')}"
+            cover = str(obj.get("cover_letter") or "").strip()
+            if not _meaningful(cover, 80, 15):
+                cover = body
+            LAST_GEN_ERROR = ""
+            return {"subject": subject[:200], "body": body, "cover_letter": cover[:8000]}
+    if _errors and all(("429" in _e or "rate" in _e.lower()) for _e in _errors):
+        LAST_GEN_ERROR = "all configured AI models rate-limited: " + "; ".join(_errors)[:240]
+    else:
+        LAST_GEN_ERROR = "; ".join(_errors)[:300] or "unusable reply"
     return None
 
 
@@ -505,7 +688,7 @@ def summarize_match(settings, profile, job, match):
                        "evidence": expl, "missing_or_uncertain": miss,
                        "job_title": job.get("title"), "company": job.get("company")}, ensure_ascii=False)
     try:
-        text, _e = chat_auto(settings, "matching", MATCH_SYSTEM, user, max_tokens=220)
+        text, _e = chat_auto(settings, "matching", MATCH_SYSTEM, user, max_tokens=220, timeout=25)
         return text or None
     except Exception: return None
 
@@ -534,12 +717,17 @@ DOC_SYSTEM = ("You are JobPilot's Document Agent: an expert CV analyst. Extract 
 def extract_profile(settings, text):
     if not configured_for(settings, "document") or not (text or "").strip(): return None
     obj = None
+    _tried = []
     for _budget in (1200, 2500, 4500):  # reasoning models can burn early budgets thinking instead of answering
         try:
-            raw, _e = chat_auto(settings, "document", DOC_SYSTEM, text[:16000], max_tokens=_budget)
+            raw, _e = chat_auto(settings, "document", DOC_SYSTEM, text[:16000], max_tokens=_budget,
+                                timeout=30, exclude_ids=tuple(_tried))
+            if isinstance(_e, dict):
+                _tried.append(_entry_key(_e))  # unusable reply -> next retry asks a DIFFERENT model
             obj = _parse_json_obj(_strip_think(raw))
         except Exception:
             obj = None
+            break  # chat_auto already tried every remaining model
         if isinstance(obj, dict) and obj: break
     if not isinstance(obj, dict) or not obj: return None
     allowed = {"full_name","email","phone","location","languages","skills","education","experience",
@@ -644,13 +832,17 @@ def generate_custom_template(settings, text, local=None):
     _user = (("Built-in parser facts (grounding, may be imperfect): " + json.dumps(_ground, ensure_ascii=False) + "\n\nCV:\n")
              if _ground else "CV:\n") + text[:16000]
     obj, _entry = None, None
+    _tried = []
     for _budget in (1500, 3000, 4500):
         try:
             raw, _entry = chat_auto(settings, "document", CUSTOM_TEMPLATE_SYSTEM, _user,
-                                    max_tokens=_budget)
+                                    max_tokens=_budget, timeout=30, exclude_ids=tuple(_tried))
+            if isinstance(_entry, dict):
+                _tried.append(_entry_key(_entry))
             obj = _parse_json_obj(_strip_think(raw))
         except Exception:
             obj = None
+            break  # every remaining model already tried inside chat_auto
         if isinstance(obj, dict) and obj.get("target_titles"):
             break
     if not isinstance(obj, dict) or not obj.get("target_titles"):
@@ -944,7 +1136,7 @@ INBOX_SYSTEM = 'Classify this employer email into exactly one of: ' + ", ".join(
 def classify(settings, subject, excerpt):
     if not configured_for(settings, "inbox"): return None
     try:
-        out, _e = chat_auto(settings, "inbox", INBOX_SYSTEM, f"Subject: {subject}\n{excerpt or ''}"[:1500], max_tokens=20)
+        out, _e = chat_auto(settings, "inbox", INBOX_SYSTEM, f"Subject: {subject}\n{excerpt or ''}"[:1500], max_tokens=20, timeout=20)
         out = out.strip()
     except Exception: return None
     for c in CATEGORIES:

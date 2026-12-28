@@ -1,5 +1,49 @@
 # Changelog
 
+## v1.1.31 - Fast-first AI with next-model fallthrough; relevance-led applications
+
+### Fixes
+- **AI generation no longer stalls on slow models or re-asks failing ones:**
+  free-router/reasoning entries are demoted in pool ranking (measured
+  latency + consecutive-failure health now feeds the ranking), generation
+  timeouts drop to 20s, and — critically — an unusable reply (unparseable,
+  placeholder, empty) now falls through to the NEXT model with the tried
+  entry excluded, instead of retrying the same model. The only same-model
+  retry left is rate limiting (HTTP 429 honours Retry-After, capped 20s);
+  every other failure fails fast to the next model. Generation calls are
+  serialized behind a lock so parallel pipeline workers cannot burst
+  free-tier limits into 429s. Fallbacks are logged with the exact reason
+  (`LAST_GEN_ERROR`: provider message, unusable reply from model X, or
+  all-models-rate-limited) instead of a generic shrug. Local-template
+  fallback remains only as the last resort after every configured model
+  has been tried.
+- **More free models preconfigured, and Groq reasoning fixed at the source:**
+  live diagnosis showed Groq's gpt-oss burning its entire token budget on
+  reasoning (1398/1400 tokens, zero content). `reasoning_effort=low` is now
+  sent for gpt-oss/o-series on Groq/OpenAI (reasoning tokens 1398→27, full
+  tailored body in <1s), length-truncated empty replies retry once with
+  doubled budget, and only 429/503 retry the same model. New seeded
+  presets (verified against providers' live model lists + a real
+  generation call): Groq GPT-OSS 120B, Groq Qwen 3.8 27B, OpenRouter GLM
+  5.3 Free, Gemma 4 31B Free, Nemotron Lightning Free — appended to
+  existing installs' pools too, keyless until you paste the provider key
+  once (it then propagates to that provider's sibling models on save).
+- **Qualified-only draft preparation (saves model calls):** locally, only
+  eligible (70+) jobs are auto-prepared now. Review-band (55-69) jobs stay
+  scored/listed for manual preparation instead of spending AI generation
+  on borderline drafts (opt back in via Settings → Automation → Draft
+  preparation). Cloud runs already only prepare post-gate-qualified jobs.
+- **Applications lead with the experience THIS job needs:** a relevance
+  engine (`generator.lead_sentence`, job-reworded highlight ranking,
+  `job_requirement_sentences`) picks the strongest-matching experience
+  sentence to open with — e.g. loan repayments/delinquencies/portfolio
+  work for a collections posting instead of a treasury summary dump.
+  The AI prompt receives the pre-ranked relevant experience and the
+  posting's requirement lines as grounding, with stock phrases banned;
+  a relevance guardrail in `_generate_smart` rejects a fluent-but-generic
+  AI draft when the tailored local draft covers the posting's wording
+  better. Same path locally and in cloud runs.
+
 ## v1.1.30 - First-run fixes: no scans before setup, extensive CV analysis, installer hardening
 
 ### Fixes

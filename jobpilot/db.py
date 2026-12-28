@@ -460,9 +460,6 @@ DEFAULT_SETTINGS = {
     # Score bands themselves live in matching.band_for (Strong 85 / Good 70
     # / Review 55); match_threshold above is the user's own review floor.
     "skills_coverage_pct": "60",
-    # Qualified-only draft preparation (model-cost saving): only eligible
-    # (70+) jobs are auto-prepared; Review-band drafts are opt-in.
-    "prepare_review_band_drafts": "false",
     # User-created profession templates (JSON list; built-ins live in
     # jobpilot/professions.py). Created from a CV with AI, or manually.
     "custom_profession_templates": "[]",

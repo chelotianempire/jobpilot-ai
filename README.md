@@ -102,12 +102,16 @@ python-docx if installed and degrades gracefully if not.
   sends approved ones concurrently. The status-icon panel shows live
   bucket counters (fetched · converted · auto-approved · sent ·
   duplicates skipped).
-- **Approval modes** (Settings): *Manual* — drafts wait for your
-  **Approve** button (per-row in Applications, or Approve & send in the
-  detail view; the backend refuses to send unapproved drafts). *Hybrid* —
-  the agent auto-approves eligible 85+ matches and queues the send.
-  *Auto* — same at your match threshold. Email setup is still mandatory
-  before anything actually sends.
+- **Approval modes** (Settings): *Hybrid* — the agent auto-approves
+  eligible 85+ matches and queues the send; other prepared drafts wait
+  for your **Approve** button (per-row in Applications, or Approve &
+  send in the detail view; the backend refuses to send unapproved
+  drafts). *Auto* — same at your match threshold. Relevant jobs at your
+  threshold are auto-prepared (profession gate: irrelevant titles and
+  student-only postings are never drafted); internships/attachments are
+  never unattended-auto-approved — cloud runs skip them entirely and
+  local runs leave them awaiting approval. Email setup is still
+  mandatory before anything actually sends.
 - Every status change is written to the application timeline.
 
 ## Optional: AI agents

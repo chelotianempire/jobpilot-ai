@@ -1095,7 +1095,7 @@ async function loadSettings(){
     if(f.type==="password" || f.type==="checkbox" || f.type==="file") return;
     if(f.name in s) f.value = s[f.name] ?? "";
   });
-  const am = document.querySelector('[name="automation_mode"]'); if(am) am.value = s.automation_mode||"hybrid";
+  const am = document.querySelector('[name="automation_mode"]'); if(am) am.value = (s.automation_mode==="auto" ? "auto" : "hybrid");
   ["generation","document","matching","inbox"].forEach(a=>{
     const c = document.querySelector(`[name="agent_ai_${a}"]`); if(c) c.checked = s["agent_ai_"+a] !== "false";
   });

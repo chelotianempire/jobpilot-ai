@@ -1,4 +1,4 @@
-JobPilot AI v1.1.31 - quick start
+JobPilot AI v1.1.32 - quick start
 ================================
 
 1. Double-click JobPilotAI.exe
@@ -69,6 +69,20 @@ v1.1.19 fixes the Cloud Hub "Pause schedule" button: GitHub needs PUT for
 enable/disable, and a POST produced a misleading 404. Daily cloud reports now
 cover only work since the last successful report, so yesterday's activity is
 not repeated today.
+
+v1.1.32 makes preparation fully automated: the Manual approval mode is
+removed (Settings offers Hybrid — auto-approve strong 85+ matches — and
+Auto only; older saved values become Hybrid). Relevant Review-band jobs
+at your match threshold are auto-prepared again as awaiting-approval
+drafts — the profession gate still blocks unrelated titles, and postings
+requiring current student enrolment are never auto-prepared. Internships
+and attachments are excluded by the cloud eligibility gate itself — cloud
+runs never assess or send them (discovery locally still lists them), the
+awaiting-draft sweep leaves local drafts for your own approval, and
+locally their drafts always wait for your Approve button. Graduate
+trainee roles are unaffected. Every email is AI-drafted and fine-tuned
+to its own posting (a generic AI draft is re-asked with that job's duties
+named); the local draft is only a last-resort fallback.
 
 v1.1.31 makes AI generation fast and job-relevant: models are tried
 fastest-first (Groq/Gemini-class before slow free routers), any model

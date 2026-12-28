@@ -186,6 +186,12 @@ def _cloud_requirements_met(job, res, profile):
     # retitle first, so this only fires when no specific role is evidenced.
     if _is_generic_title(job.get("title") or ""):
         reasons.append("vague/generic posting title — no specific role evidenced")
+    # Internships/attachments are excluded from cloud eligibility outright
+    # (v1.1.32): they may be discovered/listed in local runs, but a cloud run
+    # never assesses them as sendable. Hard reason — the AI judge cannot
+    # override it (not a soft skills/title reason).
+    if _is_internship(job):
+        reasons.append("internship/attachment posting — excluded from cloud eligibility")
     need = _required_years(text)
     have = _years((profile.get("experience", "") or "") + " " + (profile.get("summary", "") or "")
                   + " " + (profile.get("cv_text") or "")) or 0
@@ -262,14 +268,25 @@ def _local_prepare_ok(job, res, profile):
     (role=9, score=58) were prepared from exactly that. Locally the strict
     cloud gate only guarded unattended sends, so nothing stopped them.
 
-    A draft is auto-prepared only when the title itself matches a target
-    role (role=15 / exact phrase hit), or — for variant titles the phrase
-    list misses ('Finance & Administration Assistant' vs target 'Finance
-    Assistant') — the score is strong (>=70) AND the full cloud
-    requirements gate passes. Blocked jobs stay scored/listed and can
+    A draft is auto-prepared only when the job is RELEVANT to this profile:
+    the title itself matches a target role (role=15 / exact phrase hit), or
+    — for variant titles the phrase list misses ('Finance & Administration
+    Assistant' vs target 'Finance Assistant') — the full cloud requirements
+    gate passes (its title check via a significant-word role match plus
+    coverage/years/education). Score threshold stays the user's own (55):
+    relevance decides preparation, not the 70+ eligibility band. Postings
+    that hard-require current student enrolment are never auto-prepared
+    either (the NHC attachee case). Blocked jobs stay scored/listed and can
     still be prepared manually from the Jobs page; they are simply never
     drafted (or auto-sent) unattended.
     Returns (ok, reasons[])."""
+    # Student-enrolment postings: only a currently-enrolled student with an
+    # institution introduction letter can take these, whatever the title.
+    _jtext = " ".join(str((job or {}).get(k) or "") for k in ("title", "description", "requirements")).lower()
+    if re.search(r"continuing student|current student|enrolled student|must be a student|"
+                 r"student pursuing|pursuing a (degree|diploma|certificate)|"
+                 r"introduction letter from|valid introduction letter|for students only", _jtext):
+        return False, ["posting requires current student enrolment"]
     comps = (res or {}).get("components") or {}
     try:
         if comps.get("role", 0) >= 15 or _title_phrase_hit(job, profile):
@@ -281,7 +298,7 @@ def _local_prepare_ok(job, res, profile):
         met, why = _cloud_requirements_met(job, res, profile)
     except Exception:
         met, why = False, []
-    if met and (res or {}).get("score", 0) >= 70:
+    if met:
         return True, []
     return False, reasons + [r for r in (why or []) if r not in reasons]
 
@@ -479,7 +496,7 @@ def _append_match_note(job_id, note):
 # Bump _RECHECK_POLICY whenever eligibility policy changes (gates/skills/
 # judge rules): previously rechecked failed drafts become candidates again
 # under the new fingerprint, unchanged ones are skipped without loops.
-_RECHECK_POLICY = "eligibility-recheck-v4-localpreparegate"
+_RECHECK_POLICY = "eligibility-recheck-v5-internshipgate"
 # Bump when the AI judge system prompt/payload policy changes so stale
 # cached verdicts (14d) under the old key are never reused.
 _AI_JUDGE_CACHE_PREFIX = "ai-gate-judge:v2-financetrack:"
@@ -784,6 +801,36 @@ def _generate_smart(settings, profile, job, attachments, style="standard"):
                     return sum(1 for _w in _jw if _w in _bl)
                 _local = generator.generate(profile, job, attachments, style=style)
                 if _rel(got["body"]) + 3 < _rel(_local["body"]):
+                    # Tailoring retry (v1.1.32): every email is AI-drafted and
+                    # fine-tuned to THIS job — a generic AI draft is re-asked
+                    # ONCE with corrective guidance naming the posting's own
+                    # requirements and the candidate's most relevant facts.
+                    # The relevance-ranked local draft is only the last resort
+                    # when the retry also misses the posting.
+                    _retry = None
+                    try:
+                        _reqs2 = generator.job_requirement_sentences(
+                            job, [profile.get("summary", ""), profile.get("skills", ""),
+                                  profile.get("experience", "")], limit=3)
+                        _lead2, _ls2 = generator.lead_sentence(profile, job)
+                        _guide = ("CORRECTION — your previous draft was generic and ignored this posting. "
+                                  "Rewrite from scratch for THIS job: lead with this confirmed fact: "
+                                  + (_lead2 or "the experience most relevant to the duties below")
+                                  + ". Address these posting requirements BY NAME: "
+                                  + ("; ".join(_reqs2) if _reqs2 else (job.get("title") or "the role"))
+                                  + ". Different opening, structure and closing from the previous draft; "
+                                  "no stock phrases.")
+                        _retry = llm.generate_application(
+                            settings, profile, job, attachments, style=style,
+                            avoid_bodies=list(_avoid) + [got.get("body") or ""],
+                            extra_guidance=_guide)
+                    except Exception:
+                        _retry = None
+                    if _retry and generator.draft_is_complete(_retry) \
+                            and _rel(_retry["body"]) + 3 >= _rel(_local["body"]):
+                        db.log_activity("ai", "Generation Agent (AI) re-drafted application to fit posting",
+                                        f"{job.get('title','')} at {job.get('company','')} · model {model}")
+                        return _retry
                     db.log_activity("ai", "Generation Agent draft ignored relevant experience — using tailored local draft",
                                     f"{job.get('title','')} at {job.get('company','')} · AI model {model}")
                     return _local
@@ -864,7 +911,7 @@ class Agent:
                 "applications_created": 0, "auto_approved": 0, "sent": 0, "send_failed": 0,
                 "handoffs": 0, "duplicates_skipped": 0, "in_bucket": 0, "sending_now": 0,
                 "cloud_skipped_no_email": 0, "cloud_skipped_below": 0, "cloud_skipped_expired": 0,
-                "cloud_skipped_requirements": 0, "local_gate_skipped": 0, "stale_skipped": 0, "search_skipped": 0,
+                "cloud_skipped_requirements": 0, "cloud_skipped_internship": 0, "local_gate_skipped": 0, "stale_skipped": 0, "search_skipped": 0,
                 "fresh_24h": 0, "fresh_7d": 0, "fresh_30d": 0, "fresh_undated": 0,
                 "career_page_failures": 0,
                  "fresh_skipped_seen": 0, "fresh_skipped_no_email": 0, "fresh_skipped_applied": 0,
@@ -1143,6 +1190,13 @@ class Agent:
             job = {**job, "apply_email": email}
             job = _retitle_generic_job(job, profile)
             if auto_send:
+                # Internships/attachments are never unattended-auto-approved
+                # (v1.1.32): leave the manual handoff for the user — the cloud
+                # run neither converts it to a sendable draft nor queues a send.
+                if _is_internship(job):
+                    _append_match_note(job["id"], "Internship/attachment — skipped by cloud auto-approve (manual handoff left for you)")
+                    self._pipe_inc("cloud_skipped_internship")
+                    blocked += 1; continue
                 # Unattended send: same strict gate as freshly discovered jobs
                 # (threshold + recommendation + senior/experience/skills/title/education).
                 _res = score_job(profile, job)
@@ -1333,6 +1387,10 @@ class Agent:
             if not discovery.hunt_title_match(profile, job) \
                     and int((res.get("components") or {}).get("role") or 0) < 9:
                 continue
+            # Internships/attachments: never a cloud fallback draft (v1.1.32) —
+            # unattended runs skip them entirely, same as fresh discoveries.
+            if _is_internship(job):
+                continue
             try:
                 app = prepare_application(job["id"], db.get_profile(), auto_approve=False)
             except Exception as e:
@@ -1498,7 +1556,9 @@ class Agent:
         reopened once for that AI recheck.
         the reason recorded and the job marked closed — so the awaiting
         queue only holds actionable drafts. CV-only failures stay awaiting
-        (fixable by uploading the CV). Nothing sends on checklist alone."""
+        (fixable by uploading the CV). Nothing sends on checklist alone.
+        Internship/attachment drafts are never auto-approved by this sweep
+        (v1.1.32) — they stay Awaiting for the user's own approval."""
         stats = {"checked": 0, "approved": 0, "queued": 0, "blocked": 0, "closed_dup": 0, "discarded": 0}
         if not _cloud_mode():
             return stats
@@ -1592,6 +1652,14 @@ class Agent:
             _old_title = job.get("title") or ""
             job = _retitle_generic_job(job, profile)
             _retitled = bool((job.get("title") or "") != _old_title)
+            if _is_internship(job):
+                # Internships/attachments are never unattended-auto-approved
+                # (v1.1.32): keep the draft Awaiting for the user's own
+                # decision — not discarded, not sent by the cloud sweep.
+                self._pipe_inc("cloud_skipped_internship")
+                _append_match_note(job["id"], "Internship/attachment — skipped by cloud auto-approve sweep (draft left awaiting your approval)")
+                stats["blocked"] += 1
+                continue
             try:
                 res = score_job(profile, job)
             except Exception:
@@ -2422,6 +2490,11 @@ class Agent:
         threshold = int(settings.get("match_threshold") or profile.get("match_threshold") or 55)
         cloud = _cloud_mode()
         if cloud: mode = "auto"  # unattended: eligible at threshold auto-approves + sends; no human queue
+        # Automation-only (v1.1.32): the manual/approval-first mode is gone —
+        # any legacy value normalizes to Hybrid so relevant jobs at the
+        # user's threshold (55) are always auto-prepared.
+        if mode not in ("hybrid", "auto"):
+            mode = "hybrid"
         existing = db.row("SELECT id FROM applications WHERE job_id=?", (job_id,))
         if existing:
             _mark_fresh_state(job_id, "applied", "application already exists")
@@ -2462,6 +2535,12 @@ class Agent:
             (mode == "auto" and res["score"] >= threshold)))
         if mode in ("hybrid", "auto") and eligible and res["score"] >= threshold:
             if cloud:
+                # Internships/attachments are never unattended-auto-approved
+                # (v1.1.32): skip entirely in cloud runs — no draft, no send.
+                if _is_internship(job):
+                    self._pipe_inc("cloud_skipped_internship")
+                    _mark_fresh_state(job_id, "reviewed", "internship/attachment — skipped by unattended cloud run", 24)
+                    return res
                 # Strict unattended gate first: senior/unmatched/underqualified
                 # roles are skipped before any email enrichment or sending.
                 _met, _reasons = _cloud_requirements_met(job, res, profile)
@@ -2539,7 +2618,11 @@ class Agent:
                                     f"Not auto-prepared (title/requirements gate): {job.get('title','')} at {job.get('company','')}",
                                     "Local prepare gate: " + "; ".join(_prep_why[:3]))
                     return res
-                if auto_approve:
+                if auto_approve and _is_internship(job):
+                    auto_approve = False
+                    _append_match_note(job_id,
+                                       "Internship/attachment — auto-approve withheld (draft awaiting approval)")
+                elif auto_approve:
                     _met, _why = _cloud_requirements_met(job, res, profile)
                     if not _met:
                         auto_approve = False
@@ -2615,17 +2698,7 @@ class Agent:
             self._pipe_inc("cloud_skipped_below")  # below eligible/threshold: skipped unattended, never queued for a human
             _mark_fresh_state(job_id, "reviewed", "below unattended threshold", 24)
         elif mode in ("hybrid", "auto") and res["score"] >= 55 and res["recommendation"] != "exclude":
-            # Qualified-only preparation (v1.1.31, model-cost saving): by
-            # default ONLY eligible (70+) jobs are auto-prepared above.
-            # Review-band jobs stay scored/listed for manual preparation
-            # instead of spending AI generation on borderline drafts.
-            # Opt in via Settings -> "Also draft Review-band jobs".
-            if str(settings.get("prepare_review_band_drafts") or "").strip().lower() not in ("1", "true", "yes"):
-                self._pipe_inc("local_gate_skipped")
-                _mark_fresh_state(job_id, "reviewed",
-                                  "review band — not auto-prepared (qualified-only preparation)", 24)
-                return res
-            # Review band (55-69, or below a raised threshold): prepare a draft
+            # Review band (55-69, at the user's own threshold): prepare a draft
             # for the user's approval so live scans always surface CV-relevant
             # applications to review. NEVER auto-approved/sent from here —
             # sending stays gated on approval (see submit_application).
@@ -3320,6 +3393,18 @@ def _is_generic_title(title):
         core.startswith(p) for p in _GENERIC_TITLE_PREFIXES)
 
 
+def _is_internship(job):
+    """Internship/attachment/apprenticeship posting (title-led, with a couple
+    of unambiguous description phrases). Graduate TRAINEE programmes are
+    salaried entry roles and deliberately do NOT match — only true
+    intern/attachment posts are skipped by unattended auto-approval."""
+    title = ((job or {}).get("title") or "").lower()
+    if re.search(r"\b(intern|internship|internships|attachee|attache|apprentice|apprenticeship|industrial attachment)\b", title):
+        return True
+    desc = (((job or {}).get("description") or "") + " " + ((job or {}).get("requirements") or "")).lower()
+    return bool(re.search(r"industrial attachment|internship programme|internship program|attachment programme|attachment program", desc))
+
+
 def _draft_names_generic_role(subject="", body=""):
     """Generic role fragment a frozen draft names ('Application for Ongoing
     Recruitment - Jane Doe' / 'apply for the Ongoing Recruitment position'),
@@ -3684,7 +3769,11 @@ def _prepare_application_impl(job_id, profile, auto_approve=False):
                     gen, profile, job, email, att_bytes, att_names, method="email")
                 repairs.extend(_more)
         fails = checklist_failures(checks)
-        _approved = bool(auto_approve and not fails)
+        # Defence in depth (v1.1.32): internships/attachments are NEVER
+        # auto-approved by any caller — the draft waits for the user's
+        # own Approve. (Manual approval via the UI still works.)
+        _internship = _is_internship(job)
+        _approved = bool(auto_approve and not fails and not _internship)
         status = "Prepared" if _approved else "Awaiting approval"
         aid = db.new_id(); ts = db.now_iso()
         db.execute("""INSERT OR IGNORE INTO applications(id,job_id,status,method,recipient,subject,body,
@@ -4156,6 +4245,9 @@ def build_hub_status(last_mode="", last_result=None):
                         or settings.get("smtp_user") or "")
     except Exception:
         report_email = ""
+    _amode = settings.get("automation_mode") or profile.get("automation_mode") or ""
+    if _amode not in ("hybrid", "auto"):
+        _amode = "hybrid"  # automation-only (v1.1.32): legacy values normalize
     readiness = {
         "smtp_ready": bool(mailer.smtp_ready(settings)),
         "smtp_missing": list(mailer.smtp_missing(settings)),
@@ -4165,7 +4257,7 @@ def build_hub_status(last_mode="", last_result=None):
         "daily_report_time": settings.get("daily_report_time") or "18:00",
         "last_report_date": settings.get("last_report_date") or "",
         "sources": settings.get("sources") or profile.get("sources") or "",
-        "automation_mode": settings.get("automation_mode") or profile.get("automation_mode") or "",
+        "automation_mode": _amode,
     }
     profile_info = {k: (profile.get(k) or "") for k in (
         "full_name", "email", "target_titles", "apply_scope", "locations_pref",

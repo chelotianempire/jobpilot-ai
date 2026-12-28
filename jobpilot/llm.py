@@ -587,7 +587,8 @@ _meaningful = _generator._meaningful
 LAST_GEN_ERROR = ""
 _GEN_LOCK = threading.Lock()
 
-def generate_application(settings, profile, job, attachments=(), style="standard", avoid_bodies=()):
+def generate_application(settings, profile, job, attachments=(), style="standard", avoid_bodies=(),
+                         extra_guidance=""):
     """Returns validated dict or None (caller falls back to local template).
     Fast-first, next-model-on-any-failure: each attempt asks a DIFFERENT
     model (tried entries are excluded), transport errors fall through
@@ -632,6 +633,8 @@ def generate_application(settings, profile, job, attachments=(), style="standard
                    "payload): deliberately differ from them in opening line, structure, "
                    "headings and closing — repeated wording across applications looks "
                    "automated to employers.")
+    if extra_guidance:
+        system += " " + str(extra_guidance)
     _tried, _errors = [], []
     with _GEN_LOCK:
         for _attempt in range(4):

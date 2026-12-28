@@ -1,5 +1,39 @@
 # Changelog
 
+## v1.1.32 - Automation-only preparation; internships never auto-approved unattended
+
+### Fixes
+- **The Manual approval mode is gone — preparation is automated:**
+  Settings → Automation → Approval mode now offers only Hybrid (auto-approve
+  strong 85+; the rest wait for your Approve button) and Auto. Any legacy
+  `manual`/`approval` value saved by older versions normalizes to Hybrid, so
+  relevant jobs at your match threshold are always auto-prepared. The
+  "Draft preparation" opt-in is also removed (`prepare_review_band_drafts`
+  setting deleted): Review-band (55+) jobs are drafted again as awaiting-
+  approval drafts — **relevance decides preparation, not the eligibility
+  band**. The local profession gate still blocks unrelated titles, and now
+  variant titles pass on the full cloud requirements gate alone (no more
+  70+ floor for a gate-passing variant title). Postings that hard-require
+  current student enrolment (continuing-student / introduction-letter
+  wording) are never auto-prepared, whatever the title.
+- **Internships/attachments are excluded from cloud eligibility:**
+  the strict cloud gate itself rejects them (hard reason, never
+  AI-overridable), so a cloud run never assesses them as sendable — they
+  may still be discovered/listed locally. Cloud runs skip fresh ones
+  entirely (no draft, no send, counted as `cloud_skipped_internship`);
+  the cloud awaiting-draft sweep leaves locally-drafted ones Awaiting for
+  your own decision instead of auto-sending them; manual-handoff conversion
+  and the fallback draft skip them too. Locally they may be drafted but
+  auto-approval is always withheld. Graduate TRAINEE programmes are
+  salaried entry roles and are not affected.
+- **Every email is AI-drafted and fine-tuned to its own job:** a generic
+  AI draft that ignores the posting is now re-asked once with corrective
+  guidance naming that posting's duties/requirements and your most
+  relevant facts (previous draft fed back as do-not-copy) — the re-drafted
+  AI letter is stored; the relevance-ranked local draft is only the last
+  resort when the retry also misses the posting, instead of one standard
+  template being reused for all jobs.
+
 ## v1.1.31 - Fast-first AI with next-model fallthrough; relevance-led applications
 
 ### Fixes

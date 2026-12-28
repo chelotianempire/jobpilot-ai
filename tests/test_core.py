@@ -293,6 +293,38 @@ try:
     assert "delinquen" in _gs["body"].lower(), _gs["body"][:400]
 finally:
     _llmmod.configured_for, _llmmod.generate_application = _ocfg, _saved_genapp
+# AI tailoring retry (v1.1.32): a generic AI draft is re-asked once with
+# corrective guidance naming this posting's duties + the candidate's most
+# relevant facts — and the re-drafted AI letter (not the local template) is
+# what gets stored when the retry fits the posting.
+_tailored_body = ("Dear Fortune Credit team, I apply for the Loan and Collections Officers role. "
+    "Responsibilities include loan recovery and collections of overdue accounts, and I have "
+    "managed loan repayments and delinquencies for a portfolio while negotiating repayment plans "
+    "with customers in arrears and reducing delinquencies. Managing a loan portfolio, collections "
+    "of overdue accounts and negotiating repayment plans are my recent daily work: loan recovery, "
+    "credit follow-up with customers in arrears, and reducing delinquencies across the portfolio. "
+    "I would welcome an interview to discuss loan recovery and collections at Fortune Credit.")
+_tcalls2 = []
+def _gen_seq(*a, **k):
+    _tcalls2.append(k)
+    if len(_tcalls2) == 1:
+        return {"subject": "Application for Loan and Collections Officers - Jane Doe",
+                "body": ("Dear Hiring Team, I am writing to apply for the Loan and Collections Officers position. "
+                         "Treasury operations, accounts payable and reconciliations experience across many branches "
+                         "and offices with payments processing work. I would welcome the opportunity to discuss "
+                         "this role at interview. Thank you for your consideration."),
+                "cover_letter": "Dear Hiring Team, I am writing to apply. Treasury operations experience. Kind regards, Jane Doe"}
+    return {"subject": "Application for Loan and Collections Officers - Jane Doe",
+            "body": _tailored_body, "cover_letter": _tailored_body}
+_saved_gen2 = _llmmod.generate_application
+_llmmod.configured_for = lambda s, a: True
+_llmmod.generate_application = _gen_seq
+try:
+    _gs2 = _agent_llm._generate_smart({}, _prof_coll, _job_coll, [])
+    assert "delinquen" in _gs2["body"].lower() and "loan recovery" in _gs2["body"].lower(), _gs2["body"][:400]
+    assert len(_tcalls2) == 2 and "CORRECTION" in str(_tcalls2[1].get("extra_guidance") or ""), _tcalls2
+finally:
+    _llmmod.configured_for, _llmmod.generate_application = _ocfg, _saved_gen2
 # Clipped highlights drop the role/date header and never end mid-sentence with "…".
 _rich = dict(profile, experience=("Treasury Accountant, Fargo Group Kenya, July 2025 to July 2026, Treasury Operations: "
     "Managed cash balances across 21+ branches supporting KES 20M+ monthly transactions.; "
@@ -1198,17 +1230,10 @@ _review_job_id, _ = db.upsert_job({"title": "Accountant", "company": "ProbeCo",
     "source": "Probe"})
 try:
     _agent_mod.score_job, _agent_mod.prepare_application = _review_score, _fake_prepare
-    db.set_settings({"automation_mode": "hybrid", "prepare_review_band_drafts": "true"})
+    db.set_settings({"automation_mode": "hybrid"})
     _prep_calls.clear()
     _agent_mod.AGENT._score_and_maybe_apply(_review_job_id, db.get_profile(), db.get_settings())
     assert _prep_calls == [{"job_id": _review_job_id, "auto_approve": False}], _prep_calls
-    # Qualified-only (default): the same review-band job is NOT drafted —
-    # no AI generation is spent on borderline jobs.
-    db.set_settings({"prepare_review_band_drafts": "false"})
-    _prep_calls.clear()
-    _agent_mod.AGENT._score_and_maybe_apply(_review_job_id, db.get_profile(), db.get_settings())
-    assert _prep_calls == [], _prep_calls
-    db.set_settings({"prepare_review_band_drafts": "true"})
     # Profession gate (2026-12-27 OB/GYN case): the same 55+ review score on
     # an unrelated title must NOT auto-prepare a draft.
     _unrel_job_id, _ = db.upsert_job({"title": "Obstetrician / Gynecologist", "company": "Probe Hospital",
@@ -1226,13 +1251,39 @@ try:
     assert _prep_calls == [], _prep_calls  # gated: scored/listed only, never drafted
     assert _agent_mod._local_prepare_ok(db.row("SELECT * FROM jobs WHERE id=?", (_unrel_job_id,)),
                                         _unrel_res, db.get_profile())[0] is False
+    # Automation-only (v1.1.32): the manual/approval-first mode is gone —
+    # a legacy "manual" value normalizes to Hybrid and still auto-prepares
+    # relevant jobs at the user's 55 threshold.
     db.set_settings({"automation_mode": "manual"})
     _prep_calls.clear()
     _agent_mod.AGENT._score_and_maybe_apply(_review_job_id, db.get_profile(), db.get_settings())
-    assert _prep_calls == [], _prep_calls  # approval-first mode: nothing auto-prepared
+    assert _prep_calls == [{"job_id": _review_job_id, "auto_approve": False}], _prep_calls
+    # Student-enrolment postings are never auto-prepared, whatever the title.
+    _stu_res = {"score": 82, "band": "Good match", "recommendation": "eligible", "scope": "local",
+                "explanation": [], "missing": [], "components": {"role": 15, "education": 15}}
+    _stu_job = {"title": "Accountant Intern", "description": "Continuing student pursuing a Degree in Accounting. Valid introduction letter from your institution required."}
+    assert _agent_mod._local_prepare_ok(_stu_job, _stu_res, db.get_profile())[0] is False
+    # Internship detection (v1.1.32): intern/attachee titles and unambiguous
+    # description phrases match; graduate TRAINEE programmes do not.
+    assert _agent_mod._is_internship({"title": "Accountant Intern"}) is True
+    assert _agent_mod._is_internship({"title": "NHC Attachee - Finance"}) is True
+    assert _agent_mod._is_internship({"title": "Graduate Trainee Accountant"}) is False
+    assert _agent_mod._is_internship({"title": "Accountant",
+                                      "description": "Students may apply for an industrial attachment"}) is True
+    assert _agent_mod._is_internship({"title": "Accountant"}) is False
+    # Cloud eligibility gate itself excludes internships (v1.1.32) — a hard
+    # reason the AI judge can never override; trainee roles still pass.
+    _gate_res = {"score": 85, "recommendation": "eligible", "components": {"role": 15, "education": 15}}
+    _met_i, _why_i = _agent_mod._cloud_requirements_met(
+        {"title": "Accountant Intern", "description": ""}, _gate_res, db.get_profile())
+    assert _met_i is False and any(r.startswith("internship/attachment") for r in _why_i), _why_i
+    assert _agent_mod._soft_gate_reasons(_why_i) == [], _why_i  # hard: never AI-overridable
+    _met_t, _why_t = _agent_mod._cloud_requirements_met(
+        {"title": "Graduate Trainee Accountant", "description": ""}, _gate_res, db.get_profile())
+    assert _met_t is True, _why_t
 finally:
     _agent_mod.score_job, _agent_mod.prepare_application = _orig_score, _orig_prepare
-    db.set_settings({"automation_mode": "hybrid", "prepare_review_band_drafts": "false"})
+    db.set_settings({"automation_mode": "hybrid"})
 
 # IMAP search criteria must be a real IMAP date — "(SINCE 14d)" is rejected by
 # servers ("Could not parse command"); polling must send e.g. (SINCE 03-Dec-2026)
@@ -1860,6 +1911,12 @@ try:
         "apply_email": "hr@sweepsenior.co.ke", "source": "ProbeCloud", "published_at": ""})
     _sen_app = _agent_mod.prepare_application(_sen_id, db.get_profile(), auto_approve=False)
     assert _sen_app and _sen_app["status"] == "Awaiting approval", _sen_app
+    _sw_int_id, _ = db.upsert_job({"title": "Accountant Intern", "company": "SweepInternCo",
+        "url": "https://probe.example/sweep-intern", "description": _cloud_desc, "requirements": "",
+        "location": "Nairobi, Kenya", "arrangement": "On-site", "salary": "$6,000",
+        "apply_email": "hr@sweepintern.co.ke", "source": "ProbeCloud", "published_at": ""})
+    _sw_int_app = _agent_mod.prepare_application(_sw_int_id, db.get_profile(), auto_approve=False)
+    assert _sw_int_app and _sw_int_app["status"] == "Awaiting approval", _sw_int_app
     _sw_sends = []
     _orig_sm3, _orig_se3 = _agent_mod.mailer.smtp_missing, _agent_mod.mailer.send_email
     _agent_mod.mailer.smtp_missing = lambda s: []
@@ -1883,6 +1940,11 @@ try:
     assert db.row("SELECT status FROM applications WHERE id=?", (_sen_app["id"],))["status"] == "Failed / expired"
     assert db.row("SELECT pipeline_state FROM jobs WHERE id=?", (_sen_id,))["pipeline_state"] == "closed"
     assert _sw_stats.get("discarded", 0) >= 1, _sw_stats
+    # Internships are never auto-approved by the cloud sweep (v1.1.32): the
+    # draft stays Awaiting for the user's own decision — not sent, not discarded.
+    assert db.row("SELECT status FROM applications WHERE id=?", (_sw_int_app["id"],))["status"] == "Awaiting approval"
+    assert db.row("SELECT id FROM app_events WHERE application_id=? AND event='Cloud auto-approved'",
+                  (_sw_int_app["id"],)) is None
 finally:
     if _cloud_prev is None: _osmod.environ.pop("JOBPILOT_CLOUD", None)
     else: _osmod.environ["JOBPILOT_CLOUD"] = _cloud_prev
@@ -2700,6 +2762,11 @@ _ms_blk_id, _ = db.upsert_job({"title": "Senior Accountant", "company": "ManualS
     "location": "Nairobi, Kenya", "arrangement": "On-site", "salary": "$6,000",
     "apply_email": "hr@manualsenior.co.ke", "source": "ProbeManual", "published_at": ""})
 _seed_manual_probe("manprobe003", _ms_blk_id, "https://probe.example/manual-senior")
+_ms_int_id, _ = db.upsert_job({"title": "Accountant Intern", "company": "ManualInternCo",
+    "url": "https://probe.example/manual-intern", "description": _cloud_desc,
+    "location": "Nairobi, Kenya", "arrangement": "On-site", "salary": "$6,000",
+    "apply_email": "hr@manualintern.co.ke", "source": "ProbeManual", "published_at": ""})
+_seed_manual_probe("manprobe004", _ms_int_id, "https://probe.example/manual-intern")
 _enq = []
 _orig_enq = _agent_mod.AGENT.enqueue_send
 _agent_mod.AGENT.enqueue_send = lambda app_id: _enq.append(app_id)
@@ -2718,6 +2785,12 @@ assert _rc_auto["blocked"] >= 1, _rc_auto
 _ms_blk_app = db.row("SELECT * FROM applications WHERE id='manprobe003'")
 assert _ms_blk_app and _ms_blk_app["method"] == "manual", _ms_blk_app
 assert db.row("SELECT id FROM handoffs WHERE application_id='manprobe003'") is not None
+# Cloud auto-send conversion skips internships entirely (v1.1.32): the manual
+# handoff stays for the user — never converted to a queued send unattended.
+_ms_int_app = db.row("SELECT * FROM applications WHERE id='manprobe004'")
+assert _ms_int_app and _ms_int_app["method"] == "manual", _ms_int_app
+assert db.row("SELECT id FROM handoffs WHERE application_id='manprobe004'") is not None
+assert "manprobe004" not in _enq, _enq
 
 # Regression: fresh local/international hunting, resilient inbox, mode/city UI support
 
@@ -3561,7 +3634,7 @@ finally:
 # recheck fingerprints are not reused.
 from jobpilot.matching import finance_track_job as _ftj, _deterministic_years as _dety
 assert _agent_mod._AI_JUDGE_CACHE_PREFIX.startswith("ai-gate-judge:v2")
-assert _agent_mod._RECHECK_POLICY.startswith("eligibility-recheck-v4")
+assert _agent_mod._RECHECK_POLICY.startswith("eligibility-recheck-v5")
 assert _ftj(_fin_prof, {"title": "Investment Analyst"}) is True
 assert _ftj(_fin_prof, {"title": "Data Analyst"}) is False
 assert _ftj(_fin_prof, {"title": "HVAC Technician"}) is False

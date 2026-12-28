@@ -5,7 +5,7 @@ adds a free API key in Settings (no large downloads either way).
 Everything degrades gracefully — originals always kept. Profile-field
 suggestions come from the built-in section-aware parser below, enhanced by
 an AI model when one is configured (Settings → AI agents)."""
-import base64, io, json, os, re, shutil, urllib.parse, urllib.request
+import base64, io, json, math, os, re, shutil, urllib.parse, urllib.request
 
 CATEGORIES = ["CV / Resume","Certificate","Transcript","Professional licence","Testimonial",
               "Recommendation letter","Employment letter","Portfolio","Cover letter","Other"]
@@ -185,6 +185,122 @@ _INLINE_RE = re.compile(r"^(skills?|languages?|location|certifications?)\s*:\s*(
 def _clean_line(s):
     return re.sub(r"^[\s\-•·*#>]+", "", (s or "").strip()).strip()
 
+# --- Extensive CV analysis helpers (v1.1.30) --------------------------------
+# Keyword universes scanned (word-boundary, presence-only — nothing is ever
+# suggested that the CV does not actually mention) on top of the section
+# tokens and matching.KNOWN_SKILLS. Covers the professions whose CVs the
+# finance-heavy KNOWN_SKILLS list used to return almost empty for.
+_EXTENDED_SKILLS = [
+    # healthcare
+    "patient care", "nursing", "wound care", "iv therapy", "intravenous therapy",
+    "triage", "phlebotomy", "midwifery", "clinical documentation", "infection control",
+    "pharmacy", "dispensing", "medical records", "vital signs", "emergency care",
+    "catheterization", "home-based care",
+    # education
+    "teaching", "lesson planning", "classroom management", "curriculum development",
+    "student assessment", "special needs education", "e-learning", "tutoring",
+    "educational leadership",
+    # logistics / supply chain
+    "inventory management", "warehouse management", "procurement", "logistics",
+    "dispatch", "freight", "customs clearing", "stock control", "fleet management",
+    # sales / marketing
+    "digital marketing", "social media marketing", "content marketing",
+    "customer acquisition", "business development", "market research", "branding",
+    "advertising", "sales strategy", "key account management",
+    # admin / HR
+    "office administration", "records management", "onboarding",
+    "performance management", "human resource management", "staff supervision",
+    # construction / engineering / trades
+    "construction", "site supervision", "carpentry", "plumbing",
+    "electrical installation", "welding", "quantity surveying", "building surveying",
+    "auto mechanics", "motor vehicle mechanics", "machinery maintenance",
+    # IT beyond the basics already in KNOWN_SKILLS
+    "it support", "technical support", "network administration", "cybersecurity",
+    "cloud computing", "machine learning", "web development", "software testing",
+    "data entry", "database management", "systems administration",
+    # finance adjacent phrasing CVs actually use
+    "debt collection", "loan processing", "credit risk", "insurance underwriting",
+    "mortgage lending", "cash handling", "petty cash", "bank reconciliations",
+    # general professional
+    "report writing", "attention to detail", "time management", "problem solving",
+    "presentation skills", "negotiation", "customer service", "client relations",
+]
+
+_CERT_SCAN = [
+    "CPA", "ACCA", "CFA", "PMP", "PRINCE2", "CISSP", "CISA", "CIA", "FRM",
+    "AWS Certified", "Google Certified", "Microsoft Certified", "Oracle Certified",
+    "Tableau Certified", "CCNA", "CompTIA", "SHRM", "CIPD", "NEBOSH",
+    "Six Sigma", "Lean Six Sigma", "Scrum Master", "Certified Scrum",
+]
+
+_INDUSTRY_KEYWORDS = [
+    ("Banking & Finance", ["accountant", "treasury", "banking", "loan", "credit",
+                            "payments", "reconcil", "audit", "finance", "payables",
+                            "receivables", "bookkeep"]),
+    ("Healthcare", ["nurse", "nursing", "patient", "clinical", "hospital",
+                    "pharmacy", "doctor", "medical", "midwifery", "phlebotomy"]),
+    ("Education", ["teacher", "teaching", "lecturer", "curriculum", "school",
+                   "student assessment", "tutor"]),
+    ("Logistics & Supply Chain", ["logistics", "warehouse", "procurement",
+                                  "inventory", "freight", "supply chain", "dispatch"]),
+    ("Information Technology", ["software", "developer", "it support", "network",
+                                "programmer", "data analyst", "systems"]),
+    ("Sales & Marketing", ["sales", "marketing", "business development", "branding",
+                           "advertising", "customer acquisition"]),
+    ("Government & NGO", ["county government", "ministry", "non-governmental",
+                          "donor", "programme officer", "humanitarian"]),
+    ("Construction & Engineering", ["construction", "site supervision", "engineering",
+                                    "carpentry", "plumbing", "welding", "surveying"]),
+]
+
+_DATE_ANY_RE = re.compile(
+    r"(\d{4}\s*(?:to|-|–|—)\s*(?:\d{4}|present|current|date)|"
+    r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s*\d{4}|"
+    r"\d{1,2}/\d{4})", re.I)
+
+def _experience_months(text):
+    """Total months across every employment date range in `text`, intervals
+    merged so overlapping roles never double-count. Handles 'Jul 2025-Jul
+    2026', 'Feb-Jun 2025', 'Jan 2023 - Present', '03/2021 - 06/2023' and
+    year-only '2019-2022' / '2020 - Present' ranges. Caller scopes this to
+    experience text, so education spans do not inflate the total."""
+    import datetime as _dt
+    t = (text or "").lower()
+    _today = _dt.date.today()
+    now_idx = _today.year * 12 + _today.month
+    _MON = {"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+            "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12}
+    _MP = r"(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?"
+    iv = []
+    def _add(s, e):
+        if e > s: iv.append((s, e))
+    for a, ya, b, yb in re.findall(_MP + r"\s+(\d{4})\s*(?:to|-|–|—)\s*" + _MP + r"\s+(\d{4})", t):
+        _add(int(ya) * 12 + _MON[a[:3]], int(yb) * 12 + _MON[b[:3]])
+    for a, b, y in re.findall(_MP + r"\s*[-–—]\s*" + _MP + r"\s+(\d{4})", t):
+        _add(int(y) * 12 + _MON[a[:3]], int(y) * 12 + _MON[b[:3]])
+    for a, ya in re.findall(_MP + r"\s+(\d{4})\s*(?:to|-|–|—)\s*(?:present|current|date|now)\b", t):
+        _add(int(ya) * 12 + _MON[a[:3]], now_idx)
+    for ma, ya, mb, yb in re.findall(r"(\d{1,2})/(\d{4})\s*(?:to|-|–|—)\s*(\d{1,2})/(\d{4})", t):
+        if 1 <= int(ma) <= 12 and 1 <= int(mb) <= 12:
+            _add(int(ya) * 12 + int(ma), int(yb) * 12 + int(mb))
+    for ma, ya in re.findall(r"(\d{1,2})/(\d{4})\s*(?:to|-|–|—)\s*(?:present|current|date|now)\b", t):
+        if 1 <= int(ma) <= 12:
+            _add(int(ya) * 12 + int(ma), now_idx)
+    for ya in re.findall(r"(?<!\d)(\d{4})\s*(?:to|-|–|—)\s*(?:present|current|date|now)\b", t):
+        _add(int(ya) * 12 + 1, now_idx)
+    for ya, yb in re.findall(r"(?<!\d)(\d{4})\s*(?:to|-|–|—)\s*(\d{4})(?!\d)", t):
+        _add(int(ya) * 12 + 1, int(yb) * 12 + 1)
+    if not iv: return 0
+    iv.sort()
+    total, cs, ce = 0, iv[0][0], iv[0][1]
+    for s, e in iv[1:]:
+        if s <= ce:
+            ce = max(ce, e)
+        else:
+            total += ce - cs; cs, ce = s, e
+    total += ce - cs
+    return min(total, 50 * 12)
+
 def suggest_profile_fields(text):
     """Built-in offline Document Engine (open-source heuristics, no AI needed):
     section-aware CV parsing. Suggestions ONLY — the user reviews/edits them
@@ -244,46 +360,105 @@ def suggest_profile_fields(text):
     if sec_text("certifications", 600, 8): out["certifications"] = sec_text("certifications", 600, 8)
     if sec_text("languages", 150, 3): out["languages"] = sec_text("languages", 150, 3).strip(",")[:150]
 
-    # --- skills: section tokens first, then known-skill scan -------------------
-    from .matching import KNOWN_SKILLS
+    # --- skills: section tokens first, then known/extended keyword scan --------
+    from .matching import KNOWN_SKILLS, _skill_present
     pretty = {"Javascript":"JavaScript","Typescript":"TypeScript","Postgresql":"PostgreSQL",
-              "Power Bi":"Power BI","C#":"C#","Aws":"AWS"}
+              "Power Bi":"Power BI","C#":"C#","Aws":"AWS","Hr":"HR","Sap":"SAP","Sql":"SQL"}
     skill_tokens = []
     for line in sections.get("skills", []):
         _dm = re.split(r"\s+[–—-]\s+", line, maxsplit=1)  # "Accounts Payable – Processing, recording…"
         if len(_dm) == 2 and 2 <= len(_dm[0].strip()) <= 40:
             _t0 = _dm[0].strip().strip("•·- ")
             if _t0.lower() not in _HEADERS: skill_tokens.append(_t0)
-        for tok in re.split(r"[,;|•·]", line):
+        for tok in re.split(r"[,;|•·/]", line):
             tok = tok.strip().strip("•·- ")
+            # drop proficiency tails: "Excel (advanced)", "SQL - intermediate"
+            tok = re.sub(r"\s*(?:[-–—(/]\s*)?(advanced|intermediate|beginner|expert|proficient|fluent|basic)\b.*$", "", tok, flags=re.I).strip(" •·-()")
             if 2 <= len(tok) <= 40 and tok.lower() not in _HEADERS: skill_tokens.append(tok)
-    for s in KNOWN_SKILLS:
-        if s in low:
+    _have = {t.lower() for t in skill_tokens}
+    # Word-boundary scan (substring matching used to hallucinate e.g. "HR"
+    # from "through") over the KNOWN_SKILLS + extended universes; a keyword
+    # is suggested only when the CV actually mentions it.
+    for s in list(KNOWN_SKILLS) + _EXTENDED_SKILLS:
+        if _skill_present(s, text):
             label = pretty.get(s.title() if s.islower() else s, s.title() if s.islower() else s)
-            if label.lower() not in [t.lower() for t in skill_tokens]: skill_tokens.append(label)
+            if label.lower() not in _have:
+                skill_tokens.append(label); _have.add(label.lower())
     # dedupe preserving order
     seen, uniq = set(), []
     for t in skill_tokens:
         if t.lower() not in seen: seen.add(t.lower()); uniq.append(t)
-    if uniq: out["skills"] = ", ".join(uniq[:25])
+    if uniq: out["skills"] = ", ".join(uniq[:40])
+
+    # --- certifications: known credentials anywhere in the CV --------------------
+    _cert_text = out.get("certifications", "")
+    _found_certs = []
+    for _cert in _CERT_SCAN:
+        if re.search(r"(?<![A-Za-z0-9])" + re.escape(_cert) + r"(?![A-Za-z0-9])", text, re.I) \
+                and _cert.lower() not in _cert_text.lower():
+            _found_certs.append(_cert)
+    if _found_certs:
+        out["certifications"] = ((_cert_text + ", ") if _cert_text else "") + ", ".join(_found_certs)
+
+    # --- availability + industries (from what the CV actually says) ---------------
+    _av = re.search(r"(immediately available|available immediately|available now|"
+                    r"notice period\s*[:\-]?\s*[^\n.;]{0,30}|"
+                    r"\d+\s*(?:month|week)s?\s+notice)", text, re.I)
+    if _av: out["availability"] = _av.group(0).strip().strip(" .")[:80]
+    _corpus = (" ".join(sections.get("skills", [])) + " " + out.get("summary", "") + " "
+               + out.get("experience", "")).lower()
+    _ind_hits = []
+    for _label, _kws in _INDUSTRY_KEYWORDS:
+        _hits = sum(1 for _k in _kws if _k in _corpus)
+        if _hits: _ind_hits.append((_hits, _label))
+    _ind_hits.sort(key=lambda x: -x[0])
+    _inds = [_l for _h, _l in _ind_hits if _h >= 2] or ([_ind_hits[0][1]] if _ind_hits else [])
+    if _inds: out["industries"] = ", ".join(_inds[:3])
 
     # --- fallbacks when sections are absent --------------------------------------
     if "education" not in out:
         for i, l in enumerate(lines):
             if any(k in l.lower() for k in ["bachelor", "master", "phd", "diploma", "degree"]):
-                cand = l + ((" " + lines[i+1]) if i + 1 < len(lines) and len(lines[i+1]) < 90 else "")
+                cand = l
+                # institution on a following short line ("University of …")
+                _inst = ""
+                for _nxt in lines[i+1:i+3]:
+                    if len(_nxt) < 90 and re.search(r"universit|college|institute|school|academy", _nxt, re.I):
+                        _inst = _nxt; break
+                if _inst:
+                    cand += " " + _inst
+                elif i + 1 < len(lines) and len(lines[i+1]) < 90:
+                    cand += " " + lines[i+1]
                 out["education"] = cand.strip()[:300]; break
     if "experience" not in out:
-        m = re.search(r"(\d+)\+?\s*(?:years|yrs)[^\n]{0,60}", low)
-        if m: out["experience"] = text[max(0, m.start()-40): m.end()+120].replace("\n", " ").strip()[:300]
+        # Role blocks around date ranges ("Analyst at Acme" / "Jan 2021 - Present")
+        _blocks = []
+        for i, l in enumerate(lines):
+            if _DATE_ANY_RE.search(l):
+                _head = ""
+                if i > 0 and not _DATE_ANY_RE.search(lines[i-1]) and len(lines[i-1]) < 100:
+                    _head = lines[i-1] + " "
+                _tail = " ".join(lines[i+1:i+3])
+                _blocks.append((_head + l + " " + _tail).strip())
+        if _blocks:
+            out["experience"] = " ".join(_blocks[:4])[:1800]
+        else:
+            m = re.search(r"(\d+)\+?\s*(?:years|yrs)[^\n]{0,60}", low)
+            if m: out["experience"] = text[max(0, m.start()-40): m.end()+120].replace("\n", " ").strip()[:300]
     if "languages" not in out:
         m = re.search(r"(?:languages?|spoken)\s*[:\-]\s*([A-Za-z ,/&+]+)", text, re.I)
         if m: out["languages"] = m.group(1).strip().strip(",")[:120]
-    # Suggested experience ceiling: actual years (from dates/statements) + stretch
+    # Suggested experience ceiling (max_years_exp): total years approximated
+    # from merged employment date ranges (experience section, so education
+    # spans don't inflate it) and explicit statements — then +1 stretch.
+    # e.g. roles totalling 1.5y -> cap 3 (matcher hard-fails only above
+    # cap+2, and flags the cap..cap+2 band as stretch).
     try:
         from .matching import _years as _yrs_fn
+        _months = _experience_months(" ".join(sections.get("experience", [])) + " " + out.get("summary", ""))
         _y = _yrs_fn(out.get("experience", "") + " " + out.get("summary", ""))
-        if _y: out["max_years_exp"] = str(min(15, int(_y) + 2))
+        _total = max(_months / 12 if _months else 0, _y or 0)
+        if _total: out["max_years_exp"] = str(max(1, min(15, math.ceil(_total) + 1)))
     except Exception:
         pass
 
@@ -310,6 +485,17 @@ def suggest_profile_fields(text):
                     if re.search(r"(?<![a-z])" + re.escape(country) + r"(?![a-z])", ll):
                         out["location"] = l.strip(" |·-")[:80]; break
                 if "location" in out: break
+        except Exception:
+            pass
+
+    # --- target titles: the profession template this CV demonstrably fits ----
+    # (exact template titles found in the CV text; suggestion only, the user
+    # reviews/edits before saving — see professions.match_template)
+    if "target_titles" not in out:
+        try:
+            from .professions import match_template
+            _tpl = match_template(text)
+            if _tpl: out["target_titles"] = ", ".join(_tpl["target_titles"])
         except Exception:
             pass
     return {k: v for k, v in out.items() if v and str(v).strip()}

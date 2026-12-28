@@ -200,8 +200,15 @@ def _cloud_requirements_met(job, res, profile):
     if len(job_skills) >= 3:
         covered = [s for s in job_skills if profile_covers_skill(s, profile)]
         cov = len(covered) / len(job_skills)
-        if cov < 0.6:
-            reasons.append(f"skills coverage {cov:.0%} < 60%")
+        # Seeded default 60% (Settings default skills_coverage_pct); clamped
+        # so a stray setting can never disable or absolutize the gate.
+        try:
+            _cov_pct = int(float((db.get_settings().get("skills_coverage_pct") or "60")))
+        except Exception:
+            _cov_pct = 60
+        _cov_pct = max(1, min(100, _cov_pct))
+        if cov * 100 < _cov_pct:
+            reasons.append(f"skills coverage {cov:.0%} < {_cov_pct}%")
     comps = res.get("components") or {}
     # Title check uses an exact target-phrase match, NOT loose hunt roots:
     # roots substring-match unrelated professions ("techn" from Accounting
@@ -277,6 +284,27 @@ def _local_prepare_ok(job, res, profile):
     if met and (res or {}).get("score", 0) >= 70:
         return True, []
     return False, reasons + [r for r in (why or []) if r not in reasons]
+
+
+def _setup_ready():
+    """True once first-run setup is done (wizard finished, or a profile a
+    pre-wizard install could already have). The background loop must not
+    scan/draft before this: a fresh install previously auto-prepared
+    applications within seconds — against pre-seeded default titles and an
+    empty profile, before the new user had entered their name."""
+    try:
+        from . import account as _acct
+        if _acct.public().get("setup_complete"):
+            return True
+    except Exception:
+        pass
+    try:
+        p = db.get_profile() or {}
+        return bool((p.get("full_name") or "").strip()
+                    and (p.get("target_titles") or "").strip()
+                    and (p.get("skills") or "").strip())
+    except Exception:
+        return False
 
 
 def _parse_utc(value):
@@ -728,7 +756,15 @@ def _generate_smart(settings, profile, job, attachments, style="standard"):
         got = None
         model = ""
         try:
-            got = llm.generate_application(settings, profile, job, attachments, style=style)
+            _avoid = []
+            try:
+                for _r in db.rows("SELECT body FROM applications WHERE job_id<>? AND body<>'' "
+                                  "ORDER BY created_at DESC LIMIT 3", (job.get("id") or "",)):
+                    _avoid.append(_r.get("body") or "")
+            except Exception:
+                _avoid = []
+            got = llm.generate_application(settings, profile, job, attachments, style=style,
+                                           avoid_bodies=_avoid)
             _on, model = llm.agent_cfg(settings, "generation")
         except Exception:
             got = None
@@ -914,7 +950,11 @@ class Agent:
                         "Background discovery is ON" if on else "Background discovery is paused")
         if on:
             self._publish_local_executor(scanning=False)
-            self.scan_async("agent started")
+            if _setup_ready():
+                self.scan_async("agent started")
+            else:
+                db.log_activity("agent", "Agent armed — first scan after setup",
+                                "Finish the setup wizard; scanning starts automatically when your profile is saved.")
         else:
             self._publish_local_executor()
 
@@ -931,9 +971,17 @@ class Agent:
 
     def _loop(self):
         # Scan immediately on boot when enabled (fresh data every launch,
-        # not after waiting a full interval looking dead).
+        # not after waiting a full interval looking dead) — but never before
+        # first-run setup is complete: an empty/default profile must not
+        # produce drafts for a user who hasn't told us who they are yet.
+        # The wizard's finish step triggers its own scan; this poll simply
+        # arms the startup scan for once setup is done.
         try:
-            if self.enabled():
+            _waited_ready = 0
+            while (self.enabled() and not _setup_ready()
+                   and not self._stop.is_set() and _waited_ready < 6 * 3600):
+                self._stop.wait(5); _waited_ready += 5
+            if self.enabled() and _setup_ready():
                 self.scan_async("startup scan")
         except Exception:
             pass
@@ -957,7 +1005,7 @@ class Agent:
                     self._stop.wait(10); waited += 10
                     if waited >= interval:
                         waited = 0
-                        if self.enabled() and not self._stop.is_set():
+                        if self.enabled() and _setup_ready() and not self._stop.is_set():
                             self.scan_async("scheduled")
                 else:
                     waited = 0
@@ -1824,6 +1872,10 @@ class Agent:
                 _detail = _cs.local_scan_block_reason()
                 if _detail:
                     self.last_result = _detail
+                    try:
+                        db.log_activity("agent", "Local scan blocked (cloud executor active)", _detail)
+                    except Exception:
+                        pass
                     self._scan_lock.release()
                     return {"ok": False, "detail": _detail, "blocked_by_cloud": True}
             except Exception:
@@ -3050,7 +3102,16 @@ def repair_application_draft(gen, profile, job, recipient="", att_bytes=(), att_
                                      method=method, duplicate_ok=duplicate_ok)
 
     def tpl():
-        g = generator.generate(prof, jb, att_names if method == "email" else [], style=style)
+        # AI-tailored regeneration (local AND cloud runs share this path):
+        # never rebuild a failed draft from the stock local template when a
+        # configured model can tailor it to this posting instead.
+        try:
+            g = _generate_smart(db.get_settings(), prof, jb,
+                                att_names if method == "email" else [], style=style)
+            if not generator.draft_is_complete(g):
+                g = generator.generate(prof, jb, att_names if method == "email" else [], style=style)
+        except Exception:
+            g = generator.generate(prof, jb, att_names if method == "email" else [], style=style)
         return g.get("subject", ""), g.get("body", ""), g.get("cover_letter", "")
 
     checks = checks_for(subject, body, cover)

@@ -1222,10 +1222,38 @@ async function gmailDisconnect(){
     toast("Gmail disconnected"); loadSettings(); refreshDashMeta();
   }catch(e){ toast(e.message,true); }
 }
+let srcCandidates = [];
+async function discoverSources(){
+  const out = $("#srcDiscoverNote"), box = $("#srcCandidates");
+  const old = out ? out.textContent : "";
+  if(out) out.textContent = "Discovering and live-checking sources — this can take a minute…";
+  try{
+    const r = await api("/api/sources/discover-ai",{method:"POST",body:"{}"});
+    srcCandidates = r.candidates || [];
+    if(box) box.innerHTML = srcCandidates.length ? srcCandidates.map((c,i)=>`
+      <label style="display:flex;gap:8px;align-items:flex-start;padding:7px 0;border-bottom:1px solid var(--line)">
+        <input type="checkbox" data-src="${i}" ${c.valid?"checked":"disabled"} style="margin-top:3px;flex:none">
+        <span><b>${esc(c.name||c.url)}</b> <span class="pill ${c.valid?"green":"red"}">${c.valid?"Live ✓":"Not usable"}</span><br>
+        <span class="hint">${esc(c.url)} · ${esc(c.kind)} · ${esc(c.detail||"")}${c.sample_titles&&c.sample_titles.length?"<br>Sample listings: "+esc(c.sample_titles.slice(0,3).join(" · ")):""}${c.reason?"<br>"+esc(c.reason):""}</span></span>
+      </label>`).join("") + `<div class="mt"><button class="btn sm" type="button" id="srcAddBtn">Add selected sources</button></div>`
+      : '<span class="hint">No new sources found this time — update your profile targets and retry.</span>';
+    const addBtn = $("#srcAddBtn"); if(addBtn) addBtn.onclick = addSelectedSources;
+    if(out) out.textContent = `Found ${srcCandidates.length} candidate(s) via ${r.source||"discovery"} — tick the live ones and add them.`;
+  }catch(e){ if(out) out.textContent = old; toast(e.message,true); }
+}
+async function addSelectedSources(){
+  const chosen = $$("#srcCandidates input[data-src]:checked").map(el=>{ const c = srcCandidates[+el.dataset.src]; return {name:c.name, url:c.url, kind:c.kind}; });
+  if(!chosen.length){ toast("Select at least one live source", true); return; }
+  try{
+    const r = await api("/api/sources/add-custom",{method:"POST",body:JSON.stringify({sources:chosen})});
+    toast(`Added ${(r.added||[]).length} source(s)` + ((r.skipped||[]).length ? ` · skipped ${(r.skipped||[]).length}` : "") + " — effective next scan");
+    loadSettings();
+  }catch(e){ toast(e.message,true); }
+}
 async function testAI(){
   const out = $("#aiTestOut"); if(out) out.textContent = "Testing… save settings first if you just typed a key.";
   try{ const r = await api("/api/ai/test",{method:"POST",body:"{}"});
-    if(out) out.textContent = "✓ Connected — model replied: "+r.reply;
+    if(out) out.textContent = "✓ Connected — model replied: "+r.reply + (r.detail ? " · "+r.detail : "");
     toast("AI connection OK ("+r.model+")");
   }catch(e){ if(out) out.textContent = "✕ "+e.message; toast(e.message,true); }
 }
@@ -1496,6 +1524,7 @@ function showWizStep(){
   $("#wizSkip").textContent = wizStep===5 ? "Skip for now (sending stays locked)" : (wizStep===7 ? "Use on this computer only" : "Skip this step");
   $("#wizNext").textContent = wizStep===7 ? "Start using JobPilot" : "Continue";
   if(wizStep===2) checkOnline();
+  if(wizStep===4) loadProfessionTemplates();
   if(wizStep===7) refreshCloudStatus();
   $("#wizNote").textContent = wizStep===5 ? "Mandatory to SEND applications — can be finished later in Settings." : "";
   if(wizStep===6){
@@ -1527,6 +1556,87 @@ function wizValidate(){
   }
   return true;
 }
+function wizMergePool(entry){
+  /* Merge a wizard AI entry into the existing pool instead of replacing it:
+     previously configured models must survive a wizard save, and an entry
+     matching a saved (base_url, model) keeps that entry's id (the server
+     then preserves its saved API key when the form key field is blank). */
+  const existing = (window._wizPresets || []).slice();
+  const sameBM = e => e && e.base_url===entry.base_url && e.model===entry.model;
+  let merged = entry;
+  if(typeof wizAiEntry !== "undefined" && wizAiEntry && sameBM(wizAiEntry)) merged = wizAiEntry;
+  else {
+    const i = existing.findIndex(sameBM);
+    if(i>=0) merged = {...existing[i], ...entry, id: existing[i].id, api_key: entry.api_key || ""};
+  }
+  const pool = existing.filter(e=>!sameBM(e));
+  pool.push(merged);
+  return {pool, entry: merged};
+}
+let professionTemplates = [];
+async function loadProfessionTemplates(){
+  if(professionTemplates.length) return professionTemplates;
+  try{ const r = await api("/api/profession-templates"); professionTemplates = r.templates || []; }
+  catch(e){ professionTemplates = []; }
+  ["wTemplate","pTemplate"].forEach(id=>{
+    const sel = document.getElementById(id); if(!sel) return;
+    const cur = sel.value;
+    sel.innerHTML = '<option value="">Choose your profession…</option>' + professionTemplates.map(t=>`<option value="${esc(t.id)}">${t.custom?"✦ ":""}${esc(t.label)} (${(t.target_titles||[]).length} roles)${t.custom?" · custom":""}</option>`).join("");
+    sel.value = cur;
+  });
+  return professionTemplates;
+}
+async function applyProfessionTemplate(id, targetsEl, skillsEl, industriesEl){
+  if(!id){ toast("Choose a profession template first", true); return; }
+  if(!professionTemplates.length) await loadProfessionTemplates();
+  const t = professionTemplates.find(x=>x.id===id);
+  if(!t){ toast("Template not found — reopen the picker", true); return; }
+  if(targetsEl) targetsEl.value = (t.target_titles||[]).join(", ");
+  if(skillsEl && (t.skills||[]).length){
+    const cur = skillsEl.value.trim();
+    if(!cur) skillsEl.value = t.skills.join(", ");
+    else {
+      const have = new Set(cur.toLowerCase().split(",").map(s=>s.trim()).filter(Boolean));
+      const add = t.skills.filter(s=>!have.has(s.toLowerCase()));
+      if(add.length) skillsEl.value = cur + ", " + add.join(", ");
+    }
+  }
+  if(industriesEl && (t.industries||[]).length && !industriesEl.value.trim())
+    industriesEl.value = t.industries.join(", ");
+  toast("Template applied — edit the titles freely before saving");
+}
+function syncTemplateDeleteButtons(){
+  [["wTemplate","wTemplateDelete"],["pTemplate","pTemplateDelete"]].forEach(([sid,bid])=>{
+    const sel=document.getElementById(sid), btn=document.getElementById(bid);
+    if(sel&&btn){ const t=professionTemplates.find(x=>x.id===sel.value); btn.style.display=(t&&t.custom)?"":"none"; }
+  });
+}
+async function createCustomTemplateFromCv(selectId, targetsEl, skillsEl, industriesEl){
+  toast("Analyzing your CV with your configured AI models…");
+  try{
+    const r = await api("/api/profession-templates/from-cv",{method:"POST",body:"{}"});
+    professionTemplates = [];
+    await loadProfessionTemplates();
+    const sel = document.getElementById(selectId); if(sel) sel.value = r.id;
+    syncTemplateDeleteButtons();
+    await applyProfessionTemplate(r.id, targetsEl, skillsEl, industriesEl);
+    toast("Custom template created from your CV ("+(r.source||"AI")+") — edit the titles freely");
+  }catch(e){ toast(e.message,true); }
+}
+async function deleteCustomTemplate(selectId){
+  const sel = document.getElementById(selectId); const id = sel && sel.value;
+  const t = professionTemplates.find(x=>x.id===id);
+  if(!t || !t.custom){ toast("Select a custom template first", true); return; }
+  if(!confirm('Delete custom template "'+t.label+'"? Titles already filled into your profile stay as they are.')) return;
+  try{
+    await api("/api/profession-templates/custom-delete",{method:"POST",body:JSON.stringify({id})});
+    professionTemplates = [];
+    await loadProfessionTemplates();
+    if(sel) sel.value = "";
+    syncTemplateDeleteButtons();
+    toast("Custom template deleted");
+  }catch(e){ toast(e.message,true); }
+}
 async function saveWizardData(){
   const btn = $("#wizNext"); const old = btn ? btn.innerHTML : "";
   if(btn){ btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Saving…'; }
@@ -1555,7 +1665,7 @@ async function saveWizardData(){
       const entry = (wizAiEntry && wizAiEntry.base_url===aiBase2 && wizAiEntry.model===aiModel2) ? wizAiEntry
         : {id:"wizard-ai", label:((($("#wAiPreset")||{}).selectedOptions||[])[0]?.textContent||"My model").split(" — ")[0],
            base_url:aiBase2, model:aiModel2, api_key:$("#wAiKey2").value, enabled:true};
-      sp.ai_models_pool = JSON.stringify([entry]);
+      sp.ai_models_pool = JSON.stringify(wizMergePool(entry).pool);
     } else {
       put("ai_base_url","#wAiBase"); put("ai_model","#wAiModel");
       if($("#wAiKey").value) sp.ai_api_key = $("#wAiKey").value;
@@ -1608,10 +1718,11 @@ async function wizConnectAI(){
                  base_url:base, model:model, api_key:key, enabled:true};
   if(out) out.textContent = "Connecting…";
   try{
-    await api("/api/settings",{method:"POST",body:JSON.stringify({ai_models_pool:JSON.stringify([entry])})});
-    const r = await api("/api/ai/test",{method:"POST",body:"{}"});
-    wizAiEntry = entry;
-    if(out) out.innerHTML = "✓ Connected — <b>"+esc(r.model)+"</b> will parse &amp; enhance your CV on the next step.";
+    const merged = wizMergePool(entry);
+    await api("/api/settings",{method:"POST",body:JSON.stringify({ai_models_pool:JSON.stringify(merged.pool)})});
+    const r = await api("/api/ai/test",{method:"POST",body:JSON.stringify({base_url:base, model:model, api_key:key})});
+    wizAiEntry = merged.entry;
+    if(out) out.innerHTML = "✓ Connected — <b>"+esc(r.model)+"</b> will parse &amp; enhance your CV on the next step." + (r.detail ? "<br>"+esc(r.detail) : "");
     toast("AI connected: " + r.model);
   }catch(e){
     if(out) out.innerHTML = "✕ " + esc(e.message) + " — you can still continue; the built-in parser will be used and you can re-parse later after connecting AI.";
@@ -1840,6 +1951,17 @@ async function bootApp(){
   };
   $("#wCvBtn").onclick = ()=>$("#wCvInput").click();
   const wat = $("#wAiTestBtn"); if(wat) wat.onclick = wizConnectAI;
+  const wta = $("#wTemplateApply"); if(wta) wta.onclick = ()=>applyProfessionTemplate($("#wTemplate").value, $("#wTargets"), $("#wSkills"), null);
+  const pta = $("#pTemplateApply"); if(pta) pta.onclick = ()=>applyProfessionTemplate($("#pTemplate").value,
+    document.querySelector('[name="target_titles"]'), document.querySelector('[name="skills"]'), document.querySelector('[name="industries"]'));
+  const wtc = $("#wTemplateCustom"); if(wtc) wtc.onclick = ()=>createCustomTemplateFromCv("wTemplate", $("#wTargets"), $("#wSkills"), null);
+  const ptc = $("#pTemplateCustom"); if(ptc) ptc.onclick = ()=>createCustomTemplateFromCv("pTemplate",
+    document.querySelector('[name="target_titles"]'), document.querySelector('[name="skills"]'), document.querySelector('[name="industries"]'));
+  const sdb = $("#srcDiscoverBtn"); if(sdb) sdb.onclick = discoverSources;
+  const wtd = $("#wTemplateDelete"); if(wtd) wtd.onclick = ()=>deleteCustomTemplate("wTemplate");
+  const ptd = $("#pTemplateDelete"); if(ptd) ptd.onclick = ()=>deleteCustomTemplate("pTemplate");
+  ["wTemplate","pTemplate"].forEach(id=>{ const s=document.getElementById(id); if(s) s.onchange = syncTemplateDeleteButtons; });
+  loadProfessionTemplates();
   const wsp = $("#wAiPreset"); if(wsp) wsp.onchange = ()=>{ const p=(window._wizPresets||[]).find(x=>x.id===wsp.value); if(p){ $("#wAiBase2").value=p.base_url||""; $("#wAiModel2").value=p.model||""; } };
   const wrb = $("#wCvReviewBtn"); if(wrb) wrb.onclick = ()=>{ wizStep = 4; showWizStep(); };
   const rlb = $("#reparseLatestBtn"); if(rlb) rlb.onclick = reparseLatest;

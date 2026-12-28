@@ -9,7 +9,7 @@ from . import account as account_mod
 from . import blockers as blockers_mod
 from . import cloudflare as cf_mod
 from . import cloudsync as cloudsync_mod
-from . import db, documents as docs_mod, formfill, llm, mailer, notify, places, updater
+from . import db, documents as docs_mod, formfill, llm, mailer, notify, places, professions as professions_mod, updater
 
 _SESSIONS = set()
 def _session_token(headers):
@@ -63,7 +63,8 @@ def _unlock_failed(ip):
     _unlock_fails.setdefault(ip, []).append(time.time())
 def _unlock_clear(ip):
     _unlock_fails.pop(ip, None)
-from .agent import AGENT, application_checklist_for, prepare_application, regenerate_application, send_report, submit_application
+from .agent import AGENT, _setup_ready, application_checklist_for, prepare_application, regenerate_application, send_report, submit_application
+from . import discovery as discovery_mod
 from .discovery import find_apply_email
 from .matching import score_job
 
@@ -433,6 +434,11 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/dashboard": return self._ok(dashboard())
         if path == "/api/analytics": return self._ok(analytics())
         if path == "/api/profile": return self._ok(db.get_profile())
+        if path == "/api/profession-templates":
+            try: _custom = json.loads(db.get_settings().get("custom_profession_templates") or "[]")
+            except Exception: _custom = []
+            return self._ok({"templates": professions_mod.templates_public(
+                _custom if isinstance(_custom, list) else [])})
         if path == "/api/settings": return self._ok(_pub_settings(db.get_settings()))
         if path == "/api/agent":
             return self._ok(agent_status())
@@ -609,16 +615,16 @@ class Handler(BaseHTTPRequestHandler):
             if (body or {}).get("clear_ai_key"): patch["ai_api_key"] = ""
             if (body or {}).get("clear_imap_pass"): patch["imap_pass"] = ""
             if (body or {}).get("clear_github_token"): patch["github_token"] = ""
-            # model pool: blank api_key per entry means "keep the saved key for this id"
+            # model pool: blank api_key means "keep the saved key" — matched
+            # by id, or by (base_url, model) for client flows that mint a
+            # fresh entry id (setup wizard), so a saved key can never be
+            # silently wiped by re-saving a form with the key field blank.
             if "ai_models_pool" in patch:
                 try:
                     new_pool = json.loads(patch["ai_models_pool"])
-                    old_by_id = {e["id"]: e for e in llm.get_pool(db.get_settings())}
                     if isinstance(new_pool, list):
-                        for e in new_pool:
-                            if isinstance(e, dict) and not e.get("api_key") and e.get("id") in old_by_id:
-                                e["api_key"] = old_by_id[e["id"]]["api_key"]
-                        patch["ai_models_pool"] = json.dumps(new_pool)
+                        patch["ai_models_pool"] = json.dumps(
+                            llm.preserve_pool_keys(new_pool, db.get_settings()))
                 except Exception:
                     patch.pop("ai_models_pool", None)
             s = db.set_settings(patch)
@@ -689,7 +695,7 @@ class Handler(BaseHTTPRequestHandler):
             if llm.configured_for(settings, "document"):
                 ai_sug = llm.extract_profile(settings, text)
                 if ai_sug:
-                    suggestion = {**suggestion, **ai_sug}; ai_used = True
+                    suggestion = llm.merge_suggestions(suggestion, ai_sug, text); ai_used = True
             db.log_activity("document", f"Document Agent re-parsed: {doc.get('filename','')}",
                             ("AI-enhanced" if ai_used else "Built-in parser") + f" · {len(suggestion)} field(s) suggested for review")
             return self._ok({"suggested_profile": suggestion, "ai_used": ai_used, "category": doc.get("category","")})
@@ -920,13 +926,157 @@ class Handler(BaseHTTPRequestHandler):
             return self._ok({"ok": True})
         if path == "/api/ai/test":
             settings = db.get_settings()
-            if not llm.configured(settings):
+            _entry = None
+            if isinstance(body, dict) and (body.get("base_url") or "").strip() and (body.get("model") or "").strip():
+                # Test THIS entry (setup wizard): its key may be blank in the
+                # form when it is already saved — test_connection preserves
+                # the stored key server-side by (base_url, model).
+                _entry = {"base_url": body.get("base_url"), "model": body.get("model"),
+                          "api_key": body.get("api_key") or ""}
+            if _entry is None and not llm.configured(settings):
                 return self._err("AI not configured — add API key, base URL and model in Settings")
             try:
-                out, entry = llm.chat_auto(settings, "generation", "Reply with exactly: OK", "ping", max_tokens=256, timeout=30)
-                return self._ok({"ok": True, "reply": out[:120], "model": entry["model"]})
+                _res = llm.test_connection(settings, _entry)
             except Exception as e:
-                return self._err(f"AI connection failed: {type(e).__name__}: {e}")
+                return self._err(f"AI connection failed: {e}")
+            if _res.get("model_listed") is False:
+                _res["detail"] = (f"model '{_res.get('model')}' connected but is not in the provider's "
+                                  "model list — check the model spelling")
+            return self._ok(_res)
+        if path == "/api/profession-templates/from-cv":
+            # Tailor a custom template from the user's own CV: configured AI
+            # models first (extensive reasoning, pool fallthrough), built-in
+            # parser template as fallback. The result is saved as a custom
+            # template and returned for the picker to apply immediately.
+            _doc = None
+            _did = (body or {}).get("document_id")
+            if _did:
+                _doc = db.row("SELECT * FROM documents WHERE id=?", (_did,))
+            if not _doc:
+                _doc = db.row("SELECT * FROM documents WHERE category='CV / Resume' "
+                              "AND LENGTH(extracted_text)>200 ORDER BY created_at DESC LIMIT 1") \
+                    or db.row("SELECT * FROM documents WHERE LENGTH(extracted_text)>200 "
+                              "ORDER BY created_at DESC LIMIT 1")
+            _text = (_doc or {}).get("extracted_text") or ""
+            if not _text.strip():
+                return self._err("Upload a CV first (Career Vault or the wizard CV step), then create your custom template from it.")
+            _settings = db.get_settings()
+            _local = docs_mod.suggest_profile_fields(_text)
+            _tpl, _source = None, ""
+            if llm.configured_for(_settings, "document"):
+                _gen = llm.generate_custom_template(_settings, _text, _local)
+                if _gen:
+                    _tpl, _model = _gen
+                    _source = f"AI ({_model})" if _model else "AI"
+            if _tpl is None:
+                _match = professions_mod.match_template(_text)
+                if not _match:
+                    return self._err("Could not tailor a template from this CV — no matching profession found. Connect an AI model in Settings and retry, or pick a standard template.")
+                _tpl = {"label": f"{_match['label']} — tailored from your CV",
+                        "description": _match.get("description", ""),
+                        "target_titles": list(_match["target_titles"]),
+                        "skills": [s.strip() for s in str(_local.get("skills") or "").split(",") if s.strip()],
+                        "industries": [s.strip() for s in str(_local.get("industries") or "").split(",") if s.strip()]
+                                      or list(_match.get("industries", []))}
+                _source = "built-in parser"
+            try: _custom = json.loads(_settings.get("custom_profession_templates") or "[]")
+            except Exception: _custom = []
+            if not isinstance(_custom, list): _custom = []
+            try:
+                _clean = professions_mod.validate_custom_template(
+                    _tpl, [c.get("id") for c in _custom if isinstance(c, dict)])
+            except ValueError as e:
+                return self._err(str(e))
+            _custom.append(_clean)
+            db.set_settings({"custom_profession_templates": json.dumps(_custom)})
+            db.log_activity("document", f"Custom template created from CV: {_clean['label']}",
+                            f"{_source} · {len(_clean['target_titles'])} target titles · {_doc.get('filename','')}")
+            return self._ok({**_clean, "custom": True, "source": _source})
+        if path == "/api/profession-templates/custom":
+            _raw = (body or {}).get("template") or {}
+            try: _custom = json.loads(db.get_settings().get("custom_profession_templates") or "[]")
+            except Exception: _custom = []
+            if not isinstance(_custom, list): _custom = []
+            try:
+                _clean = professions_mod.validate_custom_template(
+                    _raw, [c.get("id") for c in _custom if isinstance(c, dict)])
+            except ValueError as e:
+                return self._err(str(e))
+            _custom.append(_clean)
+            db.set_settings({"custom_profession_templates": json.dumps(_custom)})
+            return self._ok({**_clean, "custom": True})
+        if path == "/api/profession-templates/custom-delete":
+            _tid = str((body or {}).get("id") or "")
+            try: _custom = json.loads(db.get_settings().get("custom_profession_templates") or "[]")
+            except Exception: _custom = []
+            if not isinstance(_custom, list): _custom = []
+            _kept = [c for c in _custom if not (isinstance(c, dict) and c.get("id") == _tid)]
+            if len(_kept) == len(_custom):
+                return self._err("custom template not found")
+            db.set_settings({"custom_profession_templates": json.dumps(_kept)})
+            return self._ok({"ok": True, "deleted": _tid})
+        if path == "/api/sources/discover-ai":
+            # Seeded sources stay the baseline; AI (or the curated catalogue
+            # when no model is configured) proposes NEW candidates and every
+            # one is live-validated before the user can add it.
+            _settings = db.get_settings(); _profile = db.get_profile()
+            _existing_urls = discovery_mod._existing_source_urls(_settings)
+            _existing_list = list(discovery_mod.FETCHERS.keys()) + sorted(_existing_urls)
+            _cands, _model = llm.suggest_sources(_settings, _profile, _existing_list)
+            if _cands:
+                _source = f"AI ({_model}) + catalogue" if _model else "AI + catalogue"
+                _seen = {str(c.get("url") or "").rstrip("/") for c in _cands}
+                _cands = list(_cands) + discovery_mod.builtin_source_suggestions(
+                    _profile, set(_existing_urls) | _seen, limit=6)
+            else:
+                _cands = discovery_mod.builtin_source_suggestions(_profile, _existing_urls)
+                _source = "built-in catalogue"
+            _validated = discovery_mod.validate_source_candidates(_cands, _existing_urls)
+            db.log_activity("agent", "Source discovery run",
+                            f"{_source} · {len(_validated)} candidate(s) checked live")
+            return self._ok({"candidates": _validated, "source": _source})
+        if path == "/api/sources/add-custom":
+            _want = (body or {}).get("sources") or []
+            if not isinstance(_want, list) or not _want:
+                return self._err("select at least one source to add")
+            _settings = db.get_settings()
+            _existing_urls = discovery_mod._existing_source_urls(_settings)
+            # Re-validate server-side — never trust the client's verdicts.
+            _checked = discovery_mod.validate_source_candidates(_want[:10], _existing_urls)
+            _pages = [u.strip() for u in re.split(r"[\s,;]+", _settings.get("career_pages") or "") if u.strip()]
+            _page_keys = {u.rstrip("/").lower() for u in _pages}
+            try: _custom = json.loads(_settings.get("custom_sources") or "[]")
+            except Exception: _custom = []
+            if not isinstance(_custom, list): _custom = []
+            _src_ids = [s.strip() for s in (_settings.get("sources") or "").split(",") if s.strip()]
+            _added, _skipped = [], []
+            for _c in _checked:
+                if not _c.get("valid"):
+                    _skipped.append({"url": _c.get("url"), "reason": _c.get("detail") or "not live"})
+                    continue
+                _url = _c["url"]
+                if _c.get("kind") in ("career_page", "job_board"):
+                    if _url.rstrip("/").lower() in _page_keys:
+                        _skipped.append({"url": _url, "reason": "already in your career watchlist"}); continue
+                    _pages.append(_url); _page_keys.add(_url.rstrip("/").lower())
+                    _added.append({"name": _c.get("name") or _url, "url": _url, "kind": "career_page"})
+                    if "careers" not in [s.lower() for s in _src_ids]:
+                        _src_ids.append("careers")
+                else:
+                    if any(isinstance(e, dict) and e.get("url") == _url for e in _custom):
+                        _skipped.append({"url": _url, "reason": "feed already added"}); continue
+                    import hashlib as _hl
+                    _sid = "custom-rss-" + _hl.md5(_url.encode()).hexdigest()[:6]
+                    _custom.append({"id": _sid, "name": _c.get("name") or _sid, "url": _url, "kind": "rss_feed"})
+                    if _sid not in _src_ids: _src_ids.append(_sid)
+                    _added.append({"name": _c.get("name") or _sid, "url": _url, "kind": "rss_feed", "id": _sid})
+            if _added:
+                db.set_settings({"career_pages": "\n".join(_pages),
+                                 "custom_sources": json.dumps(_custom),
+                                 "sources": ",".join(_src_ids)})
+                db.log_activity("agent", f"Added {len(_added)} discovered source(s)",
+                                ", ".join(str(a.get("name") or a.get("url")) for a in _added)[:300])
+            return self._ok({"added": _added, "skipped": _skipped})
         m = re.match(r"^/api/jobs/([\w-]+)/ai-summary$", path)
         if m:
             settings = db.get_settings()
@@ -1094,7 +1244,7 @@ class Handler(BaseHTTPRequestHandler):
         if llm.configured_for(settings, "document"):
             ai_sug = llm.extract_profile(settings, text)
             if ai_sug:
-                suggestion = {**suggestion, **ai_sug}; ai_used = True
+                suggestion = llm.merge_suggestions(suggestion, ai_sug, text); ai_used = True
         db.log_activity("document", f"Document added: {fname}",
                         f"{cat} · {status}" + (" · Document Agent (AI) extracted profile facts" if ai_used else ""))
         return self._ok({"id": did, "category": cat, "extraction_status": status, "ai_used": ai_used,
@@ -1150,21 +1300,34 @@ def serve(host="127.0.0.1", port=8765):
     # (schedule + queued/running workflow runs). If the cloud executor is
     # active, keep the local agent paused so the two can never send duplicates
     # from diverged copies. Otherwise publish this PC's lease/heartbeat.
+    # Fresh installs (setup not finished yet) run this in the background:
+    # the GitHub checks can take up to ~30s offline/slow, and a brand-new
+    # user's first page must not wait on them before the port even binds.
+    # Scanning is setup-gated anyway, so nothing races the auto-pause.
+    def _cloud_startup():
+        try:
+            if not account_mod.server_exposed() and cloudsync_mod.guard_enabled():
+                _local_on = db.get_settings().get("agent_enabled") == "true"
+                _wf = cloudsync_mod.workflow_run_state(timeout=15)
+                if _wf.get("reachable"):
+                    if _wf.get("active") and _local_on:
+                        db.set_settings({"agent_enabled": "false"})
+                        db.log_activity("cloud", "Local agent auto-paused (cloud executor active)",
+                                        _wf.get("reason") or "GitHub Actions is queueing/running - pause the cloud schedule in Cloud Hub to run locally instead.")
+                        _local_on = False
+                cloudsync_mod.publish_local_executor_state(_local_on, False, force=True, timeout=10)
+                cloudsync_mod.start_local_lock_heartbeat()
+            cloudsync_mod.start_auto_sync()
+        except Exception:
+            pass
     try:
-        if not account_mod.server_exposed() and cloudsync_mod.guard_enabled():
-            _local_on = db.get_settings().get("agent_enabled") == "true"
-            _wf = cloudsync_mod.workflow_run_state(timeout=15)
-            if _wf.get("reachable"):
-                if _wf.get("active") and _local_on:
-                    db.set_settings({"agent_enabled": "false"})
-                    db.log_activity("cloud", "Local agent auto-paused (cloud executor active)",
-                                    _wf.get("reason") or "GitHub Actions is queueing/running - pause the cloud schedule in Cloud Hub to run locally instead.")
-                    _local_on = False
-            cloudsync_mod.publish_local_executor_state(_local_on, False, force=True, timeout=10)
-            cloudsync_mod.start_local_lock_heartbeat()
-        cloudsync_mod.start_auto_sync()
+        _setup_done = _setup_ready()
     except Exception:
-        pass
+        _setup_done = True
+    if _setup_done:
+        _cloud_startup()
+    else:
+        threading.Thread(target=_cloud_startup, daemon=True, name="jobpilot-cloud-startup").start()
     AGENT.start_thread()
     cf_mod.ensure_persisted(port)
     srv = ThreadingHTTPServer((host, port), Handler)

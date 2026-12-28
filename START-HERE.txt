@@ -1,4 +1,4 @@
-JobPilot AI v1.1.29 - quick start
+JobPilot AI v1.1.30 - quick start
 ================================
 
 1. Double-click JobPilotAI.exe
@@ -69,6 +69,34 @@ v1.1.19 fixes the Cloud Hub "Pause schedule" button: GitHub needs PUT for
 enable/disable, and a POST produced a misleading 404. Daily cloud reports now
 cover only work since the last successful report, so yesterday's activity is
 not repeated today.
+
+v1.1.30 fixes the first-run experience for new installs: the agent no
+longer scans or drafts anything before the setup wizard is finished (the
+first scan starts automatically when you finish setup, with YOUR profile —
+no more pre-seeded titles hunting on an empty profile); the installer
+requires Windows 10+, and on uninstall offers to also delete your data
+folder (your choice — upgrades never delete data). Under the hood the CV
+parser is much more extensive now: wider keyword/trade vocabulary, known
+certifications, availability and industries detection, date ranges in more
+formats ("Jan 2023 - Present", "03/2021 - 06/2023", "three (3) years"), and
+an experience-length analysis that approximates your maximum-years cap
+from your actual CV dates. Seeded defaults now include the strict gate's
+skills-coverage percentage (60%). AI setup is hardened too: pasting a key
+can no longer wipe previously saved models, base URLs are normalized,
+the connection test checks that exact entry, and AI CV analysis is
+cross-checked against your CV text. New: profession templates in the
+wizard and My Profile — pick yours (nursing, teaching, IT, logistics,
+sales, trades and more) to fill an extensive target-role list, then edit
+it freely; optional, and cloud run stays optional in step 7. You can also
+tap “Tailor a custom template from my CV (AI)” to generate your own
+template from your uploaded CV with your configured AI models (built-in
+parser if none), then edit or delete it like any other. Applications are
+now tailored to each job (locally with per-job structure/skill ranking,
+and by AI with posting-specific wording and anti-copy variation), so they
+no longer all read like the same template. Seeded job sources stay as-is,
+and Settings → Automation gained "Discover sources with AI": your models
+(or a built-in catalogue) propose new boards/feeds for your profile, each
+one live-checked before you add it.
 
 v1.1.29 adds a local profession gate: locally scored jobs whose title does
 not match your target roles (or, for variant titles, score 70+ with every

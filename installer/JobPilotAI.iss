@@ -1,10 +1,10 @@
-; JobPilot AI - Inno Setup installer script (v1.1.29)
+; JobPilot AI - Inno Setup installer script (v1.1.30)
 ; Build:  ISCC.exe installer\JobPilotAI.iss
 ; Expects the PyInstaller build at ..\dist\JobPilotAI.exe
 ; (pyinstaller --onefile --windowed --name JobPilotAI --add-data "static;static" --hidden-import pymupdf --hidden-import docx main.py)
 
 #define AppName "JobPilot AI"
-#define AppVersion "1.1.29"
+#define AppVersion "1.1.30"
 #define AppExe "JobPilotAI.exe"
 
 [Setup]
@@ -17,7 +17,8 @@ DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 CloseApplications=force
 OutputDir=..\release
-OutputBaseFilename=JobPilotAI-v1.1.29-Setup
+OutputBaseFilename=JobPilotAI-v1.1.30-Setup
+MinVersion=10.0
 SetupIconFile=jobpilot.ico
 Compression=lzma2
 SolidCompression=yes
@@ -44,3 +45,19 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopico
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "Launch {#AppName}"; Flags: nowait postinstall
+
+[Code]
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  MsgResult: Integer;
+begin
+  { Offer to remove the data folder too. Skipped during silent runs —
+    including the silent old-version uninstall Inno performs as part of an
+    in-place upgrade — so upgrades can never wipe a user's data. }
+  if (CurUninstallStep = usPostUninstall) and (not WizardSilent) then
+  begin
+    MsgResult := MsgBox('Also delete your JobPilot data (profile, CVs, applications and stored credentials) in ' + ExpandConstant('{app}\data') + '?' + #13#10#13#10 + 'Choose No to keep it for a future reinstall.', mbConfirmation, MB_YESNO);
+    if MsgResult = IDYES then
+      DelTree(ExpandConstant('{app}\data'), True, True, True);
+  end;
+end;

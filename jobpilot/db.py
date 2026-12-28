@@ -193,6 +193,13 @@ def _migrate_target_titles(c):
             return
         r = c.execute("SELECT target_titles FROM profile WHERE id=1").fetchone()
         raw = (r[0] if r and r[0] else "").strip()
+        if not raw:
+            # Truly fresh install: do NOT presume finance titles — the setup
+            # wizard requires the user's own targets (mandatory step), and
+            # pre-seeded accountant titles made first scans hunt the wrong
+            # profession before the wizard was even completed.
+            c.execute("INSERT OR REPLACE INTO settings(k,v) VALUES('target_titles_version','1')")
+            return
         parts = [p.strip() for p in re.split(r"[,;\n]", raw) if p.strip()]
         known = {p.casefold() for p in parts}
         for title in TARGET_TITLE_CLUSTERS:
@@ -447,7 +454,17 @@ def execute(sql, args=()):
 # settings -----------------------------------------------------------------
 DEFAULT_SETTINGS = {
     "agent_enabled": "false", "agent_interval": "300", "automation_mode": "hybrid",
-    "match_threshold": "55", "sources": "remotive,remoteok,arbeitnow,myjobmag,brightermonday,jobwebkenya,careerpoint,jobsinkenya,careers,corporate_staffing,ajiraplex,fuzu,linkedin,reliefweb,jobicy,himalayas,wwr,vacancyco,workke,jobooro,careerjet,indeedke",
+    "match_threshold": "55",
+    # Seeded percentage defaults (fresh installs start sane, no blank zeros):
+    # strict-gate skills coverage an unattended/local auto-send must meet.
+    # Score bands themselves live in matching.band_for (Strong 85 / Good 70
+    # / Review 55); match_threshold above is the user's own review floor.
+    "skills_coverage_pct": "60",
+    # User-created profession templates (JSON list; built-ins live in
+    # jobpilot/professions.py). Created from a CV with AI, or manually.
+    "custom_profession_templates": "[]",
+    # AI-discovered RSS job feeds added by the user: [{id, name, url, kind}]
+    "custom_sources": "[]", "sources": "remotive,remoteok,arbeitnow,myjobmag,brightermonday,jobwebkenya,careerpoint,jobsinkenya,careers,corporate_staffing,ajiraplex,fuzu,linkedin,reliefweb,jobicy,himalayas,wwr,vacancyco,workke,jobooro,careerjet,indeedke",
     "career_pages": "\n".join(DEFAULT_CAREER_PAGES),
     # ReliefWeb jobs API: pre-approved appname (Settings -> Automation).
     # Blank = unapproved default; the fetcher parks the source quietly.

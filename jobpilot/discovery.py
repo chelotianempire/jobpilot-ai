@@ -1968,7 +1968,9 @@ def parse_career_page(html_text, page_url):
         if not (8 <= len(title) <= 110):
             continue
         low = title.lower()
-        if any(w in low for w in _GENERIC_LINK_WORDS):
+        # Word-boundary generic check: substring matching dropped real
+        # titles like "Registered Nurse" (contains the generic "register").
+        if any(re.search(r"\b" + re.escape(w) + r"\b", low) for w in _GENERIC_LINK_WORDS):
             continue
         if not re.search(r"job|career|vacanc|opening|position|listing|opportunit|apply", href + " " + low, re.I):
             continue
@@ -2967,6 +2969,183 @@ def find_apply_url(html_text, base_url=""):
     return best
 
 
+# --- AI-discovered / curated extra sources (v1.1.30) ------------------------
+# The seeded FETCHERS above always stay the baseline. On top of them the
+# user can add validated discoveries: career/board pages join the existing
+# watchlist (settings career_pages, harvested by fetch_career_pages incl.
+# ATS JSON APIs), RSS feeds become custom_sources fetched generically.
+_SEEDED_HOSTS = {
+    "remotive.com", "remoteok.com", "arbeitnow.com", "myjobmag.co.ke",
+    "brightermonday.co.ke", "jobwebkenya.com", "careerpointkenya.co.ke",
+    "jobsinkenya.co.ke", "corporatestaffing.co.ke", "ajiraplex.com",
+    "fuzu.com", "linkedin.com", "reliefweb.int", "jobicy.com",
+    "himalayas.app", "weworkremotely.com", "vacancy.co.ke", "work.ke",
+    "jobooro.com", "careerjet.co.ke", "careerjet.com", "indeed.com",
+    "ke.indeed.com",
+}
+
+EXTRA_SOURCE_CATALOG = [
+    {"name": "Wellfound", "url": "https://wellfound.com/jobs", "kind": "job_board",
+     "countries": [], "keywords": ["startup", "developer", "software", "remote", "engineer", "product"]},
+    {"name": "Arc.dev", "url": "https://arc.dev/jobs", "kind": "job_board",
+     "countries": [], "keywords": ["developer", "software", "remote", "engineer"]},
+    {"name": "Work at a Startup (YC)", "url": "https://www.workatastartup.com/jobs", "kind": "job_board",
+     "countries": [], "keywords": ["startup", "developer", "engineer", "software"]},
+    {"name": "Dice", "url": "https://www.dice.com/jobs", "kind": "job_board",
+     "countries": ["united states"], "keywords": ["developer", "engineer", "data", "devops", "software"]},
+    {"name": "Jobberman Nigeria", "url": "https://www.jobberman.com/jobs", "kind": "job_board",
+     "countries": ["nigeria"], "keywords": ["nigeria", "lagos", "abuja"]},
+    {"name": "NG Careers", "url": "https://www.ngcareers.com/jobs", "kind": "job_board",
+     "countries": ["nigeria"], "keywords": ["nigeria"]},
+    {"name": "Hot Nigerian Jobs", "url": "https://www.hotnigerianjobs.com", "kind": "job_board",
+     "countries": ["nigeria"], "keywords": ["nigeria"]},
+    {"name": "Zoom Tanzania Jobs", "url": "https://www.zoomtanzania.co.tz/jobs", "kind": "job_board",
+     "countries": ["tanzania"], "keywords": ["tanzania", "dar es salaam"]},
+    {"name": "Tanzania Jobs", "url": "https://www.tanzaniajobs.com/jobs", "kind": "job_board",
+     "countries": ["tanzania"], "keywords": ["tanzania"]},
+    {"name": "JobWeb Uganda", "url": "https://www.jobwebuganda.com/jobs", "kind": "job_board",
+     "countries": ["uganda"], "keywords": ["uganda", "kampala"]},
+    {"name": "Careers24 South Africa", "url": "https://www.careers24.com/jobs", "kind": "job_board",
+     "countries": ["south africa"], "keywords": ["south africa", "cape town", "johannesburg"]},
+    {"name": "PNet South Africa", "url": "https://www.pnet.co.za/jobs", "kind": "job_board",
+     "countries": ["south africa"], "keywords": ["south africa"]},
+    {"name": "BizCommunity Jobs", "url": "https://www.bizcommunity.com/Jobs", "kind": "job_board",
+     "countries": ["south africa"], "keywords": ["south africa", "marketing", "media"]},
+    {"name": "PigiaMe Kenya", "url": "https://www.pigiame.co.ke/jobs", "kind": "job_board",
+     "countries": ["kenya"], "keywords": ["kenya", "nairobi"]},
+    {"name": "Ghana Jobs (Jobberman Ghana)", "url": "https://www.jobberman.com.gh/jobs", "kind": "job_board",
+     "countries": ["ghana"], "keywords": ["ghana", "accra"]},
+]
+
+def _norm_url(u):
+    return str(u or "").strip().rstrip("/")
+
+def _existing_source_urls(settings):
+    urls = set()
+    for u in re.split(r"[\s,;]+", (settings or {}).get("career_pages", "") or ""):
+        if u.strip().lower().startswith("http"):
+            urls.add(_norm_url(u.strip()))
+    try:
+        for e in json.loads((settings or {}).get("custom_sources") or "[]"):
+            if isinstance(e, dict) and e.get("url"):
+                urls.add(_norm_url(e["url"]))
+    except Exception:
+        pass
+    return urls
+
+def builtin_source_suggestions(profile, existing_urls=(), limit=12):
+    """Curated candidates ranked for this profile (home country + target /
+    skill keyword overlap). Deterministic fallback when no AI is configured;
+    every candidate still passes live validation before it can be added."""
+    profile = profile or {}
+    _corpus = " ".join(str(profile.get(k) or "") for k in
+                       ("target_titles", "skills", "industries", "location",
+                        "home_country", "restrict_country", "locations_pref")).lower()
+    _home = ((profile.get("home_country") or profile.get("restrict_country") or "").strip().lower())
+    _have = {_norm_url(u) for u in (existing_urls or ())}
+    scored = []
+    for idx, e in enumerate(EXTRA_SOURCE_CATALOG):
+        if _norm_url(e["url"]) in _have:
+            continue
+        _host = (urllib.parse.urlparse(e["url"]).hostname or "").lower()
+        if _host in _SEEDED_HOSTS:
+            continue
+        _score = 0
+        if _home and e["countries"] and any(c in _corpus for c in e["countries"]):
+            _score += 10
+        elif not e["countries"]:
+            _score += 2  # global/remote board: always plausible, lower priority
+        _score += sum(1 for k in e["keywords"] if k in _corpus)
+        scored.append((-_score, idx, e))
+    scored.sort(key=lambda t: (t[0], t[1]))
+    out = []
+    for _neg, _i, e in scored[:limit]:
+        _why = (f"Curated for {_home or 'your'} roles" if e["countries"] else "Global/remote board matching your profile")
+        out.append({"name": e["name"], "url": e["url"], "kind": e["kind"], "reason": _why})
+    return out
+
+def _fetch_capped(url, timeout=12, cap=300000):
+    req = urllib.request.Request(url, headers=_HTML_UA)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read(cap).decode("utf-8", "ignore")
+
+def validate_source_candidate(cand, existing_urls=()):
+    """Live-check one candidate source. Returns the candidate enriched with
+    valid/detail/count/sample_titles. Never raises."""
+    cand = cand or {}
+    name = str(cand.get("name") or "").strip()[:80]
+    url = str(cand.get("url") or "").strip()
+    kind = str(cand.get("kind") or "career_page").strip().lower()
+    if kind not in ("rss_feed", "career_page", "job_board"):
+        kind = "career_page"
+    base = {"name": name, "url": url, "kind": kind,
+            "reason": str(cand.get("reason") or "")[:220],
+            "valid": False, "detail": "", "count": 0, "sample_titles": []}
+    try:
+        p = urllib.parse.urlparse(url)
+        host = (p.hostname or "").lower()
+        if p.scheme not in ("http", "https") or not host:
+            base["detail"] = "not a valid http(s) URL"; return base
+        if not name:
+            base["name"] = name = host
+        if _norm_url(url) in {_norm_url(u) for u in (existing_urls or ())}:
+            base["detail"] = "already in your sources/watchlist"; return base
+        if host in _SEEDED_HOSTS or any(host.endswith("." + h) for h in _SEEDED_HOSTS):
+            base["detail"] = "already a seeded JobPilot source"; return base
+        text = _fetch_capped(url)
+    except Exception as e:
+        base["detail"] = f"unreachable ({type(e).__name__}: {e})"[:160]; return base
+    try:
+        if kind == "rss_feed":
+            jobs = parse_feed_jobs(text, name or host, default_location="")
+            base["count"] = len(jobs)
+            base["sample_titles"] = [j["title"] for j in jobs[:5] if j.get("title")]
+            if jobs:
+                base["valid"] = True; base["detail"] = f"{len(jobs)} listings in feed"
+            else:
+                base["detail"] = "reachable, but no RSS/Atom items found — not a working feed"
+        else:
+            jobs = parse_career_page(text, url)
+            low = text.lower()
+            signals = sum(1 for w in ("vacancies", "careers", "jobs", "apply now", "hiring", "openings") if w in low)
+            base["count"] = len(jobs)
+            base["sample_titles"] = [j["title"] for j in jobs[:5] if j.get("title")]
+            if jobs:
+                base["valid"] = True; base["detail"] = f"{len(jobs)} job listings detected on the page"
+            elif signals >= 3:
+                base["valid"] = True; base["detail"] = "live jobs page (listings render dynamically; the scan fetcher will harvest them)"
+            else:
+                base["detail"] = "reachable, but no job listings detected on the page"
+    except Exception as e:
+        base["detail"] = f"could not parse source ({type(e).__name__})"[:160]
+    return base
+
+def validate_source_candidates(cands, existing_urls=()):
+    """Validate candidates concurrently (bounded), order preserved."""
+    cands = list(cands or [])[:20]
+    if not cands: return []
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        return list(ex.map(lambda c: validate_source_candidate(c, existing_urls), cands))
+
+def _custom_sources_list():
+    try:
+        from . import db as _db
+        if getattr(_db, "_conn", None) is None: return []
+        parsed = json.loads(_db.get_settings().get("custom_sources") or "[]")
+        return [e for e in parsed if isinstance(e, dict) and e.get("id") and e.get("url")] \
+            if isinstance(parsed, list) else []
+    except Exception:
+        return []
+
+def _custom_fetcher(name):
+    want = str(name or "").strip().lower()
+    for e in _custom_sources_list():
+        if str(e.get("id") or "").lower() == want:
+            _u, _l = str(e["url"]), str(e.get("name") or want)
+            return lambda u=_u, l=_l: parse_feed_jobs(_fetch_html_browser(u, timeout=25), l, default_location="")
+    return None
+
+
 FETCHERS = {
     "remotive": fetch_remotive, "remoteok": fetch_remoteok, "arbeitnow": fetch_arbeitnow,
     "myjobmag": fetch_myjobmag, "brightermonday": fetch_brightermonday,
@@ -2984,7 +3163,7 @@ def iter_sources(names):
     """Yield (source_name, jobs, error) per source as each finishes —
     lets the agent pipeline convert jobs while later sources still fetch."""
     for name in names:
-        fn = FETCHERS.get(name.strip().lower())
+        fn = FETCHERS.get(name.strip().lower()) or _custom_fetcher(name)
         if not fn:
             continue
         try:
@@ -2998,7 +3177,7 @@ def scan_sources(names):
     """Returns (jobs, errors[]) — one bad source never kills the scan."""
     jobs, errors = [], []
     for name in names:
-        fn = FETCHERS.get(name.strip().lower())
+        fn = FETCHERS.get(name.strip().lower()) or _custom_fetcher(name)
         if not fn:
             continue
         try:

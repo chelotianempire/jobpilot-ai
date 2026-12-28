@@ -256,26 +256,69 @@ def _has(text, needle): return needle.lower() in (text or "").lower()
 _MON = {"jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
         "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12}
 _MON_PAT = r"(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?"
+_NUM_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+              "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11,
+              "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15,
+              "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19,
+              "twenty": 20}
+
+def _normalize_year_words(t):
+    """'three (3) years' / 'five years' / 'a year' -> digit years, so the
+    digit regexes below see them (the OB/GYN posting's 'three (3) years'
+    previously read as NO years stated at all)."""
+    t = re.sub(r"\(\s*(\d+)\s*\)", r"\1", t or "")
+    t = re.sub(r"\b(" + "|".join(_NUM_WORDS) + r")\b(?=\s*\+?\s*(?:years?|yrs)\b)",
+               lambda m: str(_NUM_WORDS[m.group(1)]), t)
+    t = re.sub(r"\ban?\b(?=\s+years?\b)", "1", t)
+    return t
+
 def _years(text):
-    """Years of experience: explicit '5 years' statements, else summed CV date
-    ranges ('Jul 2025-Jul 2026', 'Feb-Jun 2025') — real CVs rarely say
+    """Years of experience: explicit '5 years' statements (digits or words),
+    else summed CV date ranges ('Jul 2025-Jul 2026', 'Feb-Jun 2025',
+    'Jan 2023 - Present', '03/2021 - 06/2023') — real CVs rarely say
     'X years' outright, and missing it understates experience in scoring."""
-    t = (text or "").lower()
+    t = _normalize_year_words((text or "").lower())
     best = max([int(x) for x in re.findall(r"(\d+)\+?\s*(?:years?|yrs)", t)], default=0)
-    total_months = 0
+    # Collect every pattern as a month interval and MERGE overlaps — the
+    # same span can match two patterns ('Jan 2021 - Present' also matches
+    # the year-only present pattern) and must never double-count.
+    _iv = []
+    def _add(s, e):
+        if e > s: _iv.append((s, e))
     for a, ya, b, yb in re.findall(_MON_PAT + r"\s+(\d{4})\s*(?:to|-|–|—)\s*" + _MON_PAT + r"\s+(\d{4})", t):
-        total_months += max(0, (int(yb) * 12 + _MON[b[:3]]) - (int(ya) * 12 + _MON[a[:3]]))
+        _add(int(ya) * 12 + _MON[a[:3]], int(yb) * 12 + _MON[b[:3]])
     for a, b, _y in re.findall(_MON_PAT + r"\s*[-–—]\s*" + _MON_PAT + r"\s+(\d{4})", t):
-        total_months += max(0, _MON[b[:3]] - _MON[a[:3]])
+        _add(int(_y) * 12 + _MON[a[:3]], int(_y) * 12 + _MON[b[:3]])
+    # Open-ended roles: 'Jan 2023 - Present', '2023 to date', numeric ranges.
+    _today = datetime.date.today()
+    _now_idx = _today.year * 12 + _today.month
+    for a, ya in re.findall(_MON_PAT + r"\s+(\d{4})\s*(?:to|-|–|—)\s*(?:present|current|date|now)\b", t):
+        _add(int(ya) * 12 + _MON[a[:3]], _now_idx)
+    for ya in re.findall(r"(?<!\d)(\d{4})\s*(?:to|-|–|—)\s*(?:present|current|date|now)\b", t):
+        _add(int(ya) * 12 + 1, _now_idx)
+    for ma, ya, mb, yb in re.findall(r"(\d{1,2})/(\d{4})\s*(?:to|-|–|—)\s*(\d{1,2})/(\d{4})", t):
+        if 1 <= int(ma) <= 12 and 1 <= int(mb) <= 12:
+            _add(int(ya) * 12 + int(ma), int(yb) * 12 + int(mb))
+    for ma, ya in re.findall(r"(\d{1,2})/(\d{4})\s*(?:to|-|–|—)\s*(?:present|current|date|now)\b", t):
+        if 1 <= int(ma) <= 12:
+            _add(int(ya) * 12 + int(ma), _now_idx)
+    total_months = 0
+    if _iv:
+        _iv.sort()
+        _cs, _ce = _iv[0]
+        for _s, _e in _iv[1:]:
+            if _s <= _ce: _ce = max(_ce, _e)
+            else: total_months += _ce - _cs; _cs, _ce = _s, _e
+        total_months += _ce - _cs
     if total_months:
         best = max(best, round(total_months / 12, 1))
     return best if best else None
 
 def _required_years(text):
     """Minimum years a listing demands: '2-4 years' -> 2, '10+ years' -> 10,
-    'at least 5 years' -> 5. (Plain max() would read a range's top end and
-    wrongly exclude stretch roles at the range's bottom end.)"""
-    t = (text or "").lower()
+    'at least 5 years' -> 5, 'three (3) years' -> 3. (Plain max() would
+    read a range's top end and wrongly exclude stretch roles at the bottom.)"""
+    t = _normalize_year_words((text or "").lower())
     m = re.search(r"(\d+)\s*[-–—]\s*\d+\s*(?:years?|yrs)", t)
     if m: return int(m.group(1))
     m = re.search(r"(?:at least|minimum|min\.?|required|requires?)\s*(\d+)\+?\s*(?:years?|yrs)", t)

@@ -9,7 +9,7 @@ Failures fall through to the next-best available model, then to the
 built-in local agents. Prompts contain ONLY confirmed profile facts /
 the user's own document text; outputs are shape-validated.
 """
-import json, re, time, urllib.error, urllib.request
+import json, math, re, time, urllib.error, urllib.request
 
 AGENTS = ["generation", "document", "matching", "inbox"]
 AGENT_LABELS = {"generation": "Generation Agent", "document": "Document Agent",
@@ -47,12 +47,31 @@ def model_score(model, task):
     return s
 
 
+def _norm_base_url(base):
+    """Normalize a user-pasted provider base URL so key setup doesn't fail
+    on formatting: strip a pasted trailing /chat/completions, whitespace,
+    and append /v1 when only a bare host was pasted (except DeepSeek, whose
+    documented root accepts /chat/completions directly)."""
+    b = (base or "").strip()
+    if b.lower().endswith("/chat/completions"):
+        b = b[: -len("/chat/completions")]
+    b = b.rstrip("/")
+    try:
+        from urllib.parse import urlparse, urlunparse
+        u = urlparse(b)
+        if u.scheme and u.netloc and u.path in ("", "/") and not (u.hostname or "").endswith("deepseek.com"):
+            b = urlunparse((u.scheme, u.netloc, "/v1", "", "", ""))
+    except Exception:
+        pass
+    return b.rstrip("/")
+
+
 def _norm_entry(e, idx=0):
     return {"id": str(e.get("id") or f"m{idx+1}"),
             "label": str(e.get("label") or e.get("model") or ""),
-            "base_url": str(e.get("base_url") or "").rstrip("/"),
-            "api_key": str(e.get("api_key") or ""),
-            "model": str(e.get("model") or ""),
+            "base_url": _norm_base_url(e.get("base_url") or ""),
+            "api_key": str(e.get("api_key") or "").strip(),
+            "model": str(e.get("model") or "").strip(),
             "enabled": e.get("enabled", True) is not False}
 
 
@@ -140,13 +159,39 @@ def agent_cfg(settings, agent):
     return (entry is not None, entry["model"] if entry else "")
 
 
-def chat(settings, system, user, max_tokens=900, timeout=45, model=None, base_url=None, api_key=None):
-    """POST {base}/chat/completions for one specific endpoint. Raises on error."""
-    base = (base_url or settings.get("ai_base_url") or "").rstrip("/")
+def _strip_think(text):
+    """Remove <think>...</think> reasoning blocks (closed or trailing-open)
+    so JSON parsers and draft validators only see the answer."""
+    if not text: return text or ""
+    t = re.sub(r"<think>.*?</think>", "", text, flags=re.I | re.S)
+    t = re.sub(r"<think>.*$", "", t, flags=re.I | re.S)
+    return t.strip()
+
+
+def _provider_msg(detail, fallback=""):
+    msg = (detail or "").strip()
+    try:
+        j = json.loads(detail)
+        err = j.get("error") if isinstance(j, dict) else None
+        if err: msg = err.get("message") if isinstance(err, dict) else str(err)
+    except Exception:
+        pass
+    return msg or fallback
+
+
+def chat(settings, system, user, max_tokens=900, timeout=45, model=None, base_url=None, api_key=None, temperature=0.4):
+    """POST {base}/chat/completions for one specific endpoint. Raises on error.
+
+    Transient failures (429/5xx/network) retry once on the same entry;
+    auth/model errors (401/400/404) fail fast so pool fallthrough and the
+    setup test surface the real provider message immediately."""
+    base = _norm_base_url(base_url if base_url is not None else settings.get("ai_base_url"))
+    _key = (api_key if api_key is not None else settings.get("ai_api_key", "") or "").strip()
+    _model = (model or settings.get("ai_model", "gpt-4o-mini") or "").strip()
     _body = {
-        "model": model or settings.get("ai_model", "gpt-4o-mini"),
+        "model": _model,
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
-        "max_tokens": max_tokens, "temperature": 0.4,
+        "max_tokens": max_tokens, "temperature": temperature,
     }
     if "openrouter.ai" in base:
         # Free/router reasoning models otherwise spend the whole token budget
@@ -154,33 +199,35 @@ def chat(settings, system, user, max_tokens=900, timeout=45, model=None, base_ur
         # on-task (extraction/small drafts do not need deep reasoning).
         _body["reasoning"] = {"effort": "low"}
     body = json.dumps(_body).encode()
-    req = urllib.request.Request(base + "/chat/completions", data=body, method="POST", headers={
+    _headers = {
         "Content-Type": "application/json",
         # Python-urllib's default UA is bot-flagged (e.g. Groq/Cloudflare 403
         # error 1010 before auth is even checked) — always identify the app.
         "User-Agent": "JobPilotAI/1.1 (local job-search agent)",
-        "Authorization": f"Bearer {api_key if api_key is not None else settings.get('ai_api_key','')}",
-    })
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            raw = r.read()
-    except urllib.error.HTTPError as e:
-        # Real provider failures (401 bad key, 404 unknown model, 429 rate
-        # limit) arrive as HTTPError with the explanation in the body —
-        # surface it so "Test AI connection" tells the user what to fix.
-        detail = ""
-        try: detail = e.read().decode("utf-8", "ignore")
-        except Exception: pass
-        msg = (detail or "").strip()
+    }
+    if _key:
+        _headers["Authorization"] = f"Bearer {_key}"
+    raw = None
+    for _attempt in range(2):
+        req = urllib.request.Request(base + "/chat/completions", data=body, method="POST", headers=_headers)
         try:
-            j = json.loads(detail)
-            err = j.get("error") if isinstance(j, dict) else None
-            if err: msg = err.get("message") if isinstance(err, dict) else str(err)
-        except Exception:
-            pass
-        raise RuntimeError(f"provider HTTP {e.code}: {msg or e.reason}"[:300]) from None
-    except urllib.error.URLError as e:
-        raise RuntimeError(f"connection failed: {e.reason}") from None
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw = r.read()
+            break
+        except urllib.error.HTTPError as e:
+            # Real provider failures (401 bad key, 404 unknown model, 429 rate
+            # limit) arrive as HTTPError with the explanation in the body —
+            # surface it so "Test AI connection" tells the user what to fix.
+            detail = ""
+            try: detail = e.read().decode("utf-8", "ignore")
+            except Exception: pass
+            if e.code in (429, 500, 502, 503, 504) and _attempt == 0:
+                time.sleep(1.2); continue
+            raise RuntimeError(f"provider HTTP {e.code}: {_provider_msg(detail, e.reason)}"[:300]) from None
+        except urllib.error.URLError as e:
+            if _attempt == 0:
+                time.sleep(1.2); continue
+            raise RuntimeError(f"connection failed: {e.reason}") from None
     data = json.loads(raw.decode("utf-8", "ignore"))
     # Provider error payloads (OpenRouter etc.) arrive as a top-level "error"
     # even with HTTP 200 — surface the message instead of a KeyError.
@@ -199,10 +246,81 @@ def chat(settings, system, user, max_tokens=900, timeout=45, model=None, base_ur
         content = "".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in content)
     if not content:
         content = message.get("reasoning_content") or message.get("reasoning") or ""
-    return (content or "").strip()
+    return _strip_think(content or "")
 
 
-def chat_auto(settings, task, system, user, max_tokens=900, timeout=45):
+def _models_listed(entry):
+    """True/False when {base}/models answers and lists the model, else None
+    (endpoint unsupported/unreachable — advisory only, chat decides)."""
+    base = entry.get("base_url") or ""
+    if not base: return None
+    _headers = {"User-Agent": "JobPilotAI/1.1 (local job-search agent)"}
+    if (entry.get("api_key") or "").strip():
+        _headers["Authorization"] = f"Bearer {entry['api_key'].strip()}"
+    try:
+        req = urllib.request.Request(base + "/models", headers=_headers)
+        with urllib.request.urlopen(req, timeout=10) as r:
+            data = json.loads(r.read().decode("utf-8", "ignore"))
+        ids = [m.get("id") for m in (data or {}).get("data") or [] if isinstance(m, dict)]
+        return entry.get("model") in ids if ids else None
+    except Exception:
+        return None
+
+
+def test_connection(settings, entry=None):
+    """Setup/test validation for one entry (or the best ranked pool entry):
+    a reasoning-aware chat ping plus an advisory /models listing check.
+    Returns {ok, model, reply, model_listed}; raises the provider's own
+    error message so key/base/model problems are fixable from the toast."""
+    if entry:
+        e = _norm_entry(entry)
+        if not e["base_url"] or not e["model"]:
+            raise RuntimeError("add API key, base URL and model first")
+        if not e["api_key"]:
+            for _old in get_pool(settings):
+                if _old["base_url"] == e["base_url"] and _old["model"] == e["model"] and _old.get("api_key"):
+                    e["api_key"] = _old["api_key"]; break
+        if not e["api_key"] and "localhost" not in e["base_url"] and "127.0.0.1" not in e["base_url"]:
+            raise RuntimeError("API key missing for this model — paste the key, then test again")
+        _listed = _models_listed(e)
+        _out = chat(settings, "Reply with exactly: OK", "ping", max_tokens=512, timeout=30,
+                    model=e["model"], base_url=e["base_url"], api_key=e["api_key"])
+        return {"ok": True, "model": e["model"], "reply": _out[:120], "model_listed": _listed}
+    _out, _e = chat_auto(settings, "generation", "Reply with exactly: OK", "ping",
+                         max_tokens=512, timeout=30)
+    return {"ok": True, "model": _e["model"], "reply": _out[:120], "model_listed": _models_listed(_e)}
+
+
+def preserve_pool_keys(new_pool, settings):
+    """Fill blank api_keys in an incoming pool from the saved pool — matched
+    by id first, then by (base_url, model) so client flows that mint a fresh
+    entry id (setup wizard) cannot silently wipe a working key. Also
+    normalizes base URLs and adopts the matched entry's id for stability."""
+    try:
+        old_pool = get_pool(settings)
+    except Exception:
+        old_pool = []
+    old_by_id = {e.get("id"): e for e in old_pool}
+    old_by_bm = {(e.get("base_url") or "", e.get("model") or ""): e for e in old_pool}
+    out = []
+    for e in new_pool or []:
+        if not isinstance(e, dict):
+            continue
+        e = dict(e)
+        e["base_url"] = _norm_base_url(e.get("base_url") or "")
+        e["model"] = str(e.get("model") or "").strip()
+        if e.get("api_key"):
+            e["api_key"] = str(e["api_key"]).strip()
+        else:
+            _old = old_by_id.get(e.get("id")) or old_by_bm.get((e["base_url"], e["model"]))
+            if _old:
+                e["api_key"] = _old.get("api_key", "")
+                e["id"] = _old.get("id", e.get("id"))
+        out.append(e)
+    return out
+
+
+def chat_auto(settings, task, system, user, max_tokens=900, timeout=45, temperature=0.4):
     """Try available models in ability order until one answers.
     Returns (text, entry). Raises the last error when all fail."""
     ranked = rank_pool(settings, task)
@@ -211,7 +329,8 @@ def chat_auto(settings, task, system, user, max_tokens=900, timeout=45):
     for e in ranked[:4]:
         try:
             text = chat(settings, system, user, max_tokens=max_tokens, timeout=timeout,
-                        model=e["model"], base_url=e["base_url"], api_key=e["api_key"])
+                        model=e["model"], base_url=e["base_url"], api_key=e["api_key"],
+                        temperature=temperature)
             if text:
                 return text, e
             last = RuntimeError(f"model {e['model']} returned an empty reply")
@@ -268,16 +387,28 @@ def _facts(profile):
     return {k: (profile.get(k) or "") for k in keys if (profile.get(k) or "").strip()}
 
 
-GEN_SYSTEM = ("You are JobPilot's Generation Agent. Write a job application using ONLY the "
-  "confirmed facts supplied. Never invent skills, years, qualifications, employers or achievements. "
-  "If a fact is absent, omit it. Structure the email body with real paragraphs, never a dumped CV: "
-  "greeting; one short paragraph saying you apply for the role and why you fit (1-2 sentences, do not paste the whole summary); "
-  "a 'Recent highlights:' block of at most 3 short bullet points using only metrics/facts given; "
-  "one 'Relevant skills:' line (max 8); one 'Education:' line; a brief closing offering an interview. "
-  "Body total 150-230 words. Do NOT add any sign-off/contact block (no name/email/phone signature — one is appended separately). "
-  "Write the cover_letter similarly structured as a letter (it may end with Kind regards and the name). "
-  "Reply with ONLY a JSON object: "
-  '{"subject": "...", "body": "...", "cover_letter": "..."}')
+GEN_SYSTEM = ("You are JobPilot's Generation Agent. Write a job application tailored to THIS "
+  "posting, using ONLY the confirmed facts supplied. Never invent skills, years, "
+  "qualifications, employers or achievements. If a fact is absent, omit it.\n"
+  "Tailoring is essential — a generic letter that could be sent to any employer is a failure:\n"
+  "- Reference 1-2 specific duties or requirements from the posting BY NAME and map each to a "
+  "confirmed fact (a duty actually performed, a named skill, a metric) in your own words.\n"
+  "- Vary the opening line, structure, paragraph order and closing to suit this job "
+  "(bank, hospital, NGO, agency, tech — each reads differently). Do NOT default to stock "
+  "openings like 'I am writing to apply for the...' or stock closings, and do not reuse "
+  "phrasing from any previous-application samples supplied.\n"
+  "- Choose the 2-4 highlights and max 8 skills that best match THIS posting's wording; "
+  "drop strong-but-irrelevant facts. Mirror the posting's phrasing for a skill only where "
+  "a confirmed fact or close synonym covers it.\n"
+  "- Mention company, department, team or location specifics when the posting states them.\n"
+  "Structure: greeting; short applying paragraph; a fit paragraph tying facts to the stated "
+  "requirements; a highlights block (bullets are fine, vary the heading); one 'Relevant "
+  "skills:' line; one 'Education:' line; a brief closing offering an interview. Body "
+  "150-230 words, real paragraphs, never a dumped CV. Do NOT add any sign-off/contact "
+  'block (no name/email/phone signature — one is appended separately). Write the '
+  'cover_letter similarly structured as a letter (it may end with Kind regards and the name). '
+  'Reply with ONLY a JSON object: {"subject": "...", "body": "...", "cover_letter": "..."} '
+  "with complete sentences and no placeholders anywhere.")
 
 def _strip_signoff(body, profile=None):
     """Remove a trailing sign-off/contact block from an AI-drafted email body
@@ -319,29 +450,48 @@ from . import generator as _generator
 _meaningful = _generator._meaningful
 
 
-def generate_application(settings, profile, job, attachments=(), style="standard"):
-    """Returns validated dict or None (caller falls back to local template)."""
+def generate_application(settings, profile, job, attachments=(), style="standard", avoid_bodies=()):
+    """Returns validated dict or None (caller falls back to local template).
+    Two attempts at rising temperature: the second (stricter, more varied)
+    only runs when the first reply was unusable, so a flaky reasoning model
+    cannot silently downgrade every application to the local template."""
     if not configured_for(settings, "generation"): return None
-    user = json.dumps({"confirmed_facts": _facts(profile),
-                       "job": {k: job.get(k, "") for k in ("title","company","location","description")},
-                       "attachments": list(attachments)}, ensure_ascii=False)[:9000]
+    _payload = {"confirmed_facts": _facts(profile),
+                "job": {k: job.get(k, "") for k in ("title", "company", "location", "description")},
+                "attachments": list(attachments)}
+    _avoid = [str(b)[:350] for b in (avoid_bodies or []) if str(b or "").strip()][:3]
+    if _avoid:
+        _payload["previous_applications_do_not_copy"] = _avoid
+    user = json.dumps(_payload, ensure_ascii=False)[:10000]
     system = GEN_SYSTEM + ((" " + _STYLE_GUIDANCE[style]) if style in _STYLE_GUIDANCE else "")
-    try:
-        text, _entry = chat_auto(settings, "generation", system, user, max_tokens=1400)
-        obj = _parse_json_obj(text)
-    except Exception:
-        return None
-    if not isinstance(obj, dict): return None
-    if not _meaningful(obj.get("body"), 80, 15): return None
-    body = _strip_signoff(str(obj["body"]).strip()[:8000], profile)
-    if not _meaningful(body, 80, 15): return None
-    subject = str(obj.get("subject") or "").strip() or f"Application for {job.get('title','the role')}"
-    if not _meaningful(subject, 5, 2):
-        subject = f"Application for {job.get('title','the role')}"
-    cover = str(obj.get("cover_letter") or "").strip()
-    if not _meaningful(cover, 80, 15):
-        cover = body
-    return {"subject": subject[:200], "body": body, "cover_letter": cover[:8000]}
+    if _avoid:
+        system += (" Previous applications were already sent for OTHER jobs (samples in the "
+                   "payload): deliberately differ from them in opening line, structure, "
+                   "headings and closing — repeated wording across applications looks "
+                   "automated to employers.")
+    for _attempt, _temp in ((0, 0.55), (1, 0.7)):
+        _sys = system if _attempt == 0 else system + (
+            " NOTE: a previous reply was unusable (not valid JSON, placeholder or empty). "
+            "Reply with ONLY the complete JSON object now — full sentences, no placeholders, "
+            "no prose before or after it.")
+        try:
+            text, _entry = chat_auto(settings, "generation", _sys, user,
+                                     max_tokens=1400, temperature=_temp)
+            obj = _parse_json_obj(_strip_think(text))
+        except Exception:
+            continue
+        if not isinstance(obj, dict): continue
+        if not _meaningful(obj.get("body"), 80, 15): continue
+        body = _strip_signoff(str(obj["body"]).strip()[:8000], profile)
+        if not _meaningful(body, 80, 15): continue
+        subject = str(obj.get("subject") or "").strip() or f"Application for {job.get('title','the role')}"
+        if not _meaningful(subject, 5, 2):
+            subject = f"Application for {job.get('title','the role')}"
+        cover = str(obj.get("cover_letter") or "").strip()
+        if not _meaningful(cover, 80, 15):
+            cover = body
+        return {"subject": subject[:200], "body": body, "cover_letter": cover[:8000]}
+    return None
 
 
 MATCH_SYSTEM = ("You are JobPilot's Matching Agent. In 2-3 plain sentences explain this match score "
@@ -360,32 +510,44 @@ def summarize_match(settings, profile, job, match):
     except Exception: return None
 
 
-DOC_SYSTEM = ("You extract a jobseeker's profile from their own CV text. Reply with ONLY a JSON "
-  'object with any of these keys you can find in the text: full_name, email, phone, location, summary, languages, skills '
-  '(comma separated, named tools and competencies from the CV), education (short), '
-  'experience (role by role: job title, employer, dates written as Month YYYY - Month YYYY exactly as in the CV, '
-  'then key duties - preserve every date range), certifications, availability. '
-  'Rules: phone = the number on the Tel/Phone line copied exactly (keep any + country code; never use a P.O. Box code); '
-  'summary = rewrite the CV summary/objective section in 2-3 sentences without inventing facts. '
-  'Do not explain your reasoning or write any prose before or after the JSON — start with { and end with }. '
-  'Omit anything not stated.')
+DOC_SYSTEM = ("You are JobPilot's Document Agent: an expert CV analyst. Extract a jobseeker's "
+  "profile from their own CV text with care. First reason silently section by section "
+  "(contact lines, summary, EVERY role with its exact dates, skills, education, "
+  "certifications, languages): resolve each date range exactly as written, compute the "
+  "total years of experience from those ranges (overlapping roles count once), and only "
+  "then write the JSON. Reply with ONLY a JSON object with any of these keys you can "
+  "find in the text: full_name, email, phone, location, summary (rewrite the CV "
+  "summary/objective in 2-3 sentences from its own facts), languages, skills "
+  "(comma-separated ONLY tools/competencies actually named in the CV — be exhaustive: "
+  "every named tool, method and duty-skill, no generic filler), education (short, with "
+  "institution and years), experience (a list of role objects "
+  "{job_title, employer, dates exactly as written e.g. 'Jan 2023 - Present', duties} "
+  "or a string carrying the same facts — preserve EVERY date range and role), "
+  "certifications, availability, industries (1-3 sectors the CV demonstrably worked in), "
+  "target_titles (1-5 roles this CV demonstrably fits — from its own titles/skills, "
+  "never aspirational guesses), years_experience (your computed total, one decimal). "
+  'Rules: phone = the number on the Tel/Phone line copied exactly (keep any + country '
+  'code; never use a P.O. Box code); numbers/metrics only if present in the CV; '
+  'do not explain your reasoning or write any prose before or after the JSON — start '
+  'with { and end with }. Omit anything not stated.')
 
 def extract_profile(settings, text):
     if not configured_for(settings, "document") or not (text or "").strip(): return None
     obj = None
-    for _budget in (1200, 2500, 4000):  # reasoning models can burn early budgets thinking instead of answering
+    for _budget in (1200, 2500, 4500):  # reasoning models can burn early budgets thinking instead of answering
         try:
-            raw, _e = chat_auto(settings, "document", DOC_SYSTEM, text[:12000], max_tokens=_budget)
-            obj = _parse_json_obj(raw)
+            raw, _e = chat_auto(settings, "document", DOC_SYSTEM, text[:16000], max_tokens=_budget)
+            obj = _parse_json_obj(_strip_think(raw))
         except Exception:
             obj = None
         if isinstance(obj, dict) and obj: break
     if not isinstance(obj, dict) or not obj: return None
     allowed = {"full_name","email","phone","location","languages","skills","education","experience",
-               "summary","certifications","availability"}
+               "summary","certifications","availability","industries","target_titles"}
     # long fields (summary/experience) were previously truncated at 400 chars,
     # which lopped off later roles and most of the summary - cap generously
-    caps = {"summary": 1600, "experience": 1800, "skills": 600, "education": 800, "certifications": 800}
+    caps = {"summary": 1600, "experience": 1800, "skills": 800, "education": 800,
+            "certifications": 800, "target_titles": 400, "industries": 160}
     def _flat(v):
         """Models may return experience/skills as lists of objects — flatten to
         readable profile text instead of storing a Python repr."""
@@ -403,7 +565,215 @@ def extract_profile(settings, text):
                 return " ".join(_flat(x) for x in v if _flat(x)).strip()
             return ", ".join(str(x).strip() for x in v if str(x).strip())
         return str(v)
-    return {k: _flat(v)[:caps.get(k, 300)] for k, v in obj.items() if k in allowed and _flat(v)}
+    out = {k: _flat(v)[:caps.get(k, 300)] for k, v in obj.items() if k in allowed and _flat(v)}
+    if not out: return None
+    # --- deterministic validation: AI output is a suggestion, CV text is truth ---
+    try:
+        from .matching import _skill_present
+        if out.get("email") and out["email"].lower() not in text.lower():
+            out.pop("email", None)
+        if out.get("phone"):
+            _pd = re.sub(r"\D", "", out["phone"])
+            if not _pd or _pd not in re.sub(r"\D", "", text):
+                out.pop("phone", None)
+        if out.get("skills"):
+            _kept = [t.strip() for t in out["skills"].split(",")
+                     if t.strip() and _skill_present(t.strip(), text)]
+            if _kept: out["skills"] = ", ".join(_kept)[:800]
+            else: out.pop("skills", None)
+        if out.get("summary"):
+            _txt = text.replace(",", "")
+            _bad = False
+            for _num in re.findall(r"\d[\d,.]*%?", out["summary"]):
+                _core = _num.rstrip("%").replace(",", "")
+                if _core and _core not in _txt and _num not in text:
+                    _bad = True; break
+            if _bad: out.pop("summary", None)  # invented metrics — keep local summary
+    except Exception:
+        pass
+    # Experience ceiling from the AI's own extracted roles (deterministic
+    # cross-check in merge_suggestions recomputes it from the merged text).
+    try:
+        from .documents import _experience_months
+        from .matching import _years as _yrs_fn
+        _months = _experience_months(out.get("experience", "") + " " + out.get("summary", ""))
+        _y = _yrs_fn(out.get("experience", "") + " " + out.get("summary", ""))
+        _ai_years = obj.get("years_experience")
+        try: _ai_years = float(_ai_years) if _ai_years is not None else 0
+        except Exception: _ai_years = 0
+        _total = max(_months / 12 if _months else 0, _y or 0)
+        if _ai_years and (not _total or abs(_ai_years - _total) <= 2):
+            _total = max(_total, _ai_years)
+        if _total: out["max_years_exp"] = str(max(1, min(15, math.ceil(_total) + 1)))
+    except Exception:
+        pass
+    return out or None
+
+
+CUSTOM_TEMPLATE_SYSTEM = (
+    "You are JobPilot's Document Agent. From this one person's CV, design a CUSTOM profession "
+    "template: the extensive, tailored list of job titles they should hunt for next. "
+    "Reason silently: their held roles and employers, demonstrated skills/tools, seniority "
+    "actually evidenced by years and scope, sector/industries, and the adjacent roles those "
+    "facts demonstrably fit (one step up is fine; several steps or a different profession is not). "
+    'Reply with ONLY a JSON object: {"label":"short label e.g. \'Treasury & Payments Specialist\'",'
+    '"description":"one sentence",'
+    '"target_titles":["25-60 specific titles a Kenyan/global board would actually post, '
+    'phrased as employers phrase them, including the exact titles from this CV and close variants"],'
+    '"skills":["10-25 core skills named in or directly evidenced by this CV"],'
+    '"industries":["1-3 industries from this CV"]}. '
+    "Rules: never invent qualifications, licences or years the CV does not show; do not pad with "
+    "unrelated professions; every title must be a role this person could credibly be shortlisted "
+    "for given only this CV. Omit prose outside the JSON.")
+
+
+def generate_custom_template(settings, text, local=None):
+    """Tailor a custom profession template from CV text with the configured
+    AI models (pool fallthrough + budget escalation like extract_profile).
+    `local` is the built-in parser's suggestion, passed as grounding facts.
+    Returns (template_dict, model_label) or None when no AI is configured
+    or every model fails — callers fall back to the built-in parser template.
+    Skills are filtered to those the CV actually mentions."""
+    if not configured_for(settings, "document") or not (text or "").strip():
+        return None
+    _ground = {}
+    if local:
+        for _k in ("full_name", "summary", "skills", "industries", "max_years_exp"):
+            if str(local.get(_k) or "").strip():
+                _ground[_k] = str(local[_k])[:600]
+    _user = (("Built-in parser facts (grounding, may be imperfect): " + json.dumps(_ground, ensure_ascii=False) + "\n\nCV:\n")
+             if _ground else "CV:\n") + text[:16000]
+    obj, _entry = None, None
+    for _budget in (1500, 3000, 4500):
+        try:
+            raw, _entry = chat_auto(settings, "document", CUSTOM_TEMPLATE_SYSTEM, _user,
+                                    max_tokens=_budget)
+            obj = _parse_json_obj(_strip_think(raw))
+        except Exception:
+            obj = None
+        if isinstance(obj, dict) and obj.get("target_titles"):
+            break
+    if not isinstance(obj, dict) or not obj.get("target_titles"):
+        return None
+    def _str_list(vals, cap, each=80):
+        _out, _seen = [], set()
+        for _v in vals or []:
+            _v = str(_v or "").strip()[:each]
+            if _v and _v.casefold() not in _seen:
+                _seen.add(_v.casefold()); _out.append(_v)
+            if len(_out) >= cap: break
+        return _out
+    _skills = _str_list(obj.get("skills"), 40, 60)
+    try:
+        from .matching import _skill_present
+        _skills = [s for s in _skills if _skill_present(s, text)] or _skills[:0]
+    except Exception:
+        pass
+    tpl = {
+        "label": str(obj.get("label") or "").strip()[:80],
+        "description": str(obj.get("description") or "").strip()[:220],
+        "target_titles": _str_list(obj.get("target_titles"), 120),
+        "skills": _skills,
+        "industries": _str_list(obj.get("industries"), 5, 60),
+    }
+    if len(tpl["target_titles"]) < 5:
+        return None
+    return tpl, (_entry or {}).get("model", "")
+
+
+SOURCE_DISCOVERY_SYSTEM = (
+    "You are JobPilot's source-discovery agent. Given one jobseeker's profile and the job "
+    "sources they ALREADY use, propose NEW public sources worth adding. Reply with ONLY a "
+    'JSON object: {"candidates":[{"name":"...","url":"https://...","kind":"rss_feed|career_page|job_board",'
+    '"reason":"one short sentence why this fits this profile"}]} with 8-15 candidates. '
+    "Kinds: rss_feed = a direct RSS/Atom feed URL of job listings; career_page = one employer's "
+    "careers/listing page; job_board = a job board's main listings page. "
+    "Rules: only URLs you are confident really exist (well-known boards, employer career pages, "
+    "official feeds — homepage or listing-root URLs, never invented deep paths, tokens or search "
+    "URLs); never repeat anything already in the existing list; prioritise sources in the user's "
+    "home country/location for their target titles, then global/remote boards for their skills; "
+    "prefer feeds and structured boards over generic homepages. No prose outside the JSON.")
+
+
+def suggest_sources(settings, profile, existing=()):
+    """AI-proposed new job sources for this profile (raw candidates; the caller
+    live-validates every URL before anything is added). Returns
+    (candidates, model_label) — ([], "") when no AI is configured or all fail."""
+    if not configured_for(settings, "matching"):
+        return [], ""
+    _facts = {}
+    for _k in ("full_name", "location", "home_country", "target_titles", "skills",
+               "industries", "locations_pref", "apply_scope"):
+        if str((profile or {}).get(_k) or "").strip():
+            _facts[_k] = str(profile[_k])[:500]
+    _payload = {"profile": _facts,
+                "already_using_do_not_repeat": [str(e)[:120] for e in (existing or [])][:80]}
+    _user = json.dumps(_payload, ensure_ascii=False)[:6000]
+    _obj, _entry = None, None
+    for _budget in (1200, 2500):
+        try:
+            raw, _entry = chat_auto(settings, "matching", SOURCE_DISCOVERY_SYSTEM, _user,
+                                    max_tokens=_budget, timeout=45)
+            _obj = _parse_json_obj(_strip_think(raw))
+        except Exception:
+            _obj = None
+        if isinstance(_obj, dict) and _obj.get("candidates"):
+            break
+    if not isinstance(_obj, dict):
+        return [], ""
+    _out, _seen = [], set()
+    for _c in _obj.get("candidates") or []:
+        if not isinstance(_c, dict):
+            continue
+        _url = str(_c.get("url") or "").strip()
+        _kind = str(_c.get("kind") or "career_page").strip().lower()
+        if _kind not in ("rss_feed", "career_page", "job_board"):
+            _kind = "job_board" if "feed" in _url.lower() or _url.lower().endswith((".rss", ".xml", ".atom")) else "career_page"
+        _key = _url.rstrip("/").lower()
+        if not _url.startswith(("http://", "https://")) or _key in _seen:
+            continue
+        _seen.add(_key)
+        _out.append({"name": str(_c.get("name") or "").strip()[:80],
+                     "url": _url[:300], "kind": _kind,
+                     "reason": str(_c.get("reason") or "").strip()[:220]})
+        if len(_out) >= 15:
+            break
+    return _out, (_entry or {}).get("model", "")
+
+
+def merge_suggestions(local, ai, text=""):
+    """Merge AI extraction over the built-in parser's suggestion safely:
+    skills/certifications are UNIONED (local section tokens first — AI must
+    never erase them), deterministic contact facts from the local parse
+    (labelled phone line, regex email) win over the model's, and the
+    experience ceiling is recomputed from the merged text."""
+    if not ai:
+        return dict(local or {})
+    out = dict(local or {})
+    for k, v in (ai or {}).items():
+        if k in ("skills", "certifications") and out.get(k) and v:
+            _parts = [p.strip() for p in str(out[k]).split(",") if p.strip()]
+            _seen = {p.lower() for p in _parts}
+            for _p in str(v).split(","):
+                _p = _p.strip()
+                if _p and _p.lower() not in _seen:
+                    _parts.append(_p); _seen.add(_p.lower())
+            out[k] = ", ".join(_parts)
+        else:
+            out[k] = v
+    for _cf in ("email", "phone"):
+        if (local or {}).get(_cf):
+            out[_cf] = local[_cf]
+    try:
+        from .documents import _experience_months
+        from .matching import _years as _yrs_fn
+        _months = _experience_months(out.get("experience", "") + " " + out.get("summary", ""))
+        _y = _yrs_fn(out.get("experience", "") + " " + out.get("summary", ""))
+        _total = max(_months / 12 if _months else 0, _y or 0)
+        if _total: out["max_years_exp"] = str(max(1, min(15, math.ceil(_total) + 1)))
+    except Exception:
+        pass
+    return out
 
 
 MATCH_VERDICTS = ("eligible", "review", "exclude")

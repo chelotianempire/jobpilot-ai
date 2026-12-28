@@ -7,7 +7,7 @@ line and one education line — never a dumped CV. Long facts are clipped at
 sentence/word boundaries, never mid-word. Email bodies carry NO sign-off
 block (the sender's own signature is appended at send time); cover letters
 keep theirs as printed documents."""
-import re
+import hashlib, re
 
 
 def _lines(*parts):
@@ -68,9 +68,43 @@ def _strip_role_prefix(s):
             s = tail
     return s
 
-def _highlights(experience, limit=3):
+def _job_words(job):
+    text = " ".join(str((job or {}).get(k) or "") for k in
+                    ("title", "company", "location", "description", "requirements")).lower()
+    _stop = {"the", "and", "for", "with", "you", "your", "our", "will", "are", "have",
+             "experience", "required", "requirements", "company", "team", "role", "job"}
+    return {w for w in re.findall(r"[a-z][a-z-]{3,}", text) if w not in _stop}
+
+def _ranked_skills(skills, job_text, limit_words=None):
+    """Profile skills ranked by relevance to THIS posting (phrase hits beat
+    word hits; original order breaks ties). Falls back to profile order
+    when nothing overlaps, exactly as before."""
+    low = (job_text or "").lower()
+    jw = set(re.findall(r"[a-z][a-z-]{3,}", low))
+    def _sc(item):
+        idx, s = item
+        sl = s.lower()
+        sc = 0
+        if sl in low: sc += 3
+        sc += sum(1 for w in re.findall(r"[a-z][a-z-]{3,}", sl) if w in jw)
+        return (-sc, idx)
+    return [s for _i, s in sorted(enumerate(skills), key=_sc)]
+
+def _job_seed(job):
+    key = "|".join(str((job or {}).get(k) or "") for k in ("id", "title", "company", "url", "location"))
+    return int(hashlib.md5(key.encode("utf-8", "ignore")).hexdigest()[:8], 16)
+
+def _usable_company(job):
+    c = str((job or {}).get("company") or "").strip()
+    if not c or c.casefold() in ("your company", "anonymous employer", "unknown", "n/a"):
+        return ""
+    return c
+
+def _highlights(experience, limit=3, job_words=None):
     """Up to `limit` complete, metric-bearing sentences from the experience
-    text — the achievements a hiring manager actually scans for."""
+    text — the achievements a hiring manager actually scans for. Ranked by
+    metrics AND overlap with this job's own wording, so the same CV
+    surfaces different highlights for different postings."""
     def score(s):
         sl = s.lower(); sc = 0
         if re.search(r"\d", s): sc += 2
@@ -78,6 +112,8 @@ def _highlights(experience, limit=3):
         if any(k in sl for k in ("kes", "million", "billion",
                                  "branches", "reduced", "increased", "managed",
                                  "delivered", "processed", "reconciled", "led")): sc += 1
+        if job_words:
+            sc += sum(1 for w in job_words if w in sl)
         return sc
     sents = _sentences(experience)
     ranked = sorted(enumerate(sents), key=lambda p: (-score(p[1]), p[0]))[:limit]
@@ -127,8 +163,16 @@ def generate(profile, job, attachments=(), style="standard"):
     else:
         _intro_n, _intro_len, _hl_n, _skill_n, _cert_n = 2, 320, 3, 8, 3
 
+    # Per-job tailoring (v1.1.30): deterministic seed from the job picks the
+    # opening/structure/closing variant, and highlights+skills are ranked by
+    # overlap with THIS posting — the same CV reads differently for
+    # different jobs instead of one stock template repeated verbatim.
+    _seed = _job_seed(job)
+    _variant = _seed % 4
+    _job_text = " ".join(str(job.get(k) or "") for k in
+                         ("title", "company", "location", "description", "requirements"))
     intro = _clip_sentences(profile.get("summary", ""), _intro_n, _intro_len)
-    highlights = _highlights(profile.get("experience", ""), _hl_n)
+    highlights = _highlights(profile.get("experience", ""), _hl_n, _job_words(job))
     edu_first = ""
     for sep in (";", "\n"):
         if sep in (profile.get("education") or ""):
@@ -137,37 +181,80 @@ def generate(profile, job, attachments=(), style="standard"):
     if not edu_first:
         edu_first = _clip_sentences(profile.get("education", ""), 1, 160)
 
-    blocks = [f"I am writing to apply for the {title} position{_addr(job)}."]
+    _company = _usable_company(job)
+    _openings = [
+        f"I am writing to apply for the {title} position{_addr(job)}.",
+        f"Please consider my application for the {title} position{_addr(job)}.",
+        f"I would like to apply for the {title} role{_addr(job)}.",
+        f"My application is for the {title} position{_addr(job)}.",
+    ]
+    _apply = _openings[(_seed // 4) % 4]
+    _intro_blk = ""
     if intro:
-        if not intro.endswith((".", "!", "?")):
-            intro += "."
-        blocks.append(intro)
+        _intro_blk = intro if intro.endswith((".", "!", "?")) else intro + "."
+    _hl_blk = ""
     if highlights:
-        blocks.append("Recent highlights:\n" + "\n".join(f"• {h}" for h in highlights))
+        _hl_blk = "Recent highlights:\n" + "\n".join(f"• {h}" for h in highlights)
+    _skills_blk = ""
     if skills:
-        blocks.append("Relevant skills: " + ", ".join(skills[:_skill_n]) + ".")
+        _sel = _ranked_skills(skills, _job_text)[:_skill_n]
+        _skills_blk = "Relevant skills: " + ", ".join(_sel) + "."
+    _edu_blk = ""
     if edu_first:
-        blocks.append("Education: " + (edu_first if edu_first.endswith((".", "!", "?")) else edu_first + "."))
+        _edu_blk = "Education: " + (edu_first if edu_first.endswith((".", "!", "?")) else edu_first + ".")
+    _cert_blk = ""
     if profile.get("certifications") and _cert_n:
         _cert_items = [s.strip() for s in re.split(r"[;\n]+", profile["certifications"]) if s.strip()][:_cert_n]
         if _cert_items:
-            blocks.append("Certifications: " + _clip_words(", ".join(_cert_items), 220).rstrip(".") + ".")
-    if not (intro or highlights or skills or edu_first or profile.get("certifications")):
-        blocks.append("Please refer to my attached CV for details of my background.")
-    avail = _avail(profile)
-    closing = (f"I would welcome the opportunity to discuss how my background fits this role."
-               f"{avail} I am available for an interview at your convenience.")
+            _cert_blk = "Certifications: " + _clip_words(", ".join(_cert_items), 220).rstrip(".") + "."
+    _avail_str = _avail(profile)
+    _team = _company if _company else "your team"
+    _closings = [
+        (f"I would welcome the opportunity to discuss how my background fits this role."
+         f"{_avail_str} I am available for an interview at your convenience."),
+        (f"I would be pleased to discuss how my experience aligns with your needs."
+         f"{_avail_str} I can make myself available for an interview at your convenience."),
+        (f"Thank you for considering my application — I would welcome a conversation about "
+         f"how I can contribute to {_team}.{_avail_str} I am available for an interview at your convenience."),
+        (f"I look forward to the chance to discuss my suitability for this position."
+         f"{_avail_str} Please let me know a convenient time to talk."),
+    ]
+    _closing = _closings[_variant]
     if attachments:
-        closing += " Please find my CV attached for your consideration."
-    blocks.append(closing)
-    body = f"Dear Hiring Team at {company},\n\n" + "\n\n".join(blocks) + "\n\nThank you for your consideration.\n"
+        _closing += " Please find my CV attached for your consideration."
+    if not (_intro_blk or _hl_blk or _skills_blk or _edu_blk or _cert_blk):
+        _core = [_apply, "Please refer to my attached CV for details of my background.", _closing]
+    elif _variant == 1:
+        _core = [_apply, _intro_blk, _skills_blk, _hl_blk, _edu_blk, _cert_blk, _closing]
+    elif _variant == 2:
+        _core = [(_apply + (" " + _intro_blk if _intro_blk else "")), _hl_blk, _edu_blk, _skills_blk, _cert_blk, _closing]
+    elif _variant == 3:
+        _core = [_apply, _hl_blk, _intro_blk, _skills_blk, _cert_blk, _edu_blk, _closing]
+    else:
+        _core = [_apply, _intro_blk, _hl_blk, _skills_blk, _edu_blk, _cert_blk, _closing]
+    blocks = [b for b in _core if b]
+    if _company:
+        _greetings = [f"Dear Hiring Team at {_company},", f"Dear {_company} Hiring Team,", f"Dear {_company} team,"]
+    else:
+        _greetings = ["Dear Hiring Manager,", "Dear Hiring Team,", "Hello,"]
+    _greeting = _greetings[(_seed // 16) % 3]
+    body = f"{_greeting}\n\n" + "\n\n".join(blocks) + "\n\nThank you for your consideration.\n"
 
     cover_blocks = [f"Application for: {title}{_addr(job)}"] + blocks[:-1] + [
         "I would be glad to provide certificates, transcripts or references on request, and I can attend an interview at a time that suits you."]
-    cover = (f"{name}\n{contact}\n\nDear Hiring Team at {company},\n\n"
+    cover = (f"{name}\n{contact}\n\n{_greeting}\n\n"
              + "\n\n".join(cover_blocks)
              + f"\n\nKind regards,\n{name or 'Applicant'}\n{contact}\n")
-    subject = f"Application for {title} - {name}" if name else f"Application for {title}"
+    # Subject variants all keep the 'Application for {title}' prefix
+    # (employers/checklists parse it) and vary only the suffix.
+    _subjects = [
+        f"Application for {title} - {name}" if name else f"Application for {title}",
+        f"Application for {title} — {name}" if name else f"Application for {title}",
+        f"Application for {title} | {name}" if name else f"Application for {title}",
+        (f"Application for {title} ({_company}) - {name}" if name else f"Application for {title} ({_company})")
+        if _company else (f"Application for {title} - {name}" if name else f"Application for {title}"),
+    ]
+    subject = _subjects[(_seed // 64) % 4]
     return {"subject": subject, "body": body, "cover_letter": cover}
 
 

@@ -84,6 +84,14 @@ assert _yrs("no dates or years stated") is None
 from jobpilot.matching import _required_years as _reqy
 assert _reqy("2-4 years experience") == 2 and _reqy("10+ years in finance") == 10
 assert _reqy("at least 5 years required") == 5 and _reqy("no requirement stated") is None
+# spelled-out / parenthesised years are real requirements (the OB/GYN posting
+# said "three (3) years" and used to read as no years stated at all)
+assert _reqy("at least three (3) years of experience") == 3
+assert _reqy("five years in a similar role") == 5 and _reqy("a year of experience") == 1
+assert (_yrs("Accountant five years experience") or 0) == 5
+assert (_yrs("Analyst 03/2021 - 06/2023") or 0) == 2.2  # numeric MM/YYYY range = 27 months
+assert (_yrs("Nurse, Jan 2021 - Present") or 0) >= 5.0  # open-ended role counts to today
+assert db.DEFAULT_SETTINGS["skills_coverage_pct"] == "60"  # seeded percentage default
 _capped_prof = dict(profile, max_years_exp="3")
 _r10 = score_job(_capped_prof, dict(job, description=job["description"] + " Requirements: 10+ years of experience."))
 assert _r10["recommendation"] == "exclude" and any("experience limit" in e for e in _r10["explanation"]), _r10
@@ -204,6 +212,55 @@ try:
     assert isinstance(_fb, dict) and _fb.get("subject") and _fb.get("body")
 finally:
     _llmmod.configured_for, _llmmod.chat_auto = _ocfg, _ochat
+
+# Per-job tailoring (v1.1.30): local drafts vary by job (seeded structure +
+# job-ranked skills/highlights), blank companies never print "your company",
+# and the AI generator retries at higher temperature with anti-copy samples.
+_ga = generate(profile, {"title": "Accountant", "company": "Acme Ltd",
+                         "description": "We need an accountant with Excel and QuickBooks. Bachelor degree required."}, [])
+_gb = generate(profile, {"title": "Finance Officer", "company": "Bank of Examples",
+                         "description": "Payroll and taxation role requiring payroll processing and statutory reporting."}, [])
+assert _ga["body"] != _gb["body"], (_ga["body"][:200], _gb["body"][:200])
+assert "your company" not in generate(profile, {"title": "Clerk"}, [])["body"]
+assert "Anonymous" not in generate(profile, {"title": "Clerk", "company": "Anonymous employer"}, [])["body"]
+_gp = dict(profile, skills="Excel, Payroll, Python")
+_gpay = generate(_gp, {"title": "Payroll Officer", "company": "Acme",
+                       "description": "Payroll processing, payslips and statutory payroll duties."}, [])
+_skills_line = [l for l in _gpay["body"].splitlines() if l.startswith("Relevant skills:")][0]
+assert _skills_line.startswith("Relevant skills: Payroll,"), _skills_line
+_valid_body = ("Dear Hiring Team, I apply for the Accountant role with experience in accounts payable, "
+               "bank reconciliations and financial reporting at Fargo Group Kenya across many branches. "
+               "I would welcome an interview to discuss your requirements in more detail.")
+_calls = []
+def _mock_chat2(*a, **k):
+    _calls.append((a, k))
+    if len(_calls) == 1:
+        return ('{"subject": "...", "body": "...", "cover_letter": "..."}', {"model": "mock"})
+    return (json.dumps({"subject": "Application for Accountant", "body": _valid_body,
+                        "cover_letter": _valid_body}), {"model": "mock"})
+_llmmod.configured_for = lambda s, a: True
+_llmmod.chat_auto = _mock_chat2
+try:
+    _ai_gen = _llmmod.generate_application({}, profile, job, [], avoid_bodies=["PREV BODY SAMPLE"])
+    assert _ai_gen and "accounts payable" in _ai_gen["body"], _ai_gen
+    assert len(_calls) == 2 and _calls[0][1].get("temperature") == 0.55 \
+        and _calls[1][1].get("temperature") == 0.7, _calls
+    _payload_sent = json.loads(_calls[0][0][3])
+    assert _payload_sent.get("previous_applications_do_not_copy") == ["PREV BODY SAMPLE"], _payload_sent
+finally:
+    _llmmod.configured_for, _llmmod.chat_auto = _ocfg, _ochat
+# Repair regeneration (shared local+cloud path) must use the AI-tailored
+# draft, not rebuild from the stock local template.
+_llmmod.configured_for = lambda s, a: True
+_llmmod.chat_auto = lambda *a, **k: (json.dumps(
+    {"subject": "Application for Accountant - Jane Doe", "body": _valid_body,
+     "cover_letter": _valid_body}), {"model": "mock"})
+try:
+    _rep, _repairs, _checks = _agent_llm.repair_application_draft(
+        {"subject": "...", "body": "...", "cover_letter": "..."}, profile, job, "", (), ["CV.pdf"], method="email")
+    assert "accounts payable" in _rep.get("body", "") and _repairs, (_rep, _repairs)
+finally:
+    _llmmod.configured_for, _llmmod.chat_auto = _ocfg, _ochat
 # Clipped highlights drop the role/date header and never end mid-sentence with "…".
 _rich = dict(profile, experience=("Treasury Accountant, Fargo Group Kenya, July 2025 to July 2026, Treasury Operations: "
     "Managed cash balances across 21+ branches supporting KES 20M+ monthly transactions.; "
@@ -250,6 +307,40 @@ assert s3.get("phone") == "+254740791003", s3
 assert "Treasury Accountant with experience" in s3.get("summary", ""), s3
 assert "Accounts Payable" in s3.get("skills", "") and "Payments Processing" in s3.get("skills", ""), s3
 assert "Managed cash balances" in s3.get("experience", "") and "Excel spreadsheet course" not in s3.get("experience", ""), s3
+
+# Extensive CV analysis (v1.1.30): non-finance professions, open-ended and
+# numeric date ranges, known certs, industries, availability, and a
+# max-years cap approximated from the actual CV dates.
+cv4 = ("Grace Achieng\nNairobi, Kenya\ngrace@test.com | +254700000001\n\n"
+       "Professional Summary\nRegistered nurse with five years of experience in patient care and wound care.\n\n"
+       "Work Experience\nSenior Nurse at City Hospital, Nairobi\nJan 2021 - Present\nPatient care, IV therapy, triage and clinical documentation.\n"
+       "Staff Nurse at County Hospital\n03/2019 - 12/2020\nEmergency care, wound dressing and vital signs monitoring.\n\n"
+       "Education\nBSc Nursing, University of Nairobi, 2018\n\n"
+       "Skills\nPatient care (advanced), IV therapy, wound care, vital signs\n\n"
+       "Certifications\nACLS certified, 2023\n\n"
+       "Languages\nEnglish, Swahili\nAvailable immediately")
+s4 = suggest_profile_fields(cv4)
+assert "Patient care" in s4.get("skills", "") and "IV therapy" in s4.get("skills", ""), s4
+assert "ACLS" in s4.get("certifications", ""), s4
+assert "Swahili" in s4.get("languages", "") and "Healthcare" in s4.get("industries", ""), s4
+assert "immediately" in s4.get("availability", "").lower(), s4
+assert "City Hospital" in s4.get("experience", "") and "County Hospital" in s4.get("experience", ""), s4
+# Jan2021-Present (~71mo) + Mar2019-Dec2020 (21mo) = ~7.7y -> ceil + 1 stretch = 9
+assert 8 <= int(s4.get("max_years_exp", "0")) <= 11, s4
+# word-boundary skill scan: "HR" must NOT be hallucinated from "through"
+s4b = suggest_profile_fields("Peter Otieno\nNurse\nThrough triage and patient care, thorough documentation.")
+assert "Hr" not in [t.strip() for t in s4b.get("skills", "").split(",")], s4b
+
+# Setup gate (v1.1.30): no scan readiness before wizard/profile exist.
+from jobpilot import agent as _agent_gate
+_saved_prof = db.get_profile()
+try:
+    db.update_profile({"full_name": "", "skills": "", "target_titles": ""})
+    assert _agent_gate._setup_ready() is False
+finally:
+    db.update_profile({"full_name": _saved_prof.get("full_name", ""),
+                       "skills": _saved_prof.get("skills", ""),
+                       "target_titles": _saved_prof.get("target_titles", "")})
 
 # dedupe / duplicate-application safety at DB level
 jid, is_new = db.upsert_job({"title":"Accountant","company":"Acme","url":"https://example.com/j/1?utm_source=x","source":"Remotive"})
@@ -581,9 +672,65 @@ def _cap2_urlopen(req, timeout=0):
          "skills": ["SAP ECC", "Excel"]})}}]})
 llm.urllib.request.urlopen = _cap2_urlopen
 try:
-    _ext2 = llm.extract_profile(_or_pool, "CV text")
+    _ext2 = llm.extract_profile(_or_pool, "Treasury Accountant CV: SAP ECC, Excel, reconciliations July 2025 - July 2026")
     assert "Treasury Accountant" in _ext2["experience"] and "July 2025 - July 2026" in _ext2["experience"], _ext2
     assert "job_title" not in _ext2["experience"] and _ext2["skills"] == "SAP ECC, Excel", _ext2
+finally:
+    llm.urllib.request.urlopen = _orig_uopen
+
+# AI setup robustness (v1.1.30): base-URL normalization, think stripping,
+# saved-key preservation across entry-id changes, validated AI extraction,
+# and safe local/AI merge (union skills, deterministic contacts + years cap).
+assert llm._norm_base_url("https://api.openai.com") == "https://api.openai.com/v1"
+assert llm._norm_base_url("https://api.openai.com/v1/chat/completions") == "https://api.openai.com/v1"
+assert llm._norm_base_url("https://api.deepseek.com") == "https://api.deepseek.com"
+assert llm._norm_base_url("  https://openrouter.ai/api/v1/  ") == "https://openrouter.ai/api/v1"
+assert llm._strip_think("<think>draft plan</think>{\"a\": 1}") == '{"a": 1}'
+assert llm._strip_think("answer <think>trailing") == "answer"
+_saved_pool_settings = {"ai_models_pool": json.dumps([
+    {"id": "keep-me", "label": "OpenAI", "base_url": "https://api.openai.com/v1",
+     "api_key": "sk-saved", "model": "gpt-4o-mini", "enabled": True}])}
+_pres = llm.preserve_pool_keys(
+    [{"id": "wizard-ai", "base_url": "https://api.openai.com", "model": "gpt-4o-mini", "api_key": ""}],
+    _saved_pool_settings)
+assert _pres[0]["api_key"] == "sk-saved" and _pres[0]["id"] == "keep-me" \
+    and _pres[0]["base_url"] == "https://api.openai.com/v1", _pres
+def _val_urlopen(req, timeout=0):
+    _payload = {"email": "fake@not-in-cv.com", "phone": "+254700000000",
+                "skills": "Excel, InventedSkillXYZ", "summary": "Grew revenue 500% at Acme",
+                "experience": [{"job_title": "Accountant", "employer": "Acme",
+                                "dates": "Jan 2023 - Present", "duties": ["Excel reporting"]}],
+                "industries": ["Banking & Finance"], "target_titles": ["Accountant"],
+                "years_experience": 99}
+    return _FakeHTTP({"choices": [{"message": {"content": json.dumps(_payload)}}]})
+llm.urllib.request.urlopen = _val_urlopen
+try:
+    _extv = llm.extract_profile(_or_pool, "Jane Doe, Accountant at Acme, Jan 2023 - Present, Excel reporting, Tel: +254711122233")
+    assert _extv and "email" not in _extv and "summary" not in _extv, _extv  # invented contacts/metrics dropped
+    assert _extv.get("phone") == "+254700000000" or "phone" not in _extv, _extv
+    assert "Excel" in _extv.get("skills", "") and "InventedSkillXYZ" not in _extv.get("skills", ""), _extv
+    assert _extv.get("industries") == "Banking & Finance" and _extv.get("max_years_exp"), _extv
+    assert int(_extv["max_years_exp"]) <= 8, _extv  # AI's 99y claim cross-checked away
+finally:
+    llm.urllib.request.urlopen = _orig_uopen
+_merged = llm.merge_suggestions(
+    {"skills": "Excel, Kafka", "email": "real@cv.com", "phone": "+254711122233",
+     "summary": "Local summary", "experience": "Accountant Jan 2023 - Present"},
+    {"skills": "Excel, Python", "email": "fake@x.com", "summary": "AI summary"},
+    "real@cv.com +254711122233")
+assert _merged["skills"] == "Excel, Kafka, Python" and _merged["email"] == "real@cv.com" \
+    and _merged["summary"] == "AI summary" and _merged.get("max_years_exp"), _merged
+# test_connection: specific-entry ping + advisory /models check
+def _tc_urlopen(req, timeout=0):
+    _u = req.full_url if hasattr(req, "full_url") else ""
+    if _u.endswith("/models"):
+        return _FakeHTTP({"data": [{"id": "gpt-4o-mini"}, {"id": "gpt-4o"}]})
+    return _FakeHTTP({"choices": [{"message": {"content": "OK"}}]})
+llm.urllib.request.urlopen = _tc_urlopen
+try:
+    _tc = llm.test_connection(_saved_pool_settings,
+                              {"base_url": "https://api.openai.com", "model": "gpt-4o-mini", "api_key": ""})
+    assert _tc["ok"] and _tc["model"] == "gpt-4o-mini" and _tc["model_listed"] is True, _tc
 finally:
     llm.urllib.request.urlopen = _orig_uopen
 
@@ -775,6 +922,126 @@ _h2._get("/api/jobs", {"min_score": ["200"]})
 assert _cap_list == [], _cap_list[:2]  # nothing scores 200 — filter really applied
 _h2._get("/api/jobs", {"min_score": ["55"]})
 assert len(_cap_list) <= len(_all_jobs) and all((j.get("score") or -1) >= 55 for j in _cap_list), _cap_list[:2]
+
+# Profession templates (v1.1.30): extensive optional role lists, served to
+# the wizard/profile pickers; CV text suggests the matching template.
+from jobpilot import professions as _prof
+_tpls = _prof.templates_public()
+assert len(_tpls) >= 10 and len({t["id"] for t in _tpls}) == len(_tpls), _tpls
+assert all(len(t["target_titles"]) >= 20 for t in _tpls), [(t["id"], len(t["target_titles"])) for t in _tpls]
+_fin = _prof.get_template("accounting-finance")
+assert "Treasury Accountant" in _fin["target_titles"] and "Accounts Payable" in _fin["target_titles"]
+assert _prof.match_template("Senior Nurse at City Hospital, patient care")["id"] == "healthcare-nursing"
+assert _prof.match_template("Treasury Accountant managing payments and reconciliations")["id"] == "accounting-finance"
+assert _prof.match_template("xyzzy no roles here") is None
+assert "Registered Nurse" in suggest_profile_fields(cv4).get("target_titles", "")
+_h2._ok = _capture_ok
+_h2._get("/api/profession-templates", {})
+assert _cap2.get("templates") and any(t["id"] == "healthcare-nursing" for t in _cap2["templates"]), _cap2
+_h2._ok = _capture_list
+# Custom templates: validation, AI generation (mocked pool), API round-trip
+_cv_tpl = _prof.validate_custom_template(
+    {"label": "My Treasury Mix", "target_titles": ["Treasury Accountant", "treasury accountant",
+     "Payments Officer", "Cashier", "Finance Officer", "Credit Officer"],
+     "skills": ["Excel", "Excel", "Reconciliations"]}, existing_ids=[])
+assert _cv_tpl["id"] == "custom-my-treasury-mix" and len(_cv_tpl["target_titles"]) == 5 \
+    and _cv_tpl["skills"] == ["Excel", "Reconciliations"], _cv_tpl
+try:
+    _prof.validate_custom_template({"label": "x", "target_titles": ["Only One"]}); assert False
+except ValueError:
+    pass
+_saved_chat_auto = llm.chat_auto
+llm.chat_auto = lambda *a, **k: (json.dumps(
+    {"label": "Tailored Treasury", "description": "From this CV",
+     "target_titles": ["Treasury Accountant", "Treasury Accountant", "Payments Officer",
+                       "Cashier", "Finance Officer", "Credit Officer"],
+     "skills": ["Excel", "InventedSkillXYZ"], "industries": ["Banking & Finance"]}),
+    {"model": "mock-x"})
+try:
+    _gen = llm.generate_custom_template(_or_pool, "Treasury Accountant, Excel, payments, Jan 2023 - Present")
+    assert _gen and _gen[1] == "mock-x" and _gen[0]["label"] == "Tailored Treasury", _gen
+    assert _gen[0]["target_titles"].count("Treasury Accountant") == 1 \
+        and _gen[0]["skills"] == ["Excel"], _gen
+finally:
+    llm.chat_auto = _saved_chat_auto
+# API: builtin-parser generation from a vault CV persists a custom template,
+# it appears in the picker list, and delete removes it.
+_doc_id = db.new_id()
+db.execute("INSERT INTO documents(id,filename,category,mime,size,storage_path,extracted_text,extraction_status,created_at)"
+           " VALUES(?,?,?,?,?,?,?,?,?)",
+           (_doc_id, "nurse-cv.txt", "CV / Resume", "text/plain", len(cv4), "", cv4, "extracted", db.now_iso()))
+_saved_pool_json = db.get_settings().get("ai_models_pool")
+db.set_settings({"ai_models_pool": json.dumps(
+    [{"id": "off", "base_url": "https://x/v1", "api_key": "k", "model": "m", "enabled": False}])})
+try:
+    _h2._ok = _capture_ok
+    _h2._post("/api/profession-templates/from-cv", {})
+    assert _cap2.get("custom") is True and _cap2.get("source") == "built-in parser" \
+        and "Registered Nurse" in _cap2.get("target_titles", []), _cap2
+    _custom_id = _cap2["id"]
+    _h2._get("/api/profession-templates", {})
+    assert any(t["id"] == _custom_id and t.get("custom") for t in _cap2.get("templates", [])), _cap2
+    _h2._post("/api/profession-templates/custom-delete", {"id": _custom_id})
+    assert _cap2.get("ok") is True, _cap2
+    _h2._get("/api/profession-templates", {})
+    assert not any(t["id"] == _custom_id for t in _cap2.get("templates", [])), _cap2
+finally:
+    db.set_settings({"ai_models_pool": _saved_pool_json})
+    db.execute("DELETE FROM documents WHERE id=?", (_doc_id,))
+    _h2._ok = _capture_list
+
+# Source discovery (v1.1.30): live validation verdicts, curated ranking for
+# the profile's country, AI candidate parsing, custom RSS dispatch.
+from jobpilot import discovery as _disc2
+_RSS_SAMPLE = ("<rss><channel>"
+               "<item><title>Registered Nurse at General Hospital</title><link>https://example.org/j1</link><description>Nurse role in Nairobi, patient care</description><pubDate>Mon, 22 Dec 2025 09:00:00 GMT</pubDate></item>"
+               "<item><title>Finance Officer at Acme</title><link>https://example.org/j2</link><description>Finance role</description></item>"
+               "</channel></rss>")
+def _fake_capped(url, timeout=12, cap=300000):
+    if "dead" in url: raise _urlerr.URLError("no route to host")
+    if "feed" in url: return _RSS_SAMPLE
+    if "careers" in url:
+        return "<html><body><a href='/jobs/nurse-1'>Registered Nurse</a> vacancies apply now hiring jobs</body></html>"
+    raise _urlerr.URLError("no route to host")
+_orig_capped = _disc2._fetch_capped
+_disc2._fetch_capped = _fake_capped
+try:
+    _v = _disc2.validate_source_candidate({"name": "Mock Feed", "url": "https://example.org/feed.xml", "kind": "rss_feed"}, [])
+    assert _v["valid"] and _v["count"] >= 2 and "Registered Nurse" in _v["sample_titles"][0], _v
+    _v2 = _disc2.validate_source_candidate({"name": "Mock Careers", "url": "https://example.org/careers", "kind": "career_page"}, [])
+    assert _v2["valid"] and _v2["count"] >= 1, _v2
+    _v3 = _disc2.validate_source_candidate({"name": "Dead", "url": "https://dead.example/feed.xml", "kind": "rss_feed"}, [])
+    assert not _v3["valid"] and "unreachable" in _v3["detail"], _v3
+    _v4 = _disc2.validate_source_candidate({"name": "Dup", "url": "https://example.org/feed.xml", "kind": "rss_feed"},
+                                           ["https://example.org/feed.xml"])
+    assert not _v4["valid"] and "already" in _v4["detail"], _v4
+    _v5 = _disc2.validate_source_candidate({"name": "Seeded", "url": "https://remoteok.com/jobs", "kind": "job_board"}, [])
+    assert not _v5["valid"] and "seeded" in _v5["detail"], _v5
+finally:
+    _disc2._fetch_capped = _orig_capped
+_sug = _disc2.builtin_source_suggestions({"home_country": "Nigeria", "target_titles": "Accountant"}, [])
+assert any("jobberman.com" in s["url"] for s in _sug), _sug
+assert _sug and _sug[0]["url"].startswith("https://www.jobberman.com"), _sug
+db.set_settings({"custom_sources": json.dumps(
+    [{"id": "custom-rss-test1", "name": "Mock Feed", "url": "https://example.org/feed.xml", "kind": "rss_feed"}])})
+_orig_fhb = _disc2._fetch_html_browser
+_disc2._fetch_html_browser = lambda u, timeout=25: _RSS_SAMPLE
+try:
+    _got = list(_disc2.iter_sources(["custom-rss-test1"]))
+    assert _got and _got[0][2] == "" and any("Registered Nurse" in j["title"] for j in _got[0][1]), _got
+finally:
+    _disc2._fetch_html_browser = _orig_fhb
+    db.set_settings({"custom_sources": "[]"})
+_saved_ca3 = llm.chat_auto
+llm.chat_auto = lambda *a, **k: (json.dumps({"candidates": [
+    {"name": "BoardX", "url": "https://boardx.example/jobs", "kind": "job_board", "reason": "fits"},
+    {"name": "Dup", "url": "https://boardx.example/jobs", "kind": "job_board"},
+    {"bad": 1}]}), {"model": "mock-x"})
+try:
+    _sc, _sm = llm.suggest_sources(_or_pool, {"target_titles": "Nurse"}, ["myjobmag"])
+    assert _sm == "mock-x" and len(_sc) == 1 and _sc[0]["name"] == "BoardX", _sc
+finally:
+    llm.chat_auto = _saved_ca3
 
 # Review-band (55-69) jobs: Hybrid/Auto prepares an awaiting-approval draft —
 # never auto-approved — while Manual mode prepares nothing automatically
@@ -1083,7 +1350,7 @@ assert "+254700000000" not in _msg2.get_content()
 # Regenerate a pending draft in a chosen style; submitted/closed ones refuse
 _orig_status = db.row("SELECT status FROM applications WHERE id=?", (app1["id"],))["status"]
 _h._post(f"/api/applications/{app1['id']}/regenerate", {"style": "short"})
-assert _captured.get("status") == _orig_status and "Dear Hiring Team" in _captured.get("body", ""), _captured.get("status")
+assert _captured.get("status") == _orig_status and _captured.get("body", "").lstrip().startswith("Dear"), _captured.get("status")
 db.execute("UPDATE applications SET status='Submitted' WHERE id=?", (app1["id"],))
 _none, _rerr = _agent_mod.regenerate_application(app1["id"])
 assert _none is None and "Submitted" in _rerr, _rerr
@@ -1547,6 +1814,18 @@ _cap_prof = dict(db.get_profile(), max_years_exp="3",
                  experience="Accounts Assistant Feb-Jun 2025", summary="")
 _met_cap, _r_cap = _agent_mod._cloud_requirements_met(_cap_job, score_job(_cap_prof, _cap_job), _cap_prof)
 assert _met_cap, _r_cap
+# Seeded skills-coverage percentage (default 60) actually drives the gate:
+# 3 of 5 listed skills covered = 60% passes at 60, fails at 61.
+_cov_job = dict(_cap_job, description=_cap_job["description"] + " Python, JavaScript required.")
+_cov_res = score_job(_cap_prof, _cov_job)
+db.set_settings({"skills_coverage_pct": "61"})
+try:
+    _met61, _r61 = _agent_mod._cloud_requirements_met(_cov_job, _cov_res, _cap_prof)
+    assert not _met61 and any("61%" in r for r in _r61), (_met61, _r61)
+finally:
+    db.set_settings({"skills_coverage_pct": "60"})
+_met60, _r60 = _agent_mod._cloud_requirements_met(_cov_job, _cov_res, _cap_prof)
+assert _met60, _r60
 # Board boilerplate inside the posting container is stripped from detail bodies.
 _detail_html = ("<li id='printable' class='job-description'><p>Never pay for any notarisation, certificate or "
                 "assessment as part of any recruitment process. When in doubt, contact us</p>"
@@ -1618,7 +1897,7 @@ try:
 finally:
     _agent_mod._generate_smart = _orig_gen_smart
 assert _fapp and _fapp["subject"].startswith("Application for Accountant"), _fapp
-assert len((_fapp.get("body") or "").strip()) > 100 and "Dear Hiring Team" in _fapp["body"], _fapp
+assert len((_fapp.get("body") or "").strip()) > 100 and _fapp["body"].lstrip().startswith("Dear"), _fapp
 assert json.loads(_fapp["attachments"]) == ["CV_Probe.pdf"], _fapp["attachments"]
 assert "Please find my CV attached" in _fapp["body"]
 # ...and submit auto-corrects an already-stored empty/placeholder draft

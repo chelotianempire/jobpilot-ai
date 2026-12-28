@@ -1,5 +1,111 @@
 # Changelog
 
+## v1.1.30 - First-run fixes: no scans before setup, extensive CV analysis, installer hardening
+
+### Fixes
+- **Fresh installs no longer scan/draft before the setup wizard is
+  finished:** the background loop waited on nothing — first run defaulted
+  the agent ON and the startup scan auto-prepared applications against an
+  empty profile and pre-seeded finance titles within seconds (verified on
+  a clean data dir). `_setup_ready()` now gates the startup/scheduled
+  scans and the Agent-start immediate scan; finishing the wizard triggers
+  the first scan with the user's real profile (unchanged `finishWizard`
+  flow). Fresh profiles are also no longer pre-seeded with finance target
+  titles — the wizard's mandatory targets step collects the user's own.
+- **First page no longer waits on GitHub:** the startup cloud-guard checks
+  (up to ~30s of network timeouts offline) ran synchronously before the
+  HTTP port bound. Still synchronous for set-up installs; for pre-setup
+  installs they now run in a background thread (scanning is setup-gated,
+  so mutual exclusion cannot race).
+
+### Improvements (CV analysis)
+- **Extensive CV parsing** (`documents.suggest_profile_fields`): word-
+  boundary keyword scans (the old substring scan hallucinated skills like
+  "HR" from "through") over KNOWN_SKILLS plus an extended cross-profession
+  vocabulary (healthcare, teaching, logistics, sales, trades, IT, admin);
+  cleaner skill tokens (proficiency tails stripped, `/` splits); known
+  certifications detected anywhere in the CV; availability and industries
+  suggested from actual CV wording; education fallback now pulls the
+  institution line; experience fallback reconstructs role blocks around
+  date ranges when no work-history section exists.
+- **Experience-length analysis → max-years cap:** `_experience_months`
+  merges every employment date range (month names, `MM/YYYY`, open-ended
+  "Present", year-only) without double-counting overlaps; the suggested
+  `max_years_exp` is now `ceil(total years) + 1` (clamped 1–15) — the
+  approximated ceiling the matcher uses for its hard year limit. Years
+  detection also understands spelled-out and parenthesised numbers
+  ("five years", "three (3) years") in both CVs (`matching._years`) and
+  postings (`matching._required_years`).
+
+### AI setup & profession templates
+- **API-key setup can no longer silently wipe a working key:** the wizard
+  saved the model pool as only its own entry (deleting previously
+  configured models), and choosing a saved preset minted a keyless entry
+  the server could not match to the stored key. The wizard now merges
+  into the existing pool, the server preserves saved keys by id *or* by
+  (base_url, model), pasted base URLs are normalized (bare hosts gain
+  /v1, pasted /chat/completions suffixes are trimmed, keys trimmed),
+  transient provider failures retry once before pool fallthrough, and
+  "Test connection" can validate one specific entry (key + base + model)
+  with a reasoning-aware ping plus an advisory /models listing check —
+  provider error messages (401 bad key, 404 model…) surface verbatim.
+- **AI CV analysis is extensive and cross-checked:** the Document Agent
+  prompt now reasons section-by-section (every role's exact dates, merged
+  years total, exhaustive named skills) and returns industries/target
+  titles; its output is validated deterministically against the CV text
+  (invented emails/phones/skills/metrics are dropped) and merged safely
+  over the built-in parse (skills/certifications unioned, labelled
+  contact facts and the computed max-years cap win). `<think>` reasoning
+  blocks are stripped before parsing.
+- **Profession templates:** 14 optional templates (Accounting & Finance,
+  Nursing & Healthcare, Teaching, IT & Software, Sales & Marketing, HR &
+  Admin, Logistics, Construction & Engineering, Customer Service, Banking
+  Operations, Media, Hospitality, Agriculture, General/Entry Level), each
+  with an extensive curated target-role list plus core skills. Pick one in
+  the setup wizard or My Profile to fill the fields, then edit/add/remove
+  titles freely. The built-in CV parser also suggests the matching
+  template's titles when a CV demonstrably held one of its roles. A
+  **custom template can be tailored from the user's own CV** in one click
+  ("✦ Tailor from my CV (AI)" in the wizard/profile pickers): configured
+  AI models design the extensive role list from the actual CV (pool
+  fallthrough, validated skills), the built-in parser templates it when
+  no AI is configured; the result is saved as a deletable custom template
+  and applied to the profile fields for free editing.
+- **Applications are tailored per job, not one stock template:** the local
+  generator now seeds opening/structure/closing variants by job and ranks
+  highlights + skills by overlap with the posting's own wording (blank or
+  "Anonymous" employers no longer print "Dear Hiring Team at your
+  company"). The AI Generation Agent's prompt requires referencing the
+  posting's stated duties by name, varying structure by job type, and
+  deliberately differing from samples of recent applications (passed as
+  anti-copy context); an unusable first reply retries once at higher
+  temperature instead of silently falling back to the template. The
+  checklist-repair regeneration path uses the same AI-first generation
+  (`_generate_smart`) as first drafting, so cloud runs get identical
+  per-job AI tailoring — no path rebuilds from the stock template while
+  a model is configured.
+
+- **AI job-source discovery (seeded sources stay the baseline):** Settings
+  → "✦ Discover sources with AI" has the configured models propose new
+  boards, employer career pages and RSS feeds tailored to the profile
+  (curated country/profession catalogue when no AI is configured). Every
+  candidate is live-validated before it can be added — reachable, feed
+  items or job listings actually detected, duplicates and already-seeded
+  hosts rejected — and only ticked, valid sources are persisted:
+  career/board pages join the existing watchlist, RSS feeds become
+  `custom_sources` fetched generically each scan. Additions re-validate
+  server-side; nothing is added on a client's say-so.
+
+### Defaults / installer
+- **Seeded percentage defaults:** `skills_coverage_pct=60` joins
+  DEFAULT_SETTINGS and now actually drives the strict requirements gate
+  (clamped 1–100), alongside the existing seeded match threshold (55) and
+  score bands (Strong 85 / Good 70 / Review 55).
+- **Installer:** requires Windows 10+ (`MinVersion=10.0`); uninstalling
+  interactively offers to also delete the `data\` folder (skipped during
+  silent/upgrade runs so upgrades never wipe data); PyInstaller UPX
+  packing dropped (fewer AV false-positives on first launch).
+
 ## v1.1.29 - Local profession gate: unrelated jobs are never auto-drafted
 
 ### Fixes

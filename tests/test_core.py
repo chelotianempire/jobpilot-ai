@@ -264,6 +264,29 @@ try:
     assert "accounts payable" in _rep.get("body", "") and _repairs, (_rep, _repairs)
 finally:
     _llmmod.configured_for, _llmmod.chat_auto = _ocfg, _ochat
+# Cover-letter retry: an unusable cover_letter is re-asked from the NEXT model
+# for a distinct complete letter — no code-appended signature block and no
+# duplicated contact details (the email sign-off/contact stays the sender's
+# configured signature at send time).
+_cov_calls = []
+def _mock_chat_cov(*a, **k):
+    _cov_calls.append(k)
+    if len(_cov_calls) == 1:
+        return (json.dumps({"subject": "Application for Accountant - Jane Doe", "body": _valid_body,
+                            "cover_letter": "..."}), {"model": "mock1"})
+    return (json.dumps({"cover_letter": ("Jane Doe\njane@example.com · +254700000000\n\nDear Hiring Team,\n\n"
+            "I apply for the Accountant role with experience in accounts payable, bank reconciliations "
+            "and financial reporting across many branches and offices. I would welcome an interview.\n\n"
+            "Kind regards,\nJane Doe\n")}), {"model": "mock2"})
+_llmmod.configured_for = lambda s, a: True
+_llmmod.chat_auto = _mock_chat_cov
+try:
+    _cov_gen = _llmmod.generate_application({}, profile, job, [])
+    assert _cov_gen and "Kind regards" in _cov_gen["cover_letter"] \
+        and _cov_gen["cover_letter"] != _cov_gen["body"], _cov_gen
+    assert len(_cov_calls) == 2, _cov_calls
+finally:
+    _llmmod.configured_for, _llmmod.chat_auto = _ocfg, _ochat
 
 # Relevance-led drafting (v1.1.31): a collections posting must lead with the
 # loan/delinquency experience, not the treasury summary dump; and a generic
@@ -325,6 +348,29 @@ try:
     assert len(_tcalls2) == 2 and "CORRECTION" in str(_tcalls2[1].get("extra_guidance") or ""), _tcalls2
 finally:
     _llmmod.configured_for, _llmmod.generate_application = _ocfg, _saved_gen2
+# Grounding guardrail: invented metrics (a % absent from confirmed facts) are
+# re-asked with the unsupported tokens named; the grounded rewrite is used.
+assert _agent_llm._unsupported_metrics(
+    "cut time by 10% and ensured 100% accuracy",
+    dict(profile, experience="cut processing by 10%")) == ["100%"]
+_dirty_body = _tailored_body + " I reconciled all accounts ensuring 100% accuracy across every branch portfolio recovery."
+_g3calls = []
+def _gen_grounded(*a, **k):
+    _g3calls.append(k)
+    if len(_g3calls) == 1:
+        return {"subject": "Application for Loan and Collections Officers - Jane Doe",
+                "body": _dirty_body, "cover_letter": _tailored_body}
+    return {"subject": "Application for Loan and Collections Officers - Jane Doe",
+            "body": _tailored_body, "cover_letter": _tailored_body}
+_saved_gen3 = _llmmod.generate_application
+_llmmod.configured_for = lambda s, a: True
+_llmmod.generate_application = _gen_grounded
+try:
+    _gs3 = _agent_llm._generate_smart({}, _prof_coll, _job_coll, [])
+    assert "100%" not in _gs3["body"] and "delinquen" in _gs3["body"].lower(), _gs3["body"][:300]
+    assert len(_g3calls) == 2 and "GROUNDING" in str(_g3calls[1].get("extra_guidance") or ""), _g3calls
+finally:
+    _llmmod.configured_for, _llmmod.generate_application = _ocfg, _saved_gen3
 # Clipped highlights drop the role/date header and never end mid-sentence with "…".
 _rich = dict(profile, experience=("Treasury Accountant, Fargo Group Kenya, July 2025 to July 2026, Treasury Operations: "
     "Managed cash balances across 21+ branches supporting KES 20M+ monthly transactions.; "

@@ -15,7 +15,7 @@ _NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW: n
 BRANCH = "cloud-data"
 KEY_ENV = "JOBPILOT_DATA_KEY"
 EXCLUDE_NAMES = {"jobpilot.lock", "cloud-data.key", "data.enc", ".cloud-sync-ok", "cloud-sync-state.json"}
-EXCLUDE_SUFFIXES = (".log", "-wal", "-shm")
+EXCLUDE_SUFFIXES = (".log", "-wal", "-shm", "-journal")
 
 
 def _fernet(key_b):
@@ -83,6 +83,12 @@ def pack(data_dir, out_path, key):
             if rel.parts[0] in EXCLUDE_NAMES or p.name in EXCLUDE_NAMES:
                 continue
             if p.name.endswith(EXCLUDE_SUFFIXES):
+                continue
+            if ".bak" in p.name:
+                # Local DB safety backups (jobpilot.db.bak-*) stay on this PC:
+                # packing them bloated data.enc to ~60MB, which the Cloudflare
+                # command-hub Worker must download+decrypt on every cache miss
+                # (intermittent edge 503s). They are recovery points, not sync data.
                 continue
             arc = rel.as_posix()
             if arc == "jobpilot.db":

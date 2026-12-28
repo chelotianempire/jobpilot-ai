@@ -527,6 +527,11 @@ GEN_SYSTEM = ("You are JobPilot's Generation Agent. Write a job application tail
   "Tailoring is essential — a generic letter that could be sent to any employer is a failure:\n"
   "- Reference 1-2 specific duties or requirements from the posting BY NAME and map each to a "
   "confirmed fact (a duty actually performed, a named skill, a metric) in your own words.\n"
+  "- NEVER present a posting requirement as your own experience: if the posting asks for a "
+  "tool or duty absent from the confirmed facts, connect it only through a confirmed "
+  "analogous fact (e.g. 'this transfers directly to…') — never claim hands-on use of it. "
+  "Every number, percentage and metric must appear in the confirmed facts; a fact with "
+  "no metric is written without one.\n"
   "- Vary the opening line, structure, paragraph order and closing to suit this job "
   "(bank, hospital, NGO, agency, tech — each reads differently). Do NOT default to stock "
   "openings like 'I am writing to apply for the...' or stock closings, and do not reuse "
@@ -669,6 +674,30 @@ def generate_application(settings, profile, job, attachments=(), style="standard
             if not _meaningful(subject, 5, 2):
                 subject = f"Application for {job.get('title','the role')}"
             cover = str(obj.get("cover_letter") or "").strip()
+            if not _meaningful(cover, 80, 15):
+                # Focused retry for a distinct, complete cover letter from the
+                # NEXT model (model-written, incl. its own sign-off per
+                # GEN_SYSTEM) — code never appends a signature block and never
+                # duplicates contact details: the email's sign-off/contact
+                # remains the sender's configured signature added at send
+                # time, exactly as before.
+                try:
+                    _ctext, _centry = chat_auto(
+                        settings, "generation",
+                        _sys + (" NOTE: the previous reply's cover_letter was missing/unusable. "
+                                "Reply with ONLY a JSON object {\"cover_letter\": \"...\"} holding a "
+                                "complete printed letter: candidate name/contact header, greeting, "
+                                "the tailored paragraphs for this posting, and a Kind regards "
+                                "sign-off with the candidate's name."),
+                        user, max_tokens=900, timeout=20, temperature=0.7,
+                        exclude_ids=tuple(_tried))
+                    _cobj = _parse_json_obj(_strip_think(_ctext))
+                    if isinstance(_cobj, dict):
+                        _ccand = str(_cobj.get("cover_letter") or _cobj.get("body") or "").strip()
+                        if _meaningful(_ccand, 150, 25):
+                            cover = _ccand
+                except Exception:
+                    pass
             if not _meaningful(cover, 80, 15):
                 cover = body
             LAST_GEN_ERROR = ""

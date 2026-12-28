@@ -142,6 +142,8 @@ try:
     _src = Path(tempfile.mkdtemp()) / "data"; _src.mkdir(parents=True)
     (_src / "note.txt").write_text("hello cloud", encoding="utf-8")
     _c = _sq.connect(str(_src / "jobpilot.db")); _c.execute("CREATE TABLE t(x)"); _c.commit(); _c.close()
+    (_src / "jobpilot.db.bak-payments-skills").write_bytes(b"x" * 512)  # local backup: must NOT sync
+    assert "-journal" in clouddata.EXCLUDE_SUFFIXES  # sqlite journals excluded by suffix (a live one breaks RO snapshots)
     _key = clouddata.ensure_local_key(str(_src))[0]
     _enc = Path(tempfile.mktemp(suffix=".enc"))
     _meta = clouddata.pack(str(_src), str(_enc), _key)
@@ -150,6 +152,7 @@ try:
     _info = clouddata.unpack(str(_enc), str(_dst), _key)
     assert (_dst / "note.txt").read_text(encoding="utf-8") == "hello cloud" and (_dst / "jobpilot.db").is_file(), _info
     assert not (_dst / "cloud-data.key").exists(), "key must never travel inside the bundle"
+    assert not (_dst / "jobpilot.db.bak-payments-skills").exists(), "DB backups must not bloat the cloud bundle (hub 503)"
     # A failed swap (e.g. locked file on Windows) restores the previous data
     # folder intact and cleans up the staging copy.
     _dst2 = Path(tempfile.mkdtemp()) / "data"; _dst2.mkdir()

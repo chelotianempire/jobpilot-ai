@@ -1,4 +1,4 @@
-JobPilot AI v1.1.32 - quick start
+JobPilot AI v1.1.33 - quick start
 ================================
 
 1. Double-click JobPilotAI.exe
@@ -69,6 +69,13 @@ v1.1.19 fixes the Cloud Hub "Pause schedule" button: GitHub needs PUT for
 enable/disable, and a POST produced a misleading 404. Daily cloud reports now
 cover only work since the last successful report, so yesterday's activity is
 not repeated today.
+
+v1.1.33 fixes the Cloud Command hub ("Hub API failed (503)"): local database
+backups no longer travel inside the encrypted cloud bundle, so the hub
+Worker decrypts a far smaller bundle. AI drafts are also fact-grounded now
+(invented percentages are re-asked/corrected) and an unusable cover letter
+is re-drafted by the next model — your email signature remains the single
+sign-off, nothing is appended or duplicated.
 
 v1.1.32 makes preparation fully automated: the Manual approval mode is
 removed (Settings offers Hybrid — auto-approve strong 85+ matches — and

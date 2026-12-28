@@ -1,10 +1,10 @@
-; JobPilot AI - Inno Setup installer script (v1.1.32)
+; JobPilot AI - Inno Setup installer script (v1.1.33)
 ; Build:  ISCC.exe installer\JobPilotAI.iss
 ; Expects the PyInstaller build at ..\dist\JobPilotAI.exe
 ; (pyinstaller --onefile --windowed --name JobPilotAI --add-data "static;static" --hidden-import pymupdf --hidden-import docx main.py)
 
 #define AppName "JobPilot AI"
-#define AppVersion "1.1.32"
+#define AppVersion "1.1.33"
 #define AppExe "JobPilotAI.exe"
 
 [Setup]
@@ -17,7 +17,7 @@ DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 CloseApplications=force
 OutputDir=..\release
-OutputBaseFilename=JobPilotAI-v1.1.32-Setup
+OutputBaseFilename=JobPilotAI-v1.1.33-Setup
 MinVersion=10.0
 SetupIconFile=jobpilot.ico
 Compression=lzma2

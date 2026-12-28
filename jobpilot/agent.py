@@ -762,6 +762,22 @@ def _ai_presend_ok(settings, profile, job, res, judge_reasons=()):
     return False, note or "AI pre-send scan inconclusive"
 
 
+def _unsupported_metrics(body, profile):
+    """Percentage metrics in a draft that appear nowhere in the confirmed
+    profile facts (e.g. an invented '100% accuracy'). Models echo posting
+    requirements back as results; a percentage with no source fact is the
+    deterministic, checkable case. Returns the offending tokens."""
+    facts = " ".join(str((profile or {}).get(k) or "") for k in
+                      ("summary", "experience", "skills", "education", "certifications", "cv_text")).lower()
+    facts_n = re.sub(r"(\d)\s+%", r"\1%", facts.replace(",", ""))
+    out = []
+    for m in re.finditer(r"(\d+(?:\.\d+)?)\s*%", body or ""):
+        tok = m.group(1) + "%"
+        if tok not in facts_n and tok not in out:
+            out.append(tok)
+    return out
+
+
 def _generate_smart(settings, profile, job, attachments, style="standard"):
     """Generation Agent: AI model when delegated+configured, local template otherwise."""
     try:
@@ -833,6 +849,37 @@ def _generate_smart(settings, profile, job, attachments, style="standard"):
                         return _retry
                     db.log_activity("ai", "Generation Agent draft ignored relevant experience — using tailored local draft",
                                     f"{job.get('title','')} at {job.get('company','')} · AI model {model}")
+                    return _local
+                # Grounding guardrail: percentages/metrics with no source in
+                # the confirmed facts are invented results (e.g. '100%
+                # accuracy') — re-ask once with the unsupported tokens named,
+                # else fall back to the fact-safe local draft (profile
+                # sentences only, nothing invented).
+                _unsupported = _unsupported_metrics(got["body"], profile)
+                if _unsupported:
+                    _retry = None
+                    try:
+                        _guide = ("GROUNDING CORRECTION — your previous draft contained metrics absent "
+                                  "from the confirmed facts: " + ", ".join(_unsupported) + ". Rewrite "
+                                  "without ANY number, percentage or result that is not in the "
+                                  "confirmed facts supplied; drop the metric or replace it with the "
+                                  "confirmed fact itself. Never present a posting requirement as the "
+                                  "candidate's own experience — connect unmatched requirements only "
+                                  "through confirmed analogous work.")
+                        _retry = llm.generate_application(
+                            settings, profile, job, attachments, style=style,
+                            avoid_bodies=list(_avoid) + [got.get("body") or ""],
+                            extra_guidance=_guide)
+                    except Exception:
+                        _retry = None
+                    if _retry and generator.draft_is_complete(_retry) \
+                            and _rel(_retry["body"]) + 3 >= _rel(_local["body"]) \
+                            and not _unsupported_metrics(_retry["body"], profile):
+                        db.log_activity("ai", "Generation Agent (AI) re-drafted application with grounded claims",
+                                        f"{job.get('title','')} at {job.get('company','')} · model {model}")
+                        return _retry
+                    db.log_activity("ai", "Generation Agent draft contained unsupported metrics — using fact-safe tailored local draft",
+                                    f"{job.get('title','')} at {job.get('company','')} · unsupported: {', '.join(_unsupported[:4])} · model {model}")
                     return _local
             except Exception:
                 pass

@@ -1,5 +1,26 @@
 # Changelog
 
+## v1.1.33 - Cloud bundle diet (hub 503 fix); AI grounding guardrail + cover-letter retry
+
+### Fixes
+- **Cloud Command "Hub API failed (503)" fixed:** local `jobpilot.db.bak-*`
+  safety backups (~18 MB each) were being packed into every encrypted cloud
+  bundle, inflating `data.enc` to ~60 MB that the Cloudflare command-hub
+  Worker must download and decrypt on every cache miss — intermittently
+  failing at the edge. `clouddata.pack()` now excludes `.bak*` backups (they
+  stay on this PC as recovery points) and SQLite `-journal` files, shrinking
+  the bundle by roughly two-thirds.
+- **AI drafts are fact-grounded:** the generation prompt now forbids
+  presenting a posting requirement as your own experience or inventing
+  metrics, and a deterministic checker rejects percentage metrics that appear
+  nowhere in your confirmed facts (e.g. an invented "100% accuracy") —
+  the AI is re-asked once with the unsupported tokens named, otherwise the
+  fact-safe tailored local draft is used.
+- **Cover letters:** an unusable AI cover letter is re-asked from the next
+  model for a distinct complete letter. No signature/contact block is ever
+  appended by code — your configured email signature at send time remains
+  the single sign-off, exactly as before.
+
 ## v1.1.32 - Automation-only preparation; internships never auto-approved unattended
 
 ### Fixes

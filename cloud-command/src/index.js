@@ -143,6 +143,42 @@ function bearerToken(request) {
   return h.startsWith("Bearer ") ? h.slice(7).trim() : "";
 }
 
+function timingSafeEqual(a, b) {
+  const ba = new TextEncoder().encode(String(a || ""));
+  const bb = new TextEncoder().encode(String(b || ""));
+  if (ba.length !== bb.length) return false;
+  let diff = 0;
+  for (let i = 0; i < ba.length; i++) diff |= ba[i] ^ bb[i];
+  return diff === 0;
+}
+
+// Caller auth for the hub APIs. The GitHub token lives SERVER-SIDE as the
+// GITHUB_TOKEN Worker secret: a browser/device connects once with the hub
+// password (HUB_PASSWORD secret), which resolves to that server token — no
+// GitHub token ever enters the browser. Legacy browsers still carrying a
+// fine-grained GitHub token keep working (verified repo-write as before).
+// When no hub password is configured at all, a missing Authorization header
+// falls back to the server token (token-free convenience; set HUB_PASSWORD
+// to require the password — recommended, the Worker URL is public).
+async function resolveHubAuth(request, env) {
+  const bearer = bearerToken(request);
+  const pw = env.HUB_PASSWORD || "";
+  if (pw && bearer && timingSafeEqual(bearer, pw)) {
+    if (!env.GITHUB_TOKEN) {
+      return { ok: false, status: 501, error: "Worker secret GITHUB_TOKEN is not configured (npx wrangler secret put GITHUB_TOKEN)." };
+    }
+    return { ok: true, token: env.GITHUB_TOKEN, via: "hub-password" };
+  }
+  if (bearer) {
+    const v = await verifyRepoWrite(env, bearer);
+    return v.ok ? { ok: true, token: bearer, via: "browser-token" } : v;
+  }
+  if (!pw && env.GITHUB_TOKEN) {
+    return { ok: true, token: env.GITHUB_TOKEN, via: "server-token" };
+  }
+  return { ok: false, status: 401, error: "Hub password or GitHub token required." };
+}
+
 async function verifyRepoWrite(env, token) {
   if (!token) return { ok: false, status: 401, error: "GitHub token required." };
   const { owner, repo } = repoVars(env);
@@ -240,6 +276,18 @@ async function getHubSnapshot(env, token) {
   return response;
 }
 
+// Pass-through for one allow-listed GitHub API call made with the resolved
+// (server-side) token. Response status/body are forwarded verbatim so the
+// dashboard's existing GitHub response handling applies unchanged.
+async function ghProxy(env, token, upstreamPath, init = {}) {
+  const r = await ghFetch(env, upstreamPath, token, init);
+  const text = r.status === 204 ? "" : await r.text();
+  return new Response(text, {
+    status: r.status,
+    headers: { "Content-Type": "application/json; charset=utf-8" },
+  });
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -250,15 +298,16 @@ export default {
         service: "jobpilot-cloud-command",
         repo: `${owner}/${repo}`,
         dataKeyConfigured: !!env.JOBPILOT_DATA_KEY,
+        serverTokenConfigured: !!env.GITHUB_TOKEN,
+        hubPasswordConfigured: !!env.HUB_PASSWORD,
       });
     }
     if (url.pathname === "/api/hub") {
       if (request.method !== "GET") return json({ ok: false, error: "Method not allowed" }, 405);
-      const token = bearerToken(request);
-      const auth = await verifyRepoWrite(env, token);
+      const auth = await resolveHubAuth(request, env);
       if (!auth.ok) return json({ ok: false, error: auth.error }, auth.status);
       try {
-        return await getHubSnapshot(env, token);
+        return await getHubSnapshot(env, auth.token);
       } catch (e) {
         return json({ ok: false, error: e.message || String(e) }, 500);
       }
@@ -271,8 +320,7 @@ export default {
       // workflow-scoped token succeeds. Caller auth = same repo-write
       // verification as /api/hub.
       if (request.method !== "POST") return json({ ok: false, error: "Method not allowed" }, 405);
-      const token = bearerToken(request);
-      const auth = await verifyRepoWrite(env, token);
+      const auth = await resolveHubAuth(request, env);
       if (!auth.ok) return json({ ok: false, error: auth.error }, auth.status);
       if (!env.GITHUB_TOKEN) {
         return json({ ok: false, error: "Worker secret GITHUB_TOKEN is not configured (npx wrangler secret put GITHUB_TOKEN)." }, 501);
@@ -301,6 +349,79 @@ export default {
         await new Promise((res) => setTimeout(res, 1500));
       }
       return json({ ok: true, enabled, confirmed, state: lastState });
+    }
+    if (url.pathname.startsWith("/api/gh/")) {
+      // Allow-listed GitHub proxy (server-side token): workflow state, runs,
+      // dispatch, cancel, schedule toggle/variable and the workflow-file
+      // read/write the dashboard needs — nothing else is reachable.
+      const auth = await resolveHubAuth(request, env);
+      if (!auth.ok) return json({ ok: false, error: auth.error }, auth.status);
+      const { owner, repo } = repoVars(env);
+      const base = `/repos/${owner}/${repo}`;
+      const wf = "jobpilot-agent.yml";
+      if (request.method === "GET" && url.pathname === "/api/gh/workflow") {
+        return ghProxy(env, auth.token, `${base}/actions/workflows/${wf}`);
+      }
+      if (request.method === "GET" && url.pathname === "/api/gh/runs") {
+        let n = parseInt(url.searchParams.get("per_page") || "12", 10);
+        if (!Number.isFinite(n) || n < 1) n = 12;
+        n = Math.min(n, 100);
+        return ghProxy(env, auth.token, `${base}/actions/workflows/${wf}/runs?per_page=${n}`);
+      }
+      if (request.method === "POST" && url.pathname === "/api/gh/dispatch") {
+        let body = {};
+        try { body = await request.json(); } catch { body = {}; }
+        const mode = ["scan", "report", "repair", "both"].includes(body.mode) ? body.mode : "scan";
+        return ghProxy(env, auth.token, `${base}/actions/workflows/${wf}/dispatches`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ref: "main", inputs: { mode } }),
+        });
+      }
+      const cancelM = url.pathname.match(/^\/api\/gh\/runs\/(\d+)\/cancel$/);
+      if (request.method === "POST" && cancelM) {
+        return ghProxy(env, auth.token, `${base}/actions/runs/${cancelM[1]}/cancel`, { method: "POST" });
+      }
+      if (request.method === "POST" && url.pathname === "/api/gh/workflow-toggle") {
+        let body = {};
+        try { body = await request.json(); } catch { body = {}; }
+        const verb = body.enabled === false ? "disable" : "enable";
+        return ghProxy(env, auth.token, `${base}/actions/workflows/${wf}/${verb}`, { method: "PUT" });
+      }
+      if (request.method === "POST" && url.pathname === "/api/gh/schedule-var") {
+        let body = {};
+        try { body = await request.json(); } catch { body = {}; }
+        const payload = JSON.stringify({
+          name: "JOBPILOT_ACTIONS_SCHEDULE",
+          value: body.value === "false" || body.value === false ? "false" : "true",
+        });
+        const varPath = `${base}/actions/variables/JOBPILOT_ACTIONS_SCHEDULE`;
+        let r = await ghFetch(env, varPath, auth.token, { method: "POST", headers: { "Content-Type": "application/json" }, body: payload });
+        if (r.status === 422) {
+          r = await ghFetch(env, varPath, auth.token, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: payload });
+        }
+        const text = r.status === 204 ? "" : await r.text();
+        return new Response(text, { status: r.status, headers: { "Content-Type": "application/json; charset=utf-8" } });
+      }
+      if (url.pathname === "/api/gh/workflow-file") {
+        const filePath = `${base}/contents/.github/workflows/${wf}`;
+        if (request.method === "GET") {
+          return ghProxy(env, auth.token, `${filePath}?ref=main`);
+        }
+        if (request.method === "PUT") {
+          let body = {};
+          try { body = await request.json(); } catch { body = {}; }
+          if (!body.content || !body.sha || !body.message) {
+            return json({ ok: false, error: "workflow-file PUT needs message, content and sha." }, 400);
+          }
+          return ghProxy(env, auth.token, filePath, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ message: body.message, content: body.content, sha: body.sha, branch: "main" }),
+          });
+        }
+      }
+      return json({ ok: false, error: "Not found" }, 404);
     }
     if (url.pathname.startsWith("/api/")) {
       return json({ ok: false, error: "Not found" }, 404);

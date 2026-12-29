@@ -37,12 +37,17 @@ Live at: **https://jobpilot-command.quickserviceslqs.workers.dev**
   activity; no SMTP/AI credentials).
 - The Worker holds the Fernet key as the secret `JOBPILOT_DATA_KEY`; it
   decrypts the bundle server-side and unzips only `hub-status.json`.
-- `/api/hub` and `/api/health` are served by the Worker; all other paths are
-  static assets from `public/`.
-- The browser stores a fine-grained GitHub token in `localStorage` only. It is
-  used directly against `api.github.com` for actions and sent to `/api/hub`
-  for authentication (the Worker verifies the token has repo write permission
-  before returning any cloud snapshot).
+- `/api/hub`, `/api/health`, `/api/schedule` and the allow-listed `/api/gh/*`
+  proxy are served by the Worker; all other paths are static assets from
+  `public/`.
+- **The GitHub token is stored server-side** as the `GITHUB_TOKEN` Worker
+  secret. Each browser/device enters the hub password (`HUB_PASSWORD`
+  secret) **once** (kept in `localStorage`); the Worker resolves it to the
+  server token and makes every GitHub call itself (snapshot, runs, dispatch,
+  cancel, schedule toggle, cron publish). A previously saved fine-grained
+  browser token still works for the snapshot endpoint. Anyone holding the
+  hub password + URL has full hub control — keep the password private and
+  rotate it with `npx wrangler secret put HUB_PASSWORD`.
 
 ## One-time setup
 
@@ -50,17 +55,19 @@ Live at: **https://jobpilot-command.quickserviceslqs.workers.dev**
    *Generate new token* → Repository access: **Only select repositories** →
    `jobpilot-ai` → Permissions: **Actions = Read/write**,
    **Contents = Read/write**.
-2. Worker secret (uses the same key as GitHub's `JOBPILOT_DATA_KEY`):
+2. Worker secrets (uses the same key as GitHub's `JOBPILOT_DATA_KEY`):
    `cd cloud-command && npx wrangler secret put JOBPILOT_DATA_KEY`
    (paste the contents of `%LOCALAPPDATA%\JobPilotAI\data\cloud-data.key`).
-   Also set `GITHUB_TOKEN` (server-side pause/resume): fine-grained
-   browser tokens are rejected (403) by GitHub's workflow
-   enable/disable endpoint, so `/api/schedule` performs it with this
-   secret instead — a classic token / `gh` OAuth token with `repo` +
-   `workflow` scopes works:
+   Also set `GITHUB_TOKEN` — the server-side GitHub token used for the
+   snapshot, schedule toggle and the `/api/gh/*` proxy (a classic token /
+   `gh` OAuth token with `repo` + `workflow` scopes works; fine-grained
+   browser tokens are rejected (403) by GitHub's workflow enable/disable
+   endpoint, which is why this lives server-side):
    `gh auth token | npx wrangler secret put GITHUB_TOKEN`
-   (rotate by re-setting the secret; the endpoint still requires the
-   caller's own repo-write token).
+   Then choose a hub password and set it too:
+   `npx wrangler secret put HUB_PASSWORD` — enter it once per
+   browser/device on the hub page; the GitHub token itself never enters
+   the browser.
 3. Deploy: `cd cloud-command && npx wrangler deploy`
    (`wrangler.jsonc`: Worker `src/index.js` + assets `public/`).
 4. Open the URL, paste the token, Save & connect.

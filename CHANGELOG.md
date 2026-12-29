@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.1.34 - Senior-scope false-positive fix; email signature satisfies cover sign-off check
+
+### Fixes
+- **Coordinating with a senior person is no longer "senior scope":** the
+  scope detector ignored sentence context, so "Coordinating closely with the
+  head of finance, the Accounts Associate I is responsible for bank
+  reconciliations..." (ICEA Lion) was rejected as heading the finance
+  function. Coordination/reporting prefixes ("reporting to the…", "working
+  with…") now suppress the match — genuine owned scope ("Head of Finance
+  responsible for…", "you will manage a team of 5") still fires.
+- **Configured email signature satisfies the cover-letter sign-off check:**
+  drafts failed/send-blocked on "Cover letter … contact missing" even though
+  the sender's signature (appended to every sent email) already carries the
+  sign-off and contact details. The checklist now accepts that signature
+  instead of demanding the same block duplicated inside the cover text.
+
 ## v1.1.33 - Cloud bundle diet (hub 503 fix); AI grounding guardrail + cover-letter retry
 
 ### Fixes

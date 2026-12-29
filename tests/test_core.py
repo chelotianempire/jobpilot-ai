@@ -1794,6 +1794,24 @@ _senior_scope_job = {**_senior_job, "company": "CloudSeniorScopeCo", "descriptio
 _met_ss, _reasons_ss = _agent_mod._cloud_requirements_met(
     _senior_scope_job, score_job(db.get_profile(), _senior_scope_job), db.get_profile())
 assert not _met_ss and any("senior/management scope" in r for r in _reasons_ss), _reasons_ss
+# Coordination/reporting mentions of a senior PERSON are not this role's scope
+# (ICEA Lion 'Associate I: Accounts': "Coordinating closely with the head of
+# finance" false-positived as 'heads the finance function').
+assert _agent_mod._senior_scope_evidence(
+    "coordinating closely with the head of finance, the accounts associate is responsible for bank reconciliations") == ""
+assert _agent_mod._senior_scope_evidence(
+    "reporting to the head of finance and supporting the finance manager") == ""
+assert _agent_mod._senior_scope_evidence(
+    "head of finance responsible for leading the finance team") != ""  # genuine owned scope still fires
+_coord_job = {"title": "Associate I: Accounts", "company": "CoordCo",
+              "description": ("Coordinating closely with the head of finance, responsible for bank "
+                              "reconciliations, petty cash and supplier invoices. Bachelor degree, "
+                              "1 year experience in accounting."),
+              "requirements": "", "location": "Nairobi, Kenya", "arrangement": "On-site",
+              "salary": "$6,000", "apply_email": "hr@coord.co.ke", "source": "ProbeCloud", "published_at": ""}
+_met_c, _reasons_c = _agent_mod._cloud_requirements_met(
+    _coord_job, score_job(db.get_profile(), _coord_job), db.get_profile())
+assert not any("senior/management scope" in r for r in _reasons_c), _reasons_c
 # Level prioritisation is fetch ordering only: junior titles hunt before
 # senior-titled ones, neither is excluded by the relevance score.
 _rel_j = _disc.hunt_relevance(db.get_profile(), {"title": "Junior Accountant", "description": "", "category": ""})
@@ -2243,6 +2261,30 @@ _no_cv_ref = generate(db.get_profile(), _jobrow, [])
 _checks_nocv = _agent_mod.application_checklist(_no_cv_ref["subject"], _no_cv_ref["body"], _no_cv_ref["cover_letter"],
                                                db.get_profile(), _jobrow, _fapp["recipient"], _att_b, _att_n)
 assert any("CV/Resume is attached" in f for f in _agent_mod.checklist_failures(_checks_nocv)), _checks_nocv
+# Configured email signature prevails: a cover letter without its own
+# contact/sign-off text passes item 9 when a signature is configured (it is
+# appended at send — never duplicated into the draft), and fails without one.
+_orig_sig = db.get_settings().get("email_signature") or ""
+_prof_name = (db.get_profile().get("full_name") or "").strip()
+_prof_email = (db.get_profile().get("email") or "").strip()
+_cover_nocontact = "\n".join(
+    _l for _l in _fapp["cover_letter"].splitlines()
+    if not (_prof_name and _prof_name.lower() in _l.lower())
+    and not (_prof_email and _prof_email.lower() in _l.lower())
+    and not _re.search(r"(?i)kind regards|best regards|warm regards|yours sincerely|yours faithfully|sincerely|regards", _l))
+try:
+    db.set_settings({"email_signature": ""})
+    _ck_nosig = _agent_mod.application_checklist(
+        _fapp["subject"], _fapp["body"], _cover_nocontact,
+        db.get_profile(), _jobrow, _fapp["recipient"], _att_b, _att_n)
+    assert any("Cover letter is complete" in f for f in _agent_mod.checklist_failures(_ck_nosig)), _ck_nosig
+    db.set_settings({"email_signature": "Best Regards,\nTest User\nEmail: test@example.com"})
+    _ck_sig = _agent_mod.application_checklist(
+        _fapp["subject"], _fapp["body"], _cover_nocontact,
+        db.get_profile(), _jobrow, _fapp["recipient"], _att_b, _att_n)
+    assert not any("Cover letter is complete" in f for f in _agent_mod.checklist_failures(_ck_sig)), _ck_sig
+finally:
+    db.set_settings({"email_signature": _orig_sig})
 # Auto-approval is withheld when the draft cannot pass the checklist (here the
 # profile lacks the candidate's name/email, so the cover letter has no contact).
 _badprof = {"full_name": "", "email": "", "phone": "", "location": "", "summary": "Accountant",

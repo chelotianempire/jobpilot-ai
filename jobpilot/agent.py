@@ -123,8 +123,19 @@ def _senior_scope_evidence(text_l):
     title alone ('Senior Accountant' asking 2-4 years for accountant-level
     duties) is not evidence — responsibilities and requirements decide."""
     import re as _re
+    text_l = text_l or ""
     for pat, label in _SENIOR_SCOPE_PATTERNS:
-        if _re.search(pat, text_l or ""):
+        for m in _re.finditer(pat, text_l):
+            # Mentions of a senior PERSON this role coordinates with / reports
+            # to ("Coordinating closely with the head of finance" — ICEA Lion
+            # Associate I: Accounts, 2026-12-29) describe somebody else's
+            # scope, not this role's. Genuine owned scope ("Head of Finance
+            # responsible for…", "you will manage a team of 5") has no such
+            # coordination/reporting prefix in its sentence.
+            _start = max(text_l.rfind(".", 0, m.start()), text_l.rfind("\n", 0, m.start()))
+            _prefix = text_l[_start + 1:m.start()]
+            if _re.search(r"\b(coordinat\w+|reporting|reports?|liais\w+|working with|work\w* closely|supervis\w+ by|under|consults? with)\b[^.]{0,40}$", _prefix):
+                continue
             return label
     return ""
 
@@ -3155,14 +3166,23 @@ def application_checklist(subject="", body="", cover_letter="", profile=None, jo
     email = (prof.get("email") or "").strip()
     contact_ok = ((bool(name) and name.lower() in cover.lower())
                   or (bool(email) and email.lower() in cover.lower()))
+    # A configured email signature already carries the sign-off + contact
+    # details and is appended to every sent email — that signature prevails;
+    # drafts must not fail (or duplicate it) for lacking the same block again
+    # inside the cover-letter text.
+    try:
+        _sig_present = bool((db.get_settings().get("email_signature") or "").strip())
+    except Exception:
+        _sig_present = False
+    _signoff_ok = bool(re.search(r"(?i)(kind regards|best regards|warm regards|yours sincerely|yours faithfully|sincerely|regards)", cover)) or _sig_present
     cover_ok = (generator._meaningful(cover, 150, 25)
                 and not _has_placeholder(cover)
                 and bool(re.search(r"\b(dear|hello|hi)\b", cover[:400], re.I))
-                and contact_ok
-                and bool(re.search(r"(?i)(kind regards|best regards|warm regards|yours sincerely|yours faithfully|sincerely|regards)", cover))
+                and (contact_ok or _sig_present)
+                and _signoff_ok
                 and (not title_words or bool(title_words & _checklist_words(cover))))
     add("Cover letter is complete with contact details and sign-off", cover_ok,
-        f"{len(cover)} chars · contact {'yes' if contact_ok else 'missing'}")
+        f"{len(cover)} chars · contact {'yes' if contact_ok else ('via email signature' if _sig_present else 'missing')}")
 
     # 10. CV attached when one exists in Career Vault, and mentioned in the email
     if has_cv_doc is None:

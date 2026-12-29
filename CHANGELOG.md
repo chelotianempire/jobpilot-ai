@@ -1,5 +1,25 @@
 # Changelog
 
+## v1.1.35 - Permanent GitHub-task failure fixes: watchdog pause stand-down, new-key sync guard, Node 24 actions
+
+### Fixes
+- **Watchdog no longer fails red when the cloud schedule is paused:**
+  starting the local agent auto-pauses (disables) the GitHub workflow by
+  design, and the watchdog then failed every stale-save check with HTTP 422
+  "disabled workflow". The watchdog now checks the workflow state first and
+  stands down green while it is deliberately paused (PC executor / manual
+  pause), and also treats a dispatch-time 422 the same way. Dropped-slot
+  self-healing is unchanged while the workflow is active.
+- **Sync refuses to push with a brand-new key over an existing bundle:**
+  if `cloud-data.key` is missing locally, a fresh key was generated and the
+  next sync pushed a bundle the scheduled runs (secret key) could not
+  decrypt — cloud restore `InvalidToken` failures. `sync_up` now refuses in
+  that case and directs you to seed once (publishes the key to the GitHub
+  secret); first-ever seeds (no remote bundle yet) still push.
+- **Actions bumped off Node 20:** `actions/checkout` v4→v7 and
+  `actions/setup-python` v5→v7 in the cloud workflow, removing the
+  deprecation warnings on every run.
+
 ## v1.1.34 - Senior-scope false-positive fix; email signature satisfies cover sign-off check
 
 ### Fixes

@@ -630,6 +630,20 @@ def sync_up(source="manual"):
     tmp = Path(tempfile.mktemp(suffix=".enc"))
     try:
         key, created = clouddata.ensure_local_key(str(db.DATA_DIR))
+        if created:
+            # A brand-new local key cannot decrypt the EXISTING cloud bundle
+            # (and scheduled runs, using the secret key, cannot decrypt a
+            # bundle pushed with it) — pushing anyway caused cloud restore
+            # InvalidToken failures. Seed first (publishes the key to the
+            # GitHub secret), then sync. First-ever seed (no remote bundle)
+            # still pushes as before.
+            _remote = bundle_meta()
+            if _remote and (_remote.get("updated_at") or _remote.get("files")):
+                raise RuntimeError(
+                    "a NEW cloud-data key was just created locally but a cloud bundle already "
+                    "exists — refusing to push a bundle the scheduled runs cannot decrypt. "
+                    "Run 'Seed Cloud Data.bat' once so this key is also published to the "
+                    "GitHub secret, then sync again.")
         meta = clouddata.pack(str(db.DATA_DIR), str(tmp), key)
         meta["source"] = "app-sync-up" if source == "manual" else "app-auto-sync-up"
         clouddata.push_bundle(str(tmp), meta, remote=_remote_url())

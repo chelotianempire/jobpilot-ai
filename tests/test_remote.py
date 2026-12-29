@@ -153,6 +153,23 @@ try:
     assert (_dst / "note.txt").read_text(encoding="utf-8") == "hello cloud" and (_dst / "jobpilot.db").is_file(), _info
     assert not (_dst / "cloud-data.key").exists(), "key must never travel inside the bundle"
     assert not (_dst / "jobpilot.db.bak-payments-skills").exists(), "DB backups must not bloat the cloud bundle (hub 503)"
+    # sync_up must refuse to push with a freshly-created key over an existing
+    # cloud bundle (key mismatch -> cloud InvalidToken restore failures).
+    from jobpilot import cloudsync as _cloudsync_t
+    _o_ensure, _o_meta, _o_pack = clouddata.ensure_local_key, _cloudsync_t.bundle_meta, clouddata.pack
+    _pack_calls = []
+    try:
+        clouddata.ensure_local_key = lambda d: (b"test-key-32-bytes-long-enough!", True)
+        _cloudsync_t.bundle_meta = lambda: {"updated_at": "2026-12-28T00:00:00+00:00", "files": 10}
+        clouddata.pack = lambda *a, **k: _pack_calls.append(a) or {}
+        try:
+            _cloudsync_t.sync_up()
+            raise AssertionError("sync_up should refuse a new-key push over an existing bundle")
+        except RuntimeError as _e:
+            assert "NEW cloud-data key" in str(_e), _e
+        assert _pack_calls == [], _pack_calls
+    finally:
+        clouddata.ensure_local_key, _cloudsync_t.bundle_meta, clouddata.pack = _o_ensure, _o_meta, _o_pack
     # A failed swap (e.g. locked file on Windows) restores the previous data
     # folder intact and cleans up the staging copy.
     _dst2 = Path(tempfile.mkdtemp()) / "data"; _dst2.mkdir()

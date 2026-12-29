@@ -1,4 +1,4 @@
-JobPilot AI v1.1.34 - quick start
+JobPilot AI v1.1.35 - quick start
 ================================
 
 1. Double-click JobPilotAI.exe
@@ -69,6 +69,12 @@ v1.1.19 fixes the Cloud Hub "Pause schedule" button: GitHub needs PUT for
 enable/disable, and a POST produced a misleading 404. Daily cloud reports now
 cover only work since the last successful report, so yesterday's activity is
 not repeated today.
+
+v1.1.35 permanently fixes the recurring GitHub task failures: the watchdog
+no longer fails when the cloud schedule is intentionally paused (starting
+the local agent pauses it by design), cloud sync refuses to push a bundle
+encrypted with a brand-new key over an existing one, and the cloud
+workflow's actions are bumped to Node 24 versions.
 
 v1.1.34 fixes two false rejections: a junior role that merely coordinates
 with / reports to a senior person (e.g. "coordinating closely with the head

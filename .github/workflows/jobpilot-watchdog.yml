@@ -63,9 +63,30 @@ jobs:
             echo "::warning::could not parse meta.json updated_at — not dispatching."
             exit 0
           fi
+          # A paused main workflow is EXPECTED state, not a watchdog failure:
+          # starting the local agent auto-pauses the GitHub schedule (only-PC-
+          # sends mutual exclusion) and Cloud Hub pause does the same. Stand
+          # down green instead of fighting the pause with a doomed dispatch
+          # (the recurring 422 'disabled workflow' red runs).
+          wf_state=$(curl -sS -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${REPO}/actions/workflows/jobpilot-agent.yml" \
+            | python3 -c "import sys, json; print(json.load(sys.stdin).get('state', ''))" 2>/dev/null || true)
+          if [ -n "${wf_state:-}" ] && [ "$wf_state" != "active" ]; then
+            echo "::warning::main workflow is $wf_state (paused — local PC executor or manual pause) — watchdog standing down, not dispatching."
+            exit 0
+          fi
           if [ "$age" -gt 3000 ]; then
             echo "stale save (${age}s > 3000s) — dispatching a scan run now"
-            gh workflow run jobpilot-agent.yml --repo "$REPO" -f mode=scan
+            if ! disp_out=$(gh workflow run jobpilot-agent.yml --repo "$REPO" -f mode=scan 2>&1); then
+              printf '%s\n' "$disp_out"
+              case "$disp_out" in
+                *"disabled workflow"*|*"HTTP 422"*)
+                  echo "::warning::main workflow was paused between check and dispatch — watchdog standing down."
+                  exit 0 ;;
+              esac
+              exit 1
+            fi
           else
             echo "recent save (${age}s) — schedule healthy, nothing to do"
           fi

@@ -34,7 +34,7 @@ const ICONS = {
 };
 const NAV = [["overview","Overview"],["vault","Career Vault"],["profile","My Profile"],["jobs","Job Discovery"],["applications","Applications"],["handoffs","Manual Handoffs"],["inbox","Inbox & Responses"],["analytics","Analytics"],["cloud","Cloud Hub"],["settings","Settings"]];
 
-let state = {view:"overview", dash:null, profile:null, settings:null, jobs:[], docs:[], apps:[], handoffs:[], messages:[]};
+let state = {view:"overview", dash:null, profile:null, settings:null, jobs:[], docs:[], apps:[], handoffs:[], messages:[], profiles:[], activeProfileId:null};
 let pendingSuggestion = null;
 
 function buildNav(){
@@ -307,6 +307,7 @@ async function pollScan(){
 /* ---------------- Vault ---------------- */
 const CATS = ["CV / Resume","Certificate","Transcript","Professional licence","Testimonial","Recommendation letter","Employment letter","Portfolio","Cover letter","Other"];
 async function loadVault(){
+  if(!state.profiles || !state.profiles.length) await loadProfiles().catch(()=>{});
   state.docs = await api("/api/documents");
   const f = $("#vaultFilter");
   if(f.options.length<=1) CATS.forEach(c=>f.insertAdjacentHTML("beforeend",`<option>${esc(c)}</option>`));
@@ -346,51 +347,140 @@ function suggestDocCat(name){
   if(n.includes("cv") || n.includes("resume") || n.includes("curriculum")) return "CV / Resume";
   return "Other";
 }
+/* Persistent upload/parsing progress: a live status box with elapsed time
+   while the (single-request) server work runs, then a stayed result —
+   toasts alone disappear too fast to tell an upload succeeded. */
+function busyStatus(el, title, detail){
+  if(!el) return ()=>{};
+  el.style.display = "";
+  el.innerHTML = `<div class="upload-status"><div style="display:flex;gap:8px;align-items:center"><span class="spin"></span><b>${esc(title)}</b></div><div class="scanbar active"><i></i></div><div class="hint" data-elapsed>${esc(detail||"")}</div></div>`;
+  const t0 = Date.now();
+  const iv = setInterval(()=>{ const s = Math.round((Date.now()-t0)/1000);
+    const e = el.querySelector("[data-elapsed]");
+    if(e) e.textContent = `${detail||""} · ${s}s elapsed — still working, keep this tab open…`; }, 500);
+  return ()=>clearInterval(iv);
+}
+function doneStatus(el, html, ok=true){
+  if(!el) return;
+  el.style.display = "";
+  el.innerHTML = `<div class="upload-status ${ok?"ok":"err"}">${html}</div>`;
+}
 function queuePendingFiles(files){
+  let queued = 0;
   for(const file of files){
     if(file.size > 16*1024*1024){ toast(file.name+": over 16 MB, skipped", true); continue; }
-    pendingUploads.push({file, cat: suggestDocCat(file.name)});
+    pendingUploads.push({file, cat: suggestDocCat(file.name)}); queued++;
   }
   renderPendingUploads();
+  if(queued) toast(`${queued} file(s) ready below — check each category, then click “Add to Vault”. Nothing is saved until you click it.`);
 }
 function renderPendingUploads(){
   const card = $("#pendingUploadCard"), list = $("#pendingList");
   if(!card || !list) return;
   card.style.display = pendingUploads.length ? "" : "none";
-  list.innerHTML = pendingUploads.map((p,i)=>`
-    <div class="row-between" style="gap:8px">
-      <span style="font-size:13px"><b>${esc(p.file.name)}</b> <span class="muted">${p.file.size<1024?((p.file.size||0)+" B"):(Math.round((p.file.size||0)/1024)+" KB")}</span></span>
+  list.innerHTML = pendingUploads.map((p,i)=>{
+    const stateLine = p.status === "working"
+      ? `<span class="pill violet"><span class="spin"></span> Uploading &amp; parsing…</span>`
+      : p.status === "done"
+      ? `<span class="pill green">✓ Added to Career Vault</span> <span class="muted">${esc((p.result||{}).extraction_status||"")} · ${(p.result||{}).ai_used ? "AI-parsed" : "built-in parser"}${p.result && p.result.suggested_profile ? " · " + Object.keys(p.result.suggested_profile).length + " profile field(s) suggested" : ""}</span>`
+      : p.status === "error"
+      ? `<span class="pill red">✗ Failed</span> <span class="muted">${esc(p.error||"")}</span>`
+      : "";
+    return `
+    <div class="pending-row ${esc(p.status||"")}" style="gap:8px">
+      <div class="row-between">
+      <span style="font-size:13px"><b>${esc(p.file.name)}</b> <span class="muted">${p.file.size<1024?((p.file.size||0)+" B"):(Math.round((p.file.size||0)/1024)+" KB")}</span> ${stateLine}</span>
       <span style="display:flex;gap:7px;align-items:center">
-        <select class="inp" style="width:auto;padding:6px 9px;font-size:12px" onchange="pendingUploads[${i}].cat=this.value" aria-label="Category for ${esc(p.file.name)}">${CATS.map(c=>`<option ${c===p.cat?"selected":""}>${esc(c)}</option>`).join("")}</select>
-        <button class="btn ghost sm" type="button" onclick="removePending(${i})">Remove</button>
+        <select class="inp" style="width:auto;padding:6px 9px;font-size:12px" ${p.status==="working"?"disabled":""} onchange="pendingUploads[${i}].cat=this.value" aria-label="Category for ${esc(p.file.name)}">${CATS.map(c=>`<option ${c===p.cat?"selected":""}>${esc(c)}</option>`).join("")}</select>
+        ${p.status==="working"?"":`<button class="btn ghost sm" type="button" onclick="removePending(${i})">${p.status==="done"?"Clear":"Remove"}</button>`}
       </span>
-    </div>`).join("");
+      </div>
+    </div>`; }).join("");
 }
 function removePending(i){ pendingUploads.splice(i,1); renderPendingUploads(); }
 async function addPendingToVault(){
-  if(!pendingUploads.length) return;
+  const queue = pendingUploads.filter(p=>p.status !== "done");
+  if(!queue.length){ toast("Nothing new to add — Clear the finished list or drop more files.", true); return; }
   const btn = $("#pendingAddBtn"); const old = btn ? btn.innerHTML : "";
+  const statusEl = $("#pendingStatus");
   if(btn){ btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Adding…'; }
-  const queue = pendingUploads; pendingUploads = []; renderPendingUploads();
-  for(const p of queue){
-    const buf = await p.file.arrayBuffer();
-    const bytes = new Uint8Array(buf); let bin=""; const CH=0x8000;
-    for(let i=0;i<bytes.length;i+=CH) bin += String.fromCharCode(...bytes.subarray(i,i+CH));
+  let added = 0, failed = 0;
+  for(let idx=0; idx<queue.length; idx++){
+    const p = queue[idx];
+    p.status = "working"; p.error = ""; renderPendingUploads();
+    const stop = busyStatus(statusEl, `Uploading ${idx+1} of ${queue.length}: ${p.file.name}`,
+      "Sending the file, extracting its text, then the Document Agent (AI when connected) reads it — larger/AI-parsed files can take a minute.");
     try{
+      const buf = await p.file.arrayBuffer();
+      const bytes = new Uint8Array(buf); let bin=""; const CH=0x8000;
+      for(let i=0;i<bytes.length;i+=CH) bin += String.fromCharCode(...bytes.subarray(i,i+CH));
       const r = await api("/api/documents",{method:"POST",body:JSON.stringify({filename:p.file.name, mime:p.file.type, content_b64:btoa(bin), category:p.cat})});
-      toast(`Added ${p.file.name} (${r.category})`);
-      if(p.cat === "CV / Resume" && r.suggested_profile && Object.keys(r.suggested_profile).length){
+      stop();
+      p.status = "done"; p.result = r; added++;
+      if(p.cat === "CV / Resume" && r.suggested_profile && Object.keys(r.suggested_profile).length)
         pendingSuggestion = r.suggested_profile;
-        toast("We spotted details in your CV — open My Profile → Auto-complete from CV to review, fix and apply them.");
-      }
-    }catch(e){ toast(p.file.name+": "+e.message, true); }
+    }catch(e){
+      stop();
+      p.status = "error"; p.error = e.message; failed++;
+    }
+    renderPendingUploads();
   }
-  if(btn){ btn.disabled = false; btn.innerHTML = old; }
+  if(btn){ btn.disabled = false; btn.innerHTML = old || "Add to Vault"; }
+  doneStatus(statusEl,
+    failed ? `Upload finished with problems: <b>${added} added ✓</b> · <b>${failed} failed ✗</b> (see the red rows above — fix and Add again). Added files are in Career Vault below.`
+           : `✓ <b>Upload complete — ${added} file(s) added to Career Vault</b> (green rows above; also listed in the grid below).` +
+             (pendingSuggestion ? ` A CV was parsed — open <b>My Profile → Auto-complete from CV</b> to review its suggested details.` : ""),
+    !failed);
+  // Show the new documents: clear any category filter that would hide them.
+  const vf = $("#vaultFilter"); if(vf) vf.value = "";
   loadVault();
+}
+
+/* ---------------- Profiles (several people, one account login) ---------------- */
+async function loadProfiles(){
+  const r = await api("/api/profiles"); state.profiles = r.profiles || []; state.activeProfileId = r.active_id;
+  const sel = $("#profileSelect");
+  if(sel) sel.innerHTML = state.profiles.map(p=>`<option value="${esc(p.id)}" ${p.active?"selected":""}>${esc(p.label||p.full_name||p.id)}${p.active?" ● active":""}</option>`).join("");
+  const list = $("#profileList");
+  if(list) list.innerHTML = state.profiles.length ? state.profiles.map(p=>`
+    <div class="row-between" style="gap:8px;border:1px solid var(--line);border-radius:10px;padding:9px 12px">
+      <span><b>${esc(p.label||p.full_name||"Profile")}</b> ${p.active?'<span class="pill green">Active — the one running</span>':'<span class="pill grey">Standby</span>'}
+      <span class="muted">${p.documents||0} document(s)${p.full_name?(" · "+esc(p.full_name)):""}${p.target_titles?(" · targets: "+esc(String(p.target_titles).slice(0,80))):""}</span></span>
+      <span style="display:flex;gap:6px;flex:none">${p.active?"":`<button class="btn sm" type="button" onclick="switchProfile('${esc(p.id)}')">Switch — run this profile</button>`}${p.id!=="main"&&!p.active?`<button class="btn danger sm" type="button" onclick="deleteProfile('${esc(p.id)}','${esc(p.label||"profile").replace(/'/g,"")}')">Delete</button>`:""}</span>
+    </div>`).join("") : `<p class="hint">No profiles found.</p>`;
+  const vh = $("#vaultProfileHint");
+  if(vh){ const a = state.profiles.find(p=>p.active); vh.textContent = a ? `Documents shown belong to active profile: ${a.label||a.full_name||""} (uploads go to this profile)` : ""; }
+  return r;
+}
+async function switchProfile(id){
+  if(!id || id === state.activeProfileId) return;
+  if(!confirm("Switch the active profile? Only ONE profile runs at a time: the agent stops work on the current profile, this profile becomes active (its fields + CV/documents), and live jobs rescore against it in the background.")){ loadProfiles().catch(()=>{}); return; }
+  try{
+    const r = await api("/api/profiles/"+id+"/switch",{method:"POST",body:JSON.stringify({rescore:true})});
+    toast(r.rescoring ? "Profile switched — it is now the only one running; jobs are rescoring against it in the background." : "Profile switched — it is now the only one running.");
+    setTimeout(()=>location.reload(), 700);
+  }catch(e){ toast(e.message, true); loadProfiles().catch(()=>{}); }
+}
+async function createProfile(){
+  const label = ($("#newProfileLabel")||{}).value || "";
+  const body = {label, full_name: (($("#newProfileName")||{}).value || "").trim(), email: (($("#newProfileEmail")||{}).value || "").trim()};
+  if(!Object.values(body).some(v=>String(v||"").trim())){ toast("Give the new profile at least a label or a name.", true); return; }
+  try{
+    await api("/api/profiles",{method:"POST",body:JSON.stringify(body)});
+    ["newProfileLabel","newProfileName","newProfileEmail"].forEach(i=>{ const el=$("#"+i); if(el) el.value=""; });
+    toast("Profile added under this account. Switch to it, fill My Profile below, then upload its CV in Career Vault.");
+    loadProfiles();
+  }catch(e){ toast(e.message, true); }
+}
+async function deleteProfile(id, label){
+  if(!confirm(`Delete profile "${label}"? Its documents move to the main profile (files are kept) and its profile fields are removed. This cannot be undone.`)) return;
+  try{ await api("/api/profiles/"+id,{method:"DELETE"}); toast("Profile deleted (its documents moved to the main profile)."); loadProfiles(); }
+  catch(e){ toast(e.message, true); }
 }
 
 /* ---------------- Profile ---------------- */
 async function loadProfile(){
+  loadProfiles().catch(()=>{});
   const p = await api("/api/profile"); state.profile = p;
   const form = $("#profileForm");
   for(const f of form.elements){
@@ -461,18 +551,29 @@ async function applySuggestions(){
 }
 async function uploadProfileCV(file){
   if(!file) return;
-  if(file.size > 16*1024*1024){ toast("File too large (max 16 MB)", true); return; }
+  const statusEl = $("#profileCvStatus");
+  if(file.size > 16*1024*1024){ doneStatus(statusEl, `✗ <b>${esc(file.name)}</b> is over 16 MB — nothing was uploaded.`, false); return; }
   const btn = $("#profileCvBtn"); const old = btn ? btn.innerHTML : "";
   if(btn){ btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Reading CV…'; }
+  const stop = busyStatus(statusEl, `Uploading CV: ${file.name}`,
+    "Reading the file → extracting its text → the Document Agent (AI model when connected, else built-in parser) reads it for profile fields. Nothing is saved into your profile until you review below.");
   try{
     const bytes = new Uint8Array(await file.arrayBuffer());
     let bin = ""; const CH = 0x8000;
     for(let i=0;i<bytes.length;i+=CH) bin += String.fromCharCode(...bytes.subarray(i,i+CH));
     const r = await api("/api/documents",{method:"POST",body:JSON.stringify({filename:file.name, mime:file.type, content_b64:btoa(bin)})});
-    renderSuggestionReview(r.suggested_profile || {}, r.ai_used, state.profile);
-    if(Object.keys(r.suggested_profile||{}).length) toast("CV read — review the extracted details below before applying.");
-    else toast("CV saved to Career Vault, but no text details could be extracted.", true);
-  }catch(e){ toast(e.message,true); }
+    stop();
+    const sug = r.suggested_profile || {}; const nFields = Object.keys(sug).length;
+    renderSuggestionReview(sug, r.ai_used, state.profile);
+    doneStatus(statusEl,
+      `✓ <b>CV uploaded &amp; saved to Career Vault</b> — ${esc(file.name)} · ${esc(r.category||"CV / Resume")} · ${esc(r.extraction_status||"text extracted")} · ${r.ai_used ? "parsed by AI Document Agent" : "parsed by built-in parser"} · ${nFields} suggested field(s) to review below. ` +
+      (nFields ? `Tick what to keep, then “Apply selected &amp; save”.` : `No text details could be read from it (scanned/image PDF?) — it is still saved in the Vault; fill the profile form manually or re-parse after installing OCR.`),
+      nFields > 0);
+    if(nFields) toast("CV read — review the extracted details below before applying.");
+  }catch(e){
+    stop();
+    doneStatus(statusEl, `✗ <b>Upload failed:</b> ${esc(e.message)} — nothing was saved. Check the file (text-based PDF/DOCX/TXT, under 16 MB) and try again.`, false);
+  }
   if(btn){ btn.disabled = false; btn.innerHTML = old; }
 }
 
@@ -1063,22 +1164,92 @@ function renderAiAutoAssign(){
     return `${label} → <b style="color:var(--text)">${esc(p ? p.model : "—")}</b> <span class="muted">(${t==="generation"?"strongest writing model":"fastest model"})</span>`;
   }).join("<br>") + "<br><span class='muted'>If the picked model fails, the next-best available model is tried, then local rules.</span>";
 }
+function rowAiEntry(div){
+  return {id: div.dataset.id,
+    label: div.querySelector(".pool-label").value.trim(),
+    base_url: div.querySelector(".pool-base").value.trim(),
+    model: div.querySelector(".pool-model").value.trim(),
+    api_key: div.querySelector(".pool-key").value,
+    enabled: div.querySelector(".pool-enabled").checked};
+}
+function aiRowStatus(div){
+  const pill = div.querySelector(".pool-status"); if(!pill) return;
+  const e = rowAiEntry(div);
+  const local = e.base_url.includes("localhost") || e.base_url.includes("127.0.0.1");
+  const missing = [];
+  if(!e.base_url) missing.push("base URL");
+  if(!e.model) missing.push("model");
+  if(!e.api_key && div.dataset.keySaved !== "1" && !local) missing.push("API key");
+  let cls, txt;
+  if(div.dataset.dirty === "1"){ cls = "pill amber"; txt = "● Unsaved changes — test, then Save this model"; }
+  else if(missing.length){ cls = "pill red"; txt = "✗ Not configured — missing " + missing.join(", "); }
+  else if(!e.enabled){ cls = "pill grey"; txt = "Saved · disabled"; }
+  else { cls = "pill green"; txt = div.dataset.tested === "1" ? "✓ Configured · tested OK" : "✓ Configured"; }
+  pill.className = cls; pill.textContent = txt;
+}
+async function testAiPoolRow(div, btn){
+  const out = div.querySelector(".pool-out"); const e = rowAiEntry(div);
+  const old = btn.innerHTML;
+  btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Testing…';
+  if(out) out.textContent = "Testing this model as typed (a blank key reuses the saved key for the same base URL + model)…";
+  try{
+    const r = await api("/api/ai/test",{method:"POST",body:JSON.stringify({base_url:e.base_url, model:e.model, api_key:e.api_key})});
+    div.dataset.tested = "1"; aiRowStatus(div);
+    if(out) out.innerHTML = `✓ <b>Connected</b> — “${esc(r.reply||"")}”` +
+      (r.model_listed===false ? ` · <span style="color:var(--amber)">⚠ model not in the provider's model list — check the spelling</span>` : "") +
+      (div.dataset.dirty === "1" ? " · <b>now click Save this model</b>" : " · saved ✓");
+    toast("AI connection OK ("+r.model+")");
+  }catch(err){
+    if(out) out.innerHTML = `✗ <span style="color:var(--red)">${esc(err.message)}</span>`;
+  }
+  btn.disabled = false; btn.innerHTML = old;
+}
+async function saveAiPoolRow(div, btn){
+  const out = div.querySelector(".pool-out"); const e = rowAiEntry(div);
+  const old = btn.innerHTML;
+  btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Saving…';
+  if(out) out.textContent = "Saving this model…";
+  try{
+    const r = await api("/api/ai/model-save",{method:"POST",body:JSON.stringify(e)});
+    renderAiPool(r.ai_models_pool || []);
+    const ais = $("#aiStatus");
+    if(ais){ if(r.ai_configured){ const ms=(r.ai_models_pool||[]).filter(x=>x.enabled).map(x=>x.model).join(", ");
+        ais.className="pill green"; ais.textContent="AI connected · "+(ms||r.ai_model||""); }
+      else { ais.className="pill grey"; ais.textContent="Local agents only"; } }
+    toast(`Model saved ✓ — ${e.model||e.label||"model"} is now configured (see its green pill).`);
+  }catch(err){
+    if(out) out.innerHTML = `✗ <span style="color:var(--red)">${esc(err.message)}</span>`;
+    btn.disabled = false; btn.innerHTML = old;
+  }
+}
 function aiPoolRow(entry){
   entry = entry || {};
   const div = document.createElement("div");
   div.className = "ai-pool-row";
   div.dataset.id = entry.id || ("m" + Date.now() + Math.floor(Math.random()*9999));
+  div.dataset.keySaved = entry.api_key_set ? "1" : "0";
   div.innerHTML = `
     <div class="pool-head"><input class="inp pool-label" style="max-width:220px" placeholder="Label (e.g. OpenAI)" value="${esc(entry.label||"")}">
       <label style="display:flex;gap:6px;align-items:center;font-size:12.5px"><input type="checkbox" class="pool-enabled" ${entry.enabled===false?"":"checked"} style="width:15px;height:15px"> Enabled</label>
+      <span class="pool-status pill grey">…</span>
       <button class="btn danger sm pool-remove" type="button" style="margin-left:auto">Remove</button></div>
     <div class="grid3">
       <div class="field"><label>Base URL</label><input class="inp pool-base" placeholder="https://api.openai.com/v1" value="${esc(entry.base_url||"")}"></div>
       <div class="field"><label>Model</label><input class="inp pool-model" placeholder="gpt-4o-mini" value="${esc(entry.model||"")}"></div>
-      <div class="field"><label>API key</label><input class="inp pool-key" type="password" autocomplete="new-password" placeholder="${entry.api_key_set ? "Saved — leave blank to keep" : (((entry.base_url||"").includes("localhost")||(entry.base_url||"").includes("127.0.0.1")) ? "No key needed (local)" : "Paste your API key")}"></div>
+      <div class="field"><label>API key</label><input class="inp pool-key" type="password" autocomplete="new-password" placeholder="${entry.api_key_set ? "Saved ✓ — leave blank to keep" : (((entry.base_url||"").includes("localhost")||(entry.base_url||"").includes("127.0.0.1")) ? "No key needed (local)" : "Paste your API key")}"></div>
+    </div>
+    <div style="display:flex;gap:7px;flex-wrap:wrap;align-items:center;margin-top:9px">
+      <button class="btn ghost sm pool-test" type="button">Test this model</button>
+      <button class="btn sm pool-save" type="button">Save this model</button>
+      <span class="hint pool-out"></span>
     </div>`;
   div.querySelector(".pool-remove").onclick = ()=>{ div.remove(); renderAiAutoAssign(); };
-  div.querySelectorAll("input").forEach(i=>i.addEventListener("input", renderAiAutoAssign));
+  div.querySelector(".pool-test").onclick = (ev)=>testAiPoolRow(div, ev.currentTarget);
+  div.querySelector(".pool-save").onclick = (ev)=>saveAiPoolRow(div, ev.currentTarget);
+  div.querySelectorAll("input").forEach(i=>i.addEventListener("input", ()=>{
+    div.dataset.dirty = "1"; div.dataset.tested = ""; aiRowStatus(div); renderAiAutoAssign();
+  }));
+  aiRowStatus(div);
   return div;
 }
 function renderAiPool(pool){
@@ -1143,6 +1314,7 @@ async function loadSettings(){
     const d = await api("/api/dashboard");
     $("#dbCounts").innerHTML = `<b style="color:var(--text)">Live counts from SQLite queries:</b> ${d.jobs_live ?? d.jobs_total} jobs available now (${d.jobs_total} found all-time) · ${d.apps_total} applications (${d.apps_submitted} sent) · ${d.documents} documents · ${d.responses} employer responses · ${d.handoffs_pending} pending handoffs · agent ${d.agent_enabled?"running":"paused"}. Last scan: ${esc(d.last_result||"never yet")}`;
   }catch(e){ const c=$("#dbCounts"); if(c) c.textContent="Could not load counts: "+e.message; }
+  loadLinked();
   checkUpdates(); /* opening Settings auto-checks for updates (cached 1h) and surfaces the Upgrade button */
 }
 let updateCheckCache = null, lastUpdateCheckAt = 0, loadedAppVersion = null, _verTick = 0;
@@ -1319,6 +1491,128 @@ async function saveSettingsForm(form){
     loadSettings(); refreshDashMeta();
   }catch(err){ toast(err.message,true); }
   if(btn){ btn.disabled = false; btn.innerHTML = old; }
+}
+
+/* ---- linked machines: admin inspection + remote fixes ---- */
+let linkedState = {accounts: [], admin_token_set: false};
+async function loadLinked(){
+  try{ const r = await api("/api/linked"); linkedState = r; renderLinked(); }catch(e){}
+}
+function renderLinked(){
+  const st = $("#linkAdminState");
+  if(st){ st.className = linkedState.admin_token_set ? "pill green" : "pill grey";
+    st.textContent = linkedState.admin_token_set ? "Admin token active ✓" : "No admin token"; }
+  const box = $("#linkedList"); if(!box) return;
+  if(!linkedState.accounts.length){
+    box.innerHTML = `<div class="empty"><b>No linked machines yet</b>Add the other machine's JobPilot address + the admin token generated on it (its Settings → Linked machines card, top half).</div>`;
+    return;
+  }
+  box.innerHTML = linkedState.accounts.map(a=>linkedCardHtml(a)).join("");
+}
+function linkedCardHtml(a){
+  const c = a.cached || {}; const s = c.summary || {}; const cnt = s.counts || {};
+  const ag = s.agent || {}; const rd = s.readiness || {}; const tun = rd.tunnel || {};
+  const issues = s.issues || [];
+  const pill = c.ok ? '<span class="pill green">Online ✓</span>' : (c.at ? '<span class="pill amber">Offline / error</span>' : '<span class="pill grey">Not checked yet</span>');
+  let body = "";
+  if(c.ok && s.kind){
+    const emailLine = rd.email_configured ? "Email ✓ configured" : ("Email ✗ missing: " + ((rd.email_missing||[]).join(", ") || "SMTP settings"));
+    const aiLine = rd.ai_configured ? ("AI ✓ " + Object.entries(rd.ai_agents||{}).map(([k,v])=>k+": "+v).join("; ")) : "AI ✗ local rules only";
+    const profs = (s.profiles||[]).map(p=>esc(p.label||p.full_name||p.id)+(p.active?" (active)":"")).join(", ");
+    body = `
+      <div class="hint" style="font-size:13px;line-height:1.55">
+        <b style="color:var(--text)">${cnt.jobs_live ?? "—"} live jobs</b> · ${cnt.strong_matches ?? "—"} strong matches · ${cnt.apps_submitted ?? "—"} sent / ${cnt.apps_total ?? "—"} prepared · ${cnt.awaiting_approval ?? "—"} awaiting · ${cnt.responses ?? "—"} responses · ${cnt.interviews ?? "—"} interviews · ${cnt.offers ?? "—"} offers<br>
+        Agent: <b style="color:var(--text)">${ag.enabled ? (ag.scanning ? "SCANNING now" : "running, idle") : "PAUSED"}</b> · last scan ${esc(fmtAt(ag.last_scan_at)||"never")} · version ${esc(s.app_version||"?")}<br>
+        ${esc((ag.last_result||"").slice(0,260))}<br>
+        Readiness: ${emailLine} · ${aiLine} · Tunnel: ${tun.running ? ("running ("+esc(tun.public_url||tun.mode||"")+")") : "OFF"} · IMAP ${rd.imap_configured?"✓":"✗"} · Gmail ${rd.gmail_connected?"✓":"✗"}<br>
+        Profile: ${esc((s.profile||{}).full_name||"")} · targets: ${esc((s.profile||{}).target_titles||"—")} · profiles on that machine: ${profs||"—"}
+      </div>
+      ${issues.length ? `<div class="mt"><b>Needs fixing there:</b>${issues.map(i=>`<div class="checkitem"><span style="color:var(--amber)">!</span><span><b>${esc(i.title||"")}</b> <span class="muted">${esc(i.detail||"")}</span></span></div>`).join("")}</div>` : ""}
+      ${(s.recent_activity||[]).length ? `<div class="mt"><b>Recent activity there:</b>${s.recent_activity.slice(0,5).map(x=>`<div class="hint">· ${esc(fmtAt(x.created_at)||"")} <b>${esc(x.title||"")}</b> ${esc((x.detail||"").slice(0,140))}</div>`).join("")}</div>` : ""}
+      <div class="mt" style="display:flex;gap:7px;flex-wrap:wrap;align-items:center">
+        <button class="btn ghost sm" type="button" onclick="linkedAction('${esc(a.id)}','scan')">▶ Start scan now</button>
+        <button class="btn ghost sm" type="button" onclick="linkedAction('${esc(a.id)}','rescore')">↻ Rescore jobs</button>
+        <button class="btn ghost sm" type="button" onclick="linkedAction('${esc(a.id)}','${ag.enabled?"agent-pause":"agent-start"}')">${ag.enabled?"⏸ Pause agent":"▶ Start agent"}</button>
+        <button class="btn ghost sm" type="button" onclick="linkedAction('${esc(a.id)}','${tun.running?"tunnel-stop":"tunnel-start"}')">${tun.running?"Stop tunnel":"Start tunnel"}</button>
+        <button class="btn ghost sm" type="button" onclick="linkedAction('${esc(a.id)}','check-update')">Check for update</button>
+      </div>
+      <div class="mt" style="display:flex;gap:7px;flex-wrap:wrap;align-items:center">
+        <input class="inp" id="linkUpg-${esc(a.id)}" style="flex:1;min-width:260px" placeholder="Optional: Setup.exe URL to ship (e.g. GitHub Release) — blank = use that machine's update source">
+        <button class="btn sm" type="button" onclick="linkedShipUpgrade('${esc(a.id)}')">⬆ Ship upgrade &amp; install remotely</button>
+      </div>
+      <p class="hint mt">Remote actions run with that machine's admin token — no physical visit needed. An install closes that app, installs silently (data kept) and reopens it upgraded; it will show Offline until it is back (a minute or two).</p>`;
+  } else if(c.at){
+    body = `<p class="hint">Last check ${esc(fmtAt(c.at)||"")} — <span style="color:var(--amber)">${esc(c.error||"unreachable")}</span></p>`;
+  }
+  return `<div class="card" style="border-color:#2b4a7d">
+    <div class="row-between"><div><b>${esc(a.name||a.url)}</b> <span class="muted">${esc(a.url)}</span></div>
+    <span style="display:flex;gap:6px;align-items:center">${pill}
+      <button class="btn ghost sm" type="button" onclick="linkedAction('${esc(a.id)}','refresh')">↻ Refresh</button>
+      <button class="btn danger sm" type="button" onclick="removeLinked('${esc(a.id)}','${esc(a.name||"").replace(/'/g,"")}')">Remove</button></span></div>
+    <div class="mt">${body}</div></div>`;
+}
+async function linkedAction(id, action){
+  const msg = $("#linkMsg"); if(msg) msg.textContent = "Working on that machine…";
+  try{
+    if(action === "refresh"){
+      const r = await api("/api/linked/"+id+"/refresh",{method:"POST",body:"{}"});
+      linkedState.accounts = r.accounts; renderLinked(); if(msg) msg.textContent = "";
+      return;
+    }
+    const r = await api("/api/linked/"+id+"/"+action,{method:"POST",body:"{}"});
+    linkedState.accounts = r.accounts; renderLinked();
+    toast("Remote action done on linked machine: " + action);
+  }catch(e){ toast(e.message, true); if(msg) msg.textContent = e.message; }
+  loadLinked();
+}
+async function linkedShipUpgrade(id){
+  const inp = document.getElementById("linkUpg-"+id);
+  const url = inp ? inp.value.trim() : "";
+  if(!confirm("Ship an upgrade to that machine now? It will download + silently install (its data is kept), close, and reopen upgraded. The linked machine shows as offline until it returns.")) return;
+  try{
+    const r = await api("/api/linked/"+id+"/install-update",{method:"POST",body:JSON.stringify(url?{installer_url:url}:{})});
+    linkedState.accounts = r.accounts; renderLinked();
+    toast("Upgrade shipped — that machine is installing now and will reopen upgraded.");
+  }catch(e){ toast(e.message, true); loadLinked(); }
+}
+async function removeLinked(id, name){
+  if(!confirm("Remove linked machine "+name+"? Its admin token is deleted from this machine (generate a new one there later to re-link).")) return;
+  try{ const r = await api("/api/linked/"+id,{method:"DELETE"}); linkedState.accounts = r.accounts; renderLinked(); }
+  catch(e){ toast(e.message, true); }
+}
+async function addLinked(){
+  const body = {name: (($("#linkName")||{}).value||"").trim(), url: (($("#linkUrl")||{}).value||"").trim(), token: (($("#linkToken")||{}).value||"").trim()};
+  const msg = $("#linkMsg");
+  if(!body.url || !body.token){ toast("Enter the linked machine's address AND the admin token generated on it.", true); return; }
+  if(msg) msg.textContent = "Adding + testing…";
+  try{
+    const r = await api("/api/linked",{method:"POST",body:JSON.stringify(body)});
+    linkedState.accounts = r.accounts; renderLinked();
+    const tk = $("#linkToken"); if(tk) tk.value = "";
+    const added = r.added || {};
+    toast(added.cached && added.cached.ok ? "Linked machine is ONLINE — diagnostics loaded below." :
+      "Machine saved but not reachable right now (" + (((added.cached||{}).error)||"offline") + ") — Refresh later or check its tunnel/address.");
+    if(msg) msg.textContent = "";
+  }catch(e){ toast(e.message, true); if(msg) msg.textContent = e.message; }
+}
+async function genAdminToken(){
+  if(!confirm("Generate a NEW admin token for this machine? Any previous token stops working immediately — machines linked with the old token must be re-added with the new one.")) return;
+  try{
+    const r = await api("/api/linked/admin-token",{method:"POST",body:JSON.stringify({action:"generate"})});
+    const out = $("#linkAdminTokenOut");
+    if(out){ out.style.display = ""; out.value = r.token || ""; out.focus(); out.select(); }
+    linkedState.admin_token_set = true; renderLinked();
+    toast("New admin token generated — shown once below. Copy it NOW and send it privately to the linked machine's admin.");
+  }catch(e){ toast(e.message, true); }
+}
+async function revokeAdminToken(){
+  if(!confirm("Revoke this machine's admin token? Linked admins lose remote access to this machine immediately.")) return;
+  try{
+    await api("/api/linked/admin-token",{method:"POST",body:JSON.stringify({action:"revoke"})});
+    const out = $("#linkAdminTokenOut"); if(out){ out.style.display = "none"; out.value = ""; }
+    linkedState.admin_token_set = false; renderLinked();
+    toast("Admin token revoked.");
+  }catch(e){ toast(e.message, true); }
 }
 
 /* ---- notifications panel ---- */
@@ -1612,16 +1906,28 @@ function syncTemplateDeleteButtons(){
   });
 }
 async function createCustomTemplateFromCv(selectId, targetsEl, skillsEl, industriesEl){
-  toast("Analyzing your CV with your configured AI models…");
+  const statusEl = document.getElementById(selectId === "wTemplate" ? "wTemplateStatus" : "pTemplateStatus");
+  const btn = document.getElementById(selectId === "wTemplate" ? "wTemplateCustom" : "pTemplateCustom");
+  const btnOld = btn ? btn.innerHTML : "";
+  if(btn){ btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Analysing CV…'; }
+  const stop = busyStatus(statusEl, "✦ Tailoring a custom template from your CV",
+    "1) Load your newest CV's extracted text → 2) built-in parser suggests profile facts → 3) your configured AI models (best available, with fallthrough) draft an extensive profession template → 4) save + apply it here. AI drafting can take 30–90 seconds — the elapsed timer below shows it is genuinely working.");
   try{
     const r = await api("/api/profession-templates/from-cv",{method:"POST",body:"{}"});
+    stop();
     professionTemplates = [];
     await loadProfessionTemplates();
     const sel = document.getElementById(selectId); if(sel) sel.value = r.id;
     syncTemplateDeleteButtons();
     await applyProfessionTemplate(r.id, targetsEl, skillsEl, industriesEl);
+    doneStatus(statusEl, `✓ <b>Custom template created &amp; applied:</b> ${esc(r.label||"Custom template")} (${esc(r.source||"AI")}) — ${(r.target_titles||[]).length} target title(s) filled in below. Edit them freely, then save your profile.`, true);
     toast("Custom template created from your CV ("+(r.source||"AI")+") — edit the titles freely");
-  }catch(e){ toast(e.message,true); }
+  }catch(e){
+    stop();
+    doneStatus(statusEl, `✗ <b>Template creation failed:</b> ${esc(e.message)} — upload a text-based CV in Career Vault first, or pick a standard template instead.`, false);
+    toast(e.message,true);
+  }
+  if(btn){ btn.disabled = false; btn.innerHTML = btnOld; }
 }
 async function deleteCustomTemplate(selectId){
   const sel = document.getElementById(selectId); const id = sel && sel.value;
@@ -1739,13 +2045,21 @@ async function quitApp(){
     </div></div>`;
 }
 async function reparseDoc(id){
+  const statusEl = $("#profileCvStatus");
+  const stop = busyStatus(statusEl, "Re-parsing document…",
+    "Extracting its text again (OCR when installed), then the Document Agent (AI when connected) re-reads it — the review box below updates when done.");
+  go("profile");
   try{
     const r = await api(`/api/documents/${id}/reparse`,{method:"POST",body:"{}"});
+    stop();
     pendingSuggestion = r.suggested_profile;
-    toast(r.ai_used ? "AI re-parsed the document — review the enhanced details below."
-                    : "Built-in parser re-analyzed the document — review below (connect an AI model in Settings to enhance).");
-    go("profile");
-  }catch(e){ toast(e.message,true); }
+    doneStatus(statusEl, `✓ <b>Re-parse finished</b> (${r.ai_used ? "AI Document Agent" : "built-in parser"}) — review the ${Object.keys(r.suggested_profile||{}).length} suggested field(s) below, tick what to keep, then Apply.`, true);
+    loadProfile();
+  }catch(e){
+    stop();
+    doneStatus(statusEl, `✗ <b>Re-parse failed:</b> ${esc(e.message)}`, false);
+    toast(e.message,true);
+  }
 }
 async function reparseLatest(){
   try{
@@ -1758,11 +2072,18 @@ async function reparseLatest(){
 async function wizardUploadCV(file){
   if(!file) return;
   const note = $("#wCvNote");
+  const statusEl = $("#wCvStatus");
+  const wbtn = $("#wCvBtn"); const wold = wbtn ? wbtn.innerHTML : "";
+  if(wbtn){ wbtn.disabled = true; wbtn.innerHTML = '<span class="spin"></span> Reading CV…'; }
+  const stop = busyStatus(statusEl, `Uploading & parsing CV: ${file.name}`,
+    "Extracting text → Document Agent (AI model from step 2 when connected, else built-in parser) → filled fields appear in the profile step.");
   try{
     const bytes = new Uint8Array(await file.arrayBuffer());
     let bin = ""; const CH = 0x8000;
     for(let i=0;i<bytes.length;i+=CH) bin += String.fromCharCode(...bytes.subarray(i,i+CH));
     const r = await api("/api/documents",{method:"POST",body:JSON.stringify({filename:file.name, mime:file.type, content_b64:btoa(bin)})});
+    stop();
+    doneStatus(statusEl, `✓ <b>CV uploaded &amp; saved to Career Vault</b> — ${esc(file.name)} · ${esc(r.extraction_status||"text extracted")} · ${r.ai_used ? "AI Document Agent parsed it" : "built-in parser parsed it"}.`, true);
     const s = r.suggested_profile || {};
     const map = {full_name:"#wName", email:"#wEmail", location:"#wLocation", skills:"#wSkills", summary:"#wSummary",
                  education:"#wEducation", experience:"#wExperience"};
@@ -1774,7 +2095,12 @@ async function wizardUploadCV(file){
       ? `Filled from your CV (${r.ai_used?"AI Document Agent":"built-in parser — connect a model in step 2 or Settings, then re-parse from the Vault to enhance"}): ${filled.join(", ")}. Saved straight to your Career Vault either way.`
       : "No details could be extracted from that file — fill the profile step manually. It is saved in your Career Vault.";
     toast(filled.length ? "CV read & saved to Vault — review the filled fields in the profile step." : "CV saved to Vault, but no text details extracted.", !filled.length);
-  }catch(e){ if(note) note.textContent = e.message; }
+  }catch(e){
+    stop();
+    doneStatus(statusEl, `✗ <b>Upload failed:</b> ${esc(e.message)} — nothing was saved; try a text-based PDF/DOCX/TXT under 16 MB.`, false);
+    if(note) note.textContent = e.message;
+  }
+  if(wbtn){ wbtn.disabled = false; wbtn.innerHTML = wold; }
 }
 
 /* ---------------- Modals ---------------- */
@@ -1790,10 +2116,20 @@ async function init(){
   if(acct && acct.locked_now){
     const ls = $("#lockScreen"); if(ls) ls.style.display = "grid";
     if(acct.name) $("#lockSub").textContent = `Signed in as ${acct.name} — enter your password.`;
+    const lps = $("#lockProfile");
+    if(lps && (acct.profiles||[]).length > 1){
+      $("#lockProfileWrap").style.display = "";
+      lps.innerHTML = acct.profiles.map(p=>`<option value="${esc(p.id)}" ${p.active?"selected":""}>${esc(p.label)}${p.active?" ● active":""}</option>`).join("");
+    }
     $("#lockForm").addEventListener("submit", async e=>{
       e.preventDefault();
       try{
         await api("/api/unlock",{method:"POST",body:JSON.stringify({password: $("#lockPass").value})});
+        const chosen = lps ? lps.value : "";
+        if(chosen && chosen !== acct.active_profile_id){
+          try{ await api("/api/profiles/"+chosen+"/switch",{method:"POST",body:JSON.stringify({rescore:true})}); }
+          catch(swErr){ $("#lockErr").textContent = "Signed in, but profile switch failed: " + swErr.message + " (use the sidebar switcher after sign-in)"; return; }
+        }
         /* Reload into the CURRENT server build: a tab opened before an upgrade
            would otherwise keep running its stale in-memory JS (no new
            buttons/banner) even after signing back in. The session cookie
@@ -1822,6 +2158,13 @@ async function bootApp(){
   wireCloudButtons();
   refreshCloudStatus();
   const ait = $("#aiTestBtn"); if(ait) ait.onclick = testAI;
+  loadProfiles().catch(()=>{});
+  const psel = $("#profileSelect"); if(psel) psel.onchange = ()=>switchProfile(psel.value);
+  const apb = $("#addProfileBtn"); if(apb) apb.onclick = createProfile;
+  const lab = $("#linkAddBtn"); if(lab) lab.onclick = addLinked;
+  const lrb = $("#linkRefreshAllBtn"); if(lrb) lrb.onclick = async ()=>{ try{ const r = await api("/api/linked/refresh-all",{method:"POST",body:"{}"}); linkedState.accounts = r.accounts; renderLinked(); toast("All linked machines refreshed."); }catch(e){ toast(e.message,true); } };
+  const lag = $("#linkAdminGenBtn"); if(lag) lag.onclick = genAdminToken;
+  const lar = $("#linkAdminRevokeBtn"); if(lar) lar.onclick = revokeAdminToken;
   const ucb = $("#updateCurrent");
   const gcb = $("#gmailConnectBtn"); if(gcb) gcb.onclick = gmailConnect;
   const upb = $("#updateCheckBtn"); if(upb) upb.onclick = checkUpdates;
@@ -1851,7 +2194,7 @@ async function bootApp(){
   ["dragleave","drop"].forEach(ev=>dz.addEventListener(ev,e=>{e.preventDefault();dz.classList.remove("over");}));
   dz.addEventListener("drop", e=>queuePendingFiles([...e.dataTransfer.files]));
   const pAdd = $("#pendingAddBtn"); if(pAdd) pAdd.onclick = addPendingToVault;
-  const pCancel = $("#pendingCancelBtn"); if(pCancel) pCancel.onclick = ()=>{ pendingUploads = []; renderPendingUploads(); };
+  const pCancel = $("#pendingCancelBtn"); if(pCancel) pCancel.onclick = ()=>{ pendingUploads = []; renderPendingUploads(); const ps=$("#pendingStatus"); if(ps){ ps.style.display="none"; ps.innerHTML=""; } };
   $("#vaultFilter").onchange = loadVault;
 
   $("#profileForm").addEventListener("submit", async e=>{

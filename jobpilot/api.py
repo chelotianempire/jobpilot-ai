@@ -9,7 +9,7 @@ from . import account as account_mod
 from . import blockers as blockers_mod
 from . import cloudflare as cf_mod
 from . import cloudsync as cloudsync_mod
-from . import db, documents as docs_mod, formfill, llm, mailer, notify, places, professions as professions_mod, updater
+from . import db, documents as docs_mod, formfill, linked as linked_mod, llm, mailer, notify, places, professions as professions_mod, updater
 
 _SESSIONS = set()
 def _session_token(headers):
@@ -105,6 +105,12 @@ def _pub_settings(s):
     out.pop("ocr_space_key", None)
     out["github_token_set"] = bool(s.get("github_token"))
     out.pop("github_token", None)
+    # Linked machines: never expose remote inspector tokens or this machine's
+    # admin-token hash/cache through the settings API — public shape only.
+    _linked_pub = linked_mod.public_from_raw(s.get("linked_accounts"))
+    out.pop("linked_accounts", None); out.pop("linked_cache", None); out.pop("admin_token_hash", None)
+    out["linked_accounts"] = _linked_pub
+    out["admin_token_set"] = bool(s.get("admin_token_hash"))
     return out
 
 def agent_status():
@@ -215,7 +221,7 @@ def dashboard():
         "interviews": n("SELECT COUNT(*) FROM applications WHERE status='Interview'"),
         "offers": n("SELECT COUNT(*) FROM applications WHERE status='Offer received'"),
         "followups_due": n("SELECT COUNT(*) FROM applications WHERE status='Follow-up due'"),
-        "documents": n("SELECT COUNT(*) FROM documents"),
+        "documents": n(f"SELECT COUNT(*) FROM documents WHERE {db.doc_scope()[0]}", db.doc_scope()[1]),
         "profile": db.get_profile(),
         "settings": _pub_settings(db.get_settings()),
         "activity": db.rows("SELECT * FROM activity ORDER BY created_at DESC LIMIT 12"),
@@ -248,6 +254,149 @@ def analytics():
         "by_method": db.rows("SELECT method, COUNT(*) c FROM applications GROUP BY method"),
         "conversion": round(100 * submitted / max(1, n("SELECT COUNT(*) FROM applications")), 1),
     }
+
+def _admin_summary():
+    """READ-ONLY diagnostic summary for a linked-machine admin inspector
+    (GET /api/admin/summary, inspector-token or signed-in session only).
+    Built to answer 'how is that machine performing and what do I fix?':
+    agent/scan health, performance counts, blockers, readiness WITHOUT any
+    secret values, and recent activity. No profile internals beyond identity
+    + targets, no settings values beyond configured/missing names."""
+    s = db.get_settings(); prof = db.get_profile(); dash = dashboard(); ana = analytics()
+    st = agent_status()
+    try: cf = cf_mod.status()
+    except Exception: cf = {}
+    try: bl = blockers_mod.compute(s, prof)
+    except Exception: bl = []
+    last_run = st.get("last_run") or {}
+    issues = []
+    for b in bl:
+        issues.append({"severity": b.get("severity", ""), "title": b.get("title", ""),
+                       "detail": (b.get("detail") or "")[:300]})
+    if not st.get("enabled"):
+        issues.append({"severity": "warning", "title": "Background agent is paused",
+                       "detail": "This machine's agent will not scan/apply until started (Overview → Start agent)."})
+    if (s.get("cloud_url") or "") and cf and not cf.get("running"):
+        issues.append({"severity": "warning", "title": "Cloudflare Tunnel is not running",
+                       "detail": f"Named URL {s.get('cloud_url')} is configured but the tunnel connector is off — this admin link only works while the machine and tunnel stay on."})
+    if dash.get("jobs_live", 0) == 0 and st.get("enabled"):
+        issues.append({"severity": "info", "title": "0 live jobs right now",
+                       "detail": "Latest scan found nothing currently available (see last scan detail/activity) — check source errors and target titles."})
+    _frag, _fargs = db.doc_scope()
+    docs_by_cat = db.rows(f"SELECT category, COUNT(*) c FROM documents WHERE {_frag} GROUP BY category ORDER BY c DESC", _fargs)
+    return {
+        "kind": "jobpilot-admin-summary", "generated_at": db.now_iso(),
+        "app_version": updater.current_version(),
+        "account": {"name": (account_mod.public() or {}).get("name", ""),
+                    "setup_complete": bool((account_mod.public() or {}).get("setup_complete")),
+                    "has_password": bool((account_mod.public() or {}).get("has_password"))},
+        "profile": {"full_name": prof.get("full_name") or "", "target_titles": prof.get("target_titles") or "",
+                    "home_country": prof.get("home_country") or "", "apply_scope": prof.get("apply_scope") or "all",
+                    "automation_mode": prof.get("automation_mode") or s.get("automation_mode") or "",
+                    "match_threshold": prof.get("match_threshold", s.get("match_threshold", "")),
+                    "has_skills": bool(str(prof.get("skills") or "").strip()),
+                    "has_cv": db.has_cv_document()},
+        "profiles": db.list_profiles(),
+        "agent": {"enabled": bool(st.get("enabled")), "scanning": bool(st.get("scanning")),
+                  "last_scan_at": st.get("last_scan_at") or "", "last_result": (st.get("last_result") or "")[:600],
+                  "next_scan_at": st.get("next_scan_at") or "",
+                  "last_run": {"started_at": last_run.get("started_at", ""), "status": last_run.get("status", ""),
+                               "detail": (last_run.get("detail") or "")[:600],
+                               "jobs_found": last_run.get("jobs_found", 0), "jobs_new": last_run.get("jobs_new", 0)}},
+        "counts": {k: dash.get(k, 0) for k in ("jobs_live", "matches_live", "strong_matches", "good_matches",
+                                               "jobs_today", "apps_total", "apps_submitted", "awaiting_approval",
+                                               "handoffs_pending", "responses", "interviews", "offers",
+                                               "followups_due", "documents")},
+        "analytics": {"prepared": ana.get("prepared", 0), "submitted": ana.get("submitted", 0),
+                      "conversion_pct": ana.get("conversion", 0),
+                      "by_status": ana.get("by_status", []), "by_source_top": (ana.get("by_source") or [])[:6]},
+        "readiness": {"email_configured": mailer.smtp_ready(s), "email_missing": mailer.smtp_missing(s),
+                      "imap_configured": bool(s.get("imap_host") and s.get("imap_user") and s.get("imap_pass")),
+                      "gmail_connected": bool(s.get("gmail_refresh_token") and s.get("gmail_client_id")),
+                      "ai_configured": llm.configured(s),
+                      "ai_agents": {a: v.get("model", "") for a, v in (_pub_settings(s).get("ai_agents") or {}).items() if v.get("configured")},
+                      "tunnel": {"running": bool(cf.get("running")), "mode": cf.get("mode") or "none",
+                                 "public_url": cf.get("public_url") or s.get("cloud_url") or "",
+                                 "logged_in": bool(cf.get("logged_in"))},
+                      "cloud_schedule_state": dash.get("cloud_schedule_state") or "",
+                      "server_mode": account_mod.server_exposed()},
+        "blockers": issues,
+        "documents_by_category": docs_by_cat,
+        "recent_activity": [{"kind": a.get("kind", ""), "title": a.get("title", ""),
+                             "detail": (a.get("detail") or "")[:300], "created_at": a.get("created_at", "")}
+                            for a in db.rows("SELECT kind,title,detail,created_at FROM activity ORDER BY created_at DESC LIMIT 20")],
+        "issues": issues,
+    }
+
+def _rescore_background():
+    """Rescore all jobs against the ACTIVE profile, serialized with scans:
+    takes the agent's scan lock (only ONE profile run at a time — a scan or a
+    rescore for the outgoing profile can never overlap the new profile's run)
+    and marks scanning=True while it runs. Returns True when started."""
+    if not AGENT._scan_lock.acquire(blocking=False):
+        return False
+    def _run():
+        AGENT.scanning = True
+        try:
+            AGENT.rescore_all()
+        except Exception:
+            pass
+        finally:
+            AGENT.scanning = False
+            try: AGENT._scan_lock.release()
+            except Exception: pass
+    threading.Thread(target=_run, daemon=True, name="jobpilot-profile-rescore").start()
+    return True
+
+def _admin_install_update(body, server):
+    """Ship an upgrade to THIS machine (admin action): use the installer_url
+    given by the admin when present, else this machine's configured update
+    source (local installer / manifest). Silent install + self-shutdown."""
+    if not updater.installer_supported():
+        return False, updater.SERVER_UPDATE_HINT, {}
+    url = str((body or {}).get("installer_url") or "").strip()
+    version = str((body or {}).get("version") or "").strip()
+    res = {}
+    try:
+        if url:
+            installer = updater.download_installer(url, version or "remote")
+            latest = version or updater._version_from_name(installer) or "remote"
+        else:
+            res = updater.check(db.get_settings())
+            if res.get("git_update") and updater.source_checkout_root():
+                if res.get("git_dirty"):
+                    return False, "source checkout has uncommitted changes — commit/stash there first", res
+                ok, detail = updater.apply_git_update()
+                if not ok: return False, detail, res
+                def _restart_src():
+                    time.sleep(4)
+                    try: server.shutdown()
+                    except Exception: pass
+                    time.sleep(2)
+                    updater.spawn_source_restart()
+                threading.Thread(target=_restart_src, daemon=True, name="jobpilot-admin-update-restart").start()
+                return True, detail, {"version": res.get("latest", "")}
+            if not res.get("update_available"):
+                return False, (res.get("error") or f"Already on the latest version (v{res.get('current','')}) — nothing shipped."), res
+            installer = res.get("local_installer") or ""
+            if not installer:
+                if not res.get("installer_url"):
+                    return False, "update found but no installer URL is available — pass installer_url (e.g. a GitHub Release Setup.exe) or set a manifest URL on that machine", res
+                installer = updater.download_installer(res["installer_url"], res["latest"])
+            latest = res.get("latest", "")
+    except Exception as e:
+        return False, f"update download failed: {type(e).__name__}: {e}"[:400], res
+    started, detail = updater.launch_installer(installer, silent=True)
+    if not started: return False, detail, res
+    db.log_activity("update", f"Admin remote upgrade to v{latest}", detail)
+    def _shutdown():
+        time.sleep(4)
+        try: AGENT.request_stop()
+        except Exception: pass
+        try: server.shutdown()
+        except Exception: pass
+    threading.Thread(target=_shutdown, daemon=True, name="jobpilot-admin-update-shutdown").start()
+    return True, detail, {"version": latest, "installer": installer}
 
 def _jobs_query(q):
     """Shared jobs-list filter (GET /api/jobs and discard-filtered): q is a
@@ -334,10 +483,20 @@ class Handler(BaseHTTPRequestHandler):
         if not account_mod.locked(): return True
         return _session_token(self.headers) in _SESSIONS
 
+    def _linked_admin_ok(self):
+        """True when a valid linked-machine inspector token is presented
+        (read-only admin summary access for another machine's admin)."""
+        try:
+            return linked_mod.verify_admin_token(self.headers.get(linked_mod.TOKEN_HEADER) or "")
+        except Exception:
+            return False
+
     def _gate(self, path, method="GET"):
         """True if the request may proceed (local sign-in lock)."""
         if self._authed(): return True
         if path in ("/", "/app.css", "/app.js", "/jobpilot-avatar.png", "/api/health", "/api/unlock", "/api/gmail/callback"): return True
+        if method == "GET" and path == "/api/admin/summary" and self._linked_admin_ok(): return True
+        if method == "POST" and path == "/api/admin/action" and self._linked_admin_ok(): return True
         return method == "GET" and path == "/api/account"
 
     def _ok_session(self, obj):
@@ -425,6 +584,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/account":
             out = account_mod.public()
             out["locked_now"] = account_mod.locked() and not self._authed()
+            try:
+                out["profiles"] = [{"id": p["id"], "label": p["label"], "active": bool(p["active"])}
+                                   for p in db.list_profiles()]
+                out["active_profile_id"] = db.active_profile_id()
+            except Exception:
+                out["profiles"] = []; out["active_profile_id"] = "main"
             return self._ok(out)
         if path == "/api/account/avatar":
             f = account_mod.avatar_file()
@@ -434,6 +599,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/dashboard": return self._ok(dashboard())
         if path == "/api/analytics": return self._ok(analytics())
         if path == "/api/profile": return self._ok(db.get_profile())
+        if path == "/api/admin/summary": return self._ok(_admin_summary())
+        if path == "/api/profiles":
+            return self._ok({"profiles": db.list_profiles(), "active_id": db.active_profile_id()})
+        if path == "/api/linked":
+            return self._ok({"accounts": linked_mod.list_accounts(),
+                             "admin_token_set": linked_mod.has_admin_token()})
         if path == "/api/profession-templates":
             try: _custom = json.loads(db.get_settings().get("custom_profession_templates") or "[]")
             except Exception: _custom = []
@@ -510,8 +681,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/updates/check":
             return self._ok(updater.check(db.get_settings()))
         if path == "/api/documents":
-            return self._ok(db.rows("""SELECT id,filename,category,mime,size,extraction_status,verified,issuer,
-                issue_date,expiry_date,created_at,substr(extracted_text,1,240) AS excerpt FROM documents ORDER BY created_at DESC"""))
+            _frag, _fargs = db.doc_scope()
+            return self._ok(db.rows(f"""SELECT id,filename,category,mime,size,extraction_status,verified,issuer,
+                issue_date,expiry_date,created_at,substr(extracted_text,1,240) AS excerpt FROM documents WHERE {_frag} ORDER BY created_at DESC""", _fargs))
         if path == "/api/jobs":
             _sql, _args = _jobs_query(q)
             return self._ok(db.rows(_sql, _args))
@@ -525,7 +697,7 @@ class Handler(BaseHTTPRequestHandler):
         m = re.match(r"^/api/documents/([\w-]+)$", path)
         if m:
             d = db.row("SELECT * FROM documents WHERE id=?", (m.group(1),))
-            return self._ok(d) if d else self._err("not found", 404)
+            return self._ok(d) if (d and db.document_visible(d)) else self._err("not found", 404)
         if path == "/api/applications":
             status = q.get("status", [""])[0]
             sql = """SELECT a.*, j.title, j.company, j.url AS job_url, j.source, m.score
@@ -556,7 +728,9 @@ class Handler(BaseHTTPRequestHandler):
                                  + ", ".join(mailer.smtp_missing(db.get_settings())) + ")", 400)
             att = []
             for fn in json.loads(a.get("attachments") or "[]"):
-                d = db.row("SELECT id, filename, storage_path FROM documents WHERE filename=? ORDER BY created_at DESC LIMIT 1", (fn,))
+                _frag, _fargs = db.doc_scope()
+                d = db.row(f"SELECT id, filename, storage_path FROM documents WHERE filename=? AND {_frag} ORDER BY created_at DESC LIMIT 1", [fn] + _fargs) \
+                    or db.row("SELECT id, filename, storage_path FROM documents WHERE filename=? ORDER BY created_at DESC LIMIT 1", (fn,))
                 p = db.resolve_document_path(d) if d else None
                 if p: att.append((fn, p.read_bytes()))
             data = mailer.eml_bytes(db.get_settings(), db.get_profile(), a, att)
@@ -599,6 +773,125 @@ class Handler(BaseHTTPRequestHandler):
             p = db.update_profile(body or {})
             db.log_activity("profile", "Profile saved", "Career profile updated")
             return self._ok(p)
+        # -- person profiles: several profiles, one account login -------------
+        if path == "/api/profiles":
+            try:
+                prof = db.create_profile((body or {}).get("label", ""), body or {})
+            except Exception as e:
+                return self._err(str(e)[:300])
+            _lbl = prof.get("label") if prof else "profile"
+            db.log_activity("profile", f"Profile added: {_lbl}", "New person profile added under this account (switch to it, then fill its fields + upload its CV).")
+            return self._ok({"profiles": db.list_profiles(), "active_id": db.active_profile_id(),
+                             "created": prof}, 201)
+        m = re.match(r"^/api/profiles/([\w-]+)/switch$", path)
+        if m:
+            # Only ONE profile run at a time: never switch mid-scan/rescore, and
+            # the incoming profile's rescore takes the agent scan lock.
+            if AGENT.scanning:
+                return self._err("a scan/rescore is running — wait for it to finish, then switch profile (only one profile runs at a time)", 409)
+            try:
+                prof = db.switch_profile(m.group(1))
+            except Exception as e:
+                return self._err(str(e)[:300], 404)
+            db.log_activity("profile", f"Active profile: {prof.get('label') if prof else m.group(1)}",
+                            "Profile switched under this account; jobs are being rescored against it (single active run).")
+            rescoring = False
+            if (body or {}).get("rescore") is not False:
+                rescoring = _rescore_background()
+            return self._ok({"profiles": db.list_profiles(), "active_id": db.active_profile_id(),
+                             "profile": db.get_profile(), "rescoring": rescoring})
+        m = re.match(r"^/api/profiles/([\w-]+)$", path)
+        if m and self.command == "POST":
+            try:
+                return self._ok(db.rename_profile(m.group(1), (body or {}).get("label", "")))
+            except Exception as e:
+                return self._err(str(e)[:300], 404)
+        # -- linked machines (admin inspection of other installs) -------------
+        if path == "/api/linked":
+            try:
+                entry = linked_mod.add_account((body or {}).get("name", ""), (body or {}).get("url", ""),
+                                               (body or {}).get("token", ""))
+                pub = linked_mod.refresh_account(entry["id"])
+            except Exception as e:
+                return self._err(str(e)[:400])
+            return self._ok({"accounts": linked_mod.list_accounts(), "added": pub}, 201)
+        if path == "/api/linked/refresh-all":
+            return self._ok({"accounts": linked_mod.refresh_all()})
+        if path == "/api/linked/admin-token":
+            action = str((body or {}).get("action") or "generate").strip().lower()
+            if action == "revoke":
+                linked_mod.revoke_admin_token()
+                db.log_activity("account", "Admin inspector token revoked", "Remote admin links to this machine no longer work until a new token is generated.")
+                return self._ok({"admin_token_set": False})
+            tok = linked_mod.generate_admin_token()
+            db.log_activity("account", "Admin inspector token generated", "A linked-machine admin can now inspect/fix this machine remotely with this token (shown once).")
+            return self._ok({"admin_token_set": True, "token": tok})
+        m = re.match(r"^/api/linked/([\w-]+)/refresh$", path)
+        if m:
+            try:
+                linked_mod.refresh_account(m.group(1))
+            except Exception as e:
+                return self._err(str(e)[:300], 404)
+            return self._ok({"accounts": linked_mod.list_accounts()})
+        m = re.match(r"^/api/linked/([\w-]+)/(scan|rescore|agent-start|agent-pause|tunnel-start|tunnel-stop|check-update|install-update)$", path)
+        if m:
+            entry = linked_mod.get_account(m.group(1))
+            if not entry: return self._err("linked account not found", 404)
+            extra = {}
+            if m.group(2) == "install-update":
+                _iu = str((body or {}).get("installer_url") or "").strip()
+                if _iu: extra = {"installer_url": _iu, "version": str((body or {}).get("version") or "")}
+            _amap = {"scan": "scan_now", "rescore": "rescore", "agent-start": "agent_start",
+                     "agent-pause": "agent_pause", "tunnel-start": "tunnel_start", "tunnel-stop": "tunnel_stop",
+                     "check-update": "check_update", "install-update": "install_update"}
+            try:
+                result = linked_mod.post_action(entry, _amap.get(m.group(2), m.group(2)), extra)
+            except Exception as e:
+                return self._err(str(e)[:500], 502)
+            linked_mod.refresh_account(entry["id"])
+            return self._ok({"accounts": linked_mod.list_accounts(), "result": result})
+        # -- remote admin actions on THIS machine (token or signed-in) ---------
+        if path == "/api/admin/action":
+            action = str((body or {}).get("action") or "").strip().lower()
+            who = "admin token (linked machine)" if self._linked_admin_ok() else "signed-in admin"
+            if action == "scan_now":
+                _blocked = ""
+                try: _blocked = cloudsync_mod.local_scan_block_reason()
+                except Exception: pass
+                if _blocked: return self._err(_blocked[:600], 409)
+                if AGENT.scanning: return self._err("a scan/rescore is already running on this machine", 409)
+                AGENT.scan_async("remote admin scan")
+                db.log_activity("agent", f"Remote admin action ({who}): scan started", "Scan triggered without physical access to this machine.")
+                return self._ok({"ok": True, "action": action, "detail": "scan started"})
+            if action == "rescore":
+                if AGENT.scanning: return self._err("a scan/rescore is already running on this machine", 409)
+                started = _rescore_background()
+                db.log_activity("agent", f"Remote admin action ({who}): rescore {'started' if started else 'busy'}", "Jobs rescored against the active profile.")
+                return self._ok({"ok": True, "action": action, "started": started})
+            if action == "agent_pause":
+                AGENT.set_enabled(False)
+                db.log_activity("agent", f"Remote admin action ({who}): agent paused", "")
+                return self._ok({"ok": True, "action": action})
+            if action == "agent_start":
+                try: AGENT.set_enabled(True)
+                except RuntimeError as e: return self._err(str(e)[:600], 409)
+                db.log_activity("agent", f"Remote admin action ({who}): agent started", "")
+                return self._ok({"ok": True, "action": action})
+            if action == "tunnel_start":
+                if cf_mod.server_managed(): return self._err(cf_mod.SERVER_TUNNEL_HINT, 409)
+                _s = db.get_settings()
+                if not (_s.get("cloud_tunnel_name") and _s.get("cloud_url")):
+                    return self._err("no named tunnel is configured on this machine (Settings → Cloud run → create + start it once)", 409)
+                return self._ok({"ok": True, "action": action, "tunnel": cf_mod.run_named()})
+            if action == "tunnel_stop":
+                return self._ok({"ok": True, "action": action, "tunnel": cf_mod.stop()})
+            if action == "check_update":
+                return self._ok({"ok": True, "action": action, "check": updater.check(db.get_settings())})
+            if action == "install_update":
+                ok, detail, extra = _admin_install_update(body or {}, self.server)
+                if not ok: return self._err(detail[:600], 409)
+                return self._ok({"ok": True, "action": action, "detail": detail, **extra})
+            return self._err(f"unknown admin action: {action or '(blank)'}", 400)
         if path == "/api/settings":
             # empty string clears a field when explicitly sent as "" — but only
             # for these clearable host/path/URL fields (the settings UI sends
@@ -673,7 +966,7 @@ class Handler(BaseHTTPRequestHandler):
         m = re.match(r"^/api/documents/([\w-]+)/reparse$", path)
         if m:
             doc = db.row("SELECT * FROM documents WHERE id=?", (m.group(1),))
-            if not doc: return self._err("document not found", 404)
+            if not doc or not db.document_visible(doc): return self._err("document not found (belongs to another profile — switch to it first)", 404)
             text = doc.get("extracted_text") or ""
             if not text.strip():
                 # Re-run extraction on the stored original (now OCR-capable).
@@ -808,8 +1101,7 @@ class Handler(BaseHTTPRequestHandler):
             job = db.row("SELECT * FROM jobs WHERE id=?", (h.get("job_id"),))
             if not job: return self._err("job not found", 404)
             app = db.row("SELECT * FROM applications WHERE id=?", (h.get("application_id"),)) if h.get("application_id") else None
-            cv_doc = db.row("SELECT id, filename, storage_path FROM documents WHERE category='CV / Resume' ORDER BY created_at DESC LIMIT 1") \
-                or db.row("SELECT id, filename, storage_path FROM documents ORDER BY created_at DESC LIMIT 1")
+            cv_doc = db.latest_cv_document()
             _cpath = db.resolve_document_path(cv_doc) if cv_doc else None
             cv_path = str(_cpath) if _cpath else None
             started, detail = formfill.start_assist(job, app or {}, db.get_profile(), cv_path, h["id"])
@@ -924,6 +1216,38 @@ class Handler(BaseHTTPRequestHandler):
             db.set_settings({"gmail_refresh_token": "", "gmail_oauth_state": ""})
             db.log_activity("email", "Gmail disconnected", "OAuth refresh token removed; app-password SMTP still applies if configured")
             return self._ok({"ok": True})
+        if path == "/api/ai/model-save":
+            # Per-model Save (Settings → AI agents row button): upsert THIS
+            # entry into the saved pool only — other rows' unsaved typing is
+            # untouched. A blank key keeps the saved key for the same
+            # id/(base_url, model) (preserve_pool_keys), and a pasted key
+            # propagates to same-host siblings like the global Save does.
+            settings = db.get_settings()
+            _raw = {"id": (body or {}).get("id", ""), "label": (body or {}).get("label", ""),
+                    "base_url": (body or {}).get("base_url", ""), "model": (body or {}).get("model", ""),
+                    "api_key": (body or {}).get("api_key", ""), "enabled": (body or {}).get("enabled", True)}
+            if not str(_raw["base_url"] or "").strip() or not str(_raw["model"] or "").strip():
+                return self._err("Base URL and Model are required to save a model")
+            _saved = llm.preserve_pool_keys([_raw], settings)
+            _entry = _saved[0] if _saved else _raw
+            _local = "localhost" in (_entry.get("base_url") or "") or "127.0.0.1" in (_entry.get("base_url") or "")
+            if _entry.get("enabled", True) and not _entry.get("api_key") and not _local:
+                return self._err("API key missing for this model — paste the key (or disable the row), then Save")
+            _pool = llm.get_pool(settings)
+            _idx = next((i for i, e in enumerate(_pool)
+                         if e.get("id") == _entry.get("id")
+                         or (e.get("base_url") == _entry.get("base_url") and e.get("model") == _entry.get("model"))), None)
+            if _idx is None:
+                _pool.append(_entry)
+            else:
+                _pool[_idx] = _entry
+            _pool = llm.preserve_pool_keys(_pool, settings)
+            db.set_settings({"ai_models_pool": json.dumps(_pool)})
+            db.log_activity("ai", f"AI model saved: {_entry.get('label') or _entry.get('model')}",
+                            f"{_entry.get('base_url')} · {_entry.get('model')} · {'enabled' if _entry.get('enabled', True) else 'disabled'}")
+            _pub = _pub_settings(db.get_settings())
+            return self._ok({"ok": True, "ai_models_pool": _pub.get("ai_models_pool", []),
+                             "ai_configured": _pub.get("ai_configured", False), "ai_model": _pub.get("ai_model", "")})
         if path == "/api/ai/test":
             settings = db.get_settings()
             _entry = None
@@ -951,12 +1275,10 @@ class Handler(BaseHTTPRequestHandler):
             _doc = None
             _did = (body or {}).get("document_id")
             if _did:
-                _doc = db.row("SELECT * FROM documents WHERE id=?", (_did,))
+                _cand = db.row("SELECT * FROM documents WHERE id=?", (_did,))
+                _doc = _cand if (_cand and db.document_visible(_cand)) else None
             if not _doc:
-                _doc = db.row("SELECT * FROM documents WHERE category='CV / Resume' "
-                              "AND LENGTH(extracted_text)>200 ORDER BY created_at DESC LIMIT 1") \
-                    or db.row("SELECT * FROM documents WHERE LENGTH(extracted_text)>200 "
-                              "ORDER BY created_at DESC LIMIT 1")
+                _doc = db.latest_cv_document(min_text=201)
             _text = (_doc or {}).get("extracted_text") or ""
             if not _text.strip():
                 return self._err("Upload a CV first (Career Vault or the wizard CV step), then create your custom template from it.")
@@ -1236,8 +1558,8 @@ class Handler(BaseHTTPRequestHandler):
         dest = db.VAULT_DIR / f"{did}_{re.sub(r'[^A-Za-z0-9._-]+','_',fname)[:80]}"
         dest.write_bytes(data)
         db.execute("""INSERT INTO documents(id,filename,category,mime,size,storage_path,extracted_text,
-          extraction_status,created_at) VALUES(?,?,?,?,?,?,?,?,?)""",
-          (did, fname, cat, body.get("mime",""), len(data), str(dest), text, status, db.now_iso()))
+          extraction_status,created_at,profile_ref) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+          (did, fname, cat, body.get("mime",""), len(data), str(dest), text, status, db.now_iso(), db.active_profile_id()))
         suggestion = docs_mod.suggest_profile_fields(text)
         ai_used = False
         settings = db.get_settings()
@@ -1256,7 +1578,7 @@ class Handler(BaseHTTPRequestHandler):
         m = re.match(r"^/api/documents/([\w-]+)$", path)
         if m:
             d = db.row("SELECT * FROM documents WHERE id=?", (m.group(1),))
-            if not d: return self._err("not found", 404)
+            if not d or not db.document_visible(d): return self._err("not found (belongs to another profile — switch to it first)", 404)
             patch = {k: body[k] for k in ("category","verified","issuer","issue_date","expiry_date") if k in (body or {})}
             if patch:
                 cols = ", ".join(f"{k}=?" for k in patch)
@@ -1266,9 +1588,23 @@ class Handler(BaseHTTPRequestHandler):
 
     # DELETE ---------------------------------------------------------------------
     def _delete(self, path):
+        m = re.match(r"^/api/profiles/([\w-]+)$", path)
+        if m:
+            try:
+                db.delete_profile(m.group(1))
+            except Exception as e:
+                return self._err(str(e)[:300], 409)
+            db.log_activity("profile", "Profile deleted", "Its documents were moved to the main profile (files kept).")
+            return self._ok({"profiles": db.list_profiles(), "active_id": db.active_profile_id()})
+        m = re.match(r"^/api/linked/([\w-]+)$", path)
+        if m:
+            linked_mod.remove_account(m.group(1))
+            return self._ok({"accounts": linked_mod.list_accounts()})
         m = re.match(r"^/api/documents/([\w-]+)$", path)
         if m:
             d = db.row("SELECT * FROM documents WHERE id=?", (m.group(1),))
+            if d and not db.document_visible(d):
+                return self._err("not found (belongs to another profile — switch to it first)", 404)
             if d:
                 try:
                     _dp = db.resolve_document_path(d)

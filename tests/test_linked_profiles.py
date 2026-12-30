@@ -1,0 +1,225 @@
+"""Linked machines (admin inspection/actions) + multi-profile checks.
+Run: python tests/test_linked_profiles.py
+Covers: person profiles under one login (create/switch/delete, per-profile
+CV/documents, snapshot restore), the one-profile-run-at-a-time guard, the
+admin inspector token (hash-only storage, gate access, redacted summary),
+and the linked-account registry (encrypted tokens, fetch cache, actions)."""
+import json, os, sys, tempfile, time
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from jobpilot import db
+tmp = Path(tempfile.mkdtemp())
+db.DATA_DIR = tmp; db.DB_PATH = tmp / "t.db"; db.VAULT_DIR = tmp / "vault"; db.GENERATED_DIR = tmp / "gen"
+db._conn = None
+db.connect()
+
+from jobpilot import account, linked
+import jobpilot.api as api
+from jobpilot.agent import AGENT
+
+_orig_host = os.environ.pop("JOBPILOT_HOST", None)
+
+def add_doc(name, cat, text, ref):
+    did = db.new_id()
+    db.execute("""INSERT INTO documents(id,filename,category,mime,size,storage_path,extracted_text,
+      extraction_status,created_at,profile_ref) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+      (did, name, cat, "text/plain", len(text), "", text, "extracted", db.now_iso(), ref))
+    return did
+
+try:
+    # --- main profile seeded from the singleton, active by default ----------
+    profs = db.list_profiles()
+    assert [p["id"] for p in profs] == ["main"] and profs[0]["active"] is True, profs
+    assert profs[0]["documents"] == 0
+    db.update_profile({"full_name": "Main Person", "email": "main@example.com",
+                       "skills": "Excel, Accounting", "target_titles": "Accountant"})
+    d_main = add_doc("main-cv.txt", "CV / Resume", "Main Person accountant CV unique-main-text", "main")
+    assert "unique-main-text" in db.get_cv_text()
+    assert db.list_profiles()[0]["documents"] == 1
+
+    # --- second person profile: own fields + own CV/documents ----------------
+    second = db.create_profile("Second Person", {"full_name": "Second Person", "email": "two@example.com",
+                                                  "skills": "Nursing, Triage", "target_titles": "Nurse"})
+    assert second and second["id"] != "main" and not second["active"], second
+    d_two = add_doc("second-cv.txt", "CV / Resume", "Second Person nursing CV unique-second-text", second["id"])
+    # inactive profile's CV must not leak into matching while main is active
+    assert "unique-second-text" not in db.get_cv_text()
+    assert db.document_visible(db.row("SELECT * FROM documents WHERE id=?", (d_main,))) is True
+    assert db.document_visible(db.row("SELECT * FROM documents WHERE id=?", (d_two,))) is False
+
+    # --- switch: fields + CV follow the active profile, main snapshot kept ---
+    db.switch_profile(second["id"])
+    assert db.active_profile_id() == second["id"]
+    assert db.get_profile()["full_name"] == "Second Person"
+    assert db.get_profile()["target_titles"] == "Nurse"
+    assert "unique-second-text" in db.get_cv_text() and "unique-main-text" not in db.get_cv_text()
+    assert db.has_cv_document() is True
+    act = {p["id"]: p for p in db.list_profiles()}
+    assert act[second["id"]]["active"] is True and act[second["id"]]["documents"] == 1
+    assert act["main"]["documents"] == 1 and act["main"]["full_name"] == "Main Person", act
+    db.update_profile({"skills": "Nursing, ICU"})
+    db.switch_profile("main")
+    assert db.get_profile()["full_name"] == "Main Person"
+    assert db.get_profile()["skills"] == "Excel, Accounting", "main snapshot must survive the round trip"
+    db.switch_profile(second["id"])
+    assert db.get_profile()["skills"] == "Nursing, ICU", "second profile edits must persist in its snapshot"
+
+    # --- delete: main undeletable, docs move to main, files kept -------------
+    try:
+        db.delete_profile("main"); raise AssertionError("main must not be deletable")
+    except ValueError:
+        pass
+    db.switch_profile("main")
+    db.delete_profile(second["id"])
+    assert db.row("SELECT profile_ref FROM documents WHERE id=?", (d_two,))["profile_ref"] == "main"
+    assert all(p["id"] != second["id"] for p in db.list_profiles())
+
+    # --- one profile run at a time: switch refused while scanning ------------
+    h = object.__new__(api.Handler)
+    h.headers = {}
+    seen = {}
+    h._ok = lambda obj, code=200: seen.update(code=code, obj=obj)
+    h._err = lambda msg, code=400: seen.update(code=code, err=msg)
+    AGENT.scanning = True
+    try:
+        h._post("/api/profiles/whatever/switch", {})
+        assert seen.get("code") == 409 and "one profile runs at a time" in seen.get("err", ""), seen
+    finally:
+        AGENT.scanning = False
+    # rescore serialization: busy scan lock -> background rescore refuses
+    assert AGENT._scan_lock.acquire(blocking=False)
+    try:
+        assert api._rescore_background() is False
+    finally:
+        AGENT._scan_lock.release()
+    assert api._rescore_background() is True
+    for _ in range(50):
+        if AGENT._scan_lock.acquire(blocking=False):
+            AGENT._scan_lock.release(); break
+        time.sleep(0.1)
+
+    # --- per-person email/Gmail settings: never shared across profiles -------
+    db.set_settings({"smtp_from": "main@example.com", "smtp_pass": "main-secret",
+                     "gmail_refresh_token": "main-gmail", "email_signature": "Main signature"})
+    assert db.get_settings()["smtp_pass"] == "main-secret"
+    third = db.create_profile("Third Person", {"full_name": "Third Person"})
+    db.switch_profile(third["id"])
+    s3 = db.get_settings()
+    assert s3["smtp_from"] == "" and s3["smtp_pass"] == "" and s3["gmail_refresh_token"] == "" \
+        and s3["email_signature"] == "", "a new profile must not inherit another person's sending identity"
+    db.set_settings({"smtp_from": "third@example.com", "smtp_pass": "third-secret",
+                     "gmail_refresh_token": "third-gmail", "email_signature": "Third signature"})
+    db.switch_profile("main")
+    sm = db.get_settings()
+    assert sm["smtp_from"] == "main@example.com" and sm["smtp_pass"] == "main-secret" \
+        and sm["gmail_refresh_token"] == "main-gmail" and sm["email_signature"] == "Main signature", sm
+    db.switch_profile(third["id"])
+    st = db.get_settings()
+    assert st["smtp_from"] == "third@example.com" and st["smtp_pass"] == "third-secret" \
+        and st["gmail_refresh_token"] == "third-gmail"
+    db.switch_profile("main")
+    db.delete_profile(third["id"])
+
+    # --- admin inspector token: hash-only storage + verification -------------
+    tok = linked.generate_admin_token()
+    assert tok and linked.has_admin_token() and linked.verify_admin_token(tok)
+    assert not linked.verify_admin_token("wrong-token") and not linked.verify_admin_token("")
+    assert db.get_settings()["admin_token_hash"] != tok and tok not in db.get_settings()["admin_token_hash"]
+
+    # --- gate: token opens summary + actions only, session lock otherwise ----
+    account.update(name="Admin", email="a@example.com", password="longenoughpassword", require_lock=True)
+    assert account.locked() is True
+    h2 = object.__new__(api.Handler); h2.headers = {}
+    assert h2._gate("/api/admin/summary") is False
+    assert h2._gate("/api/admin/action", "POST") is False
+    h2.headers = {linked.TOKEN_HEADER: tok}
+    assert h2._gate("/api/admin/summary") is True
+    assert h2._gate("/api/admin/action", "POST") is True
+    assert h2._gate("/api/dashboard") is False, "admin token must not open the normal app API"
+    h2.headers = {linked.TOKEN_HEADER: "nope"}
+    assert h2._gate("/api/admin/summary") is False
+
+    # --- admin summary shape: diagnostics without any secret values ----------
+    account.update(require_lock=False)
+    s = api._admin_summary()
+    blob = json.dumps(s)
+    assert s["kind"] == "jobpilot-admin-summary" and s["app_version"]
+    for secret_key in ("smtp_pass", "ai_api_key", "github_token", "admin_token_hash"):
+        assert secret_key not in blob, secret_key
+    assert set(s["counts"]) >= {"jobs_live", "apps_submitted", "responses", "documents"}
+    assert "tunnel" in s["readiness"] and "email_missing" in s["readiness"]
+    assert any(p["id"] == "main" for p in s["profiles"])
+    pub = api._pub_settings(db.get_settings())
+    assert pub.get("admin_token_set") is True and "admin_token_hash" not in pub
+
+    # --- linked registry: tokens encrypted at rest, never public -------------
+    entry = linked.add_account("Remote PC", "https://remote.example.com/", tok)
+    raw = db.row("SELECT v FROM settings WHERE k='linked_accounts'")["v"]
+    assert raw.startswith("enc:v1:"), "linked tokens must be credstore-encrypted"
+    assert tok not in json.dumps(linked.list_accounts())
+    assert linked.list_accounts()[0]["has_token"] is True
+
+    # fetch success -> cached summary; failure -> cached plain-language error
+    _orig_get, _orig_post = linked._http_get, linked._http_post
+    try:
+        linked._http_get = lambda url, token, timeout=None: {"kind": "jobpilot-admin-summary", "counts": {"jobs_live": 3}}
+        pub_entry = linked.refresh_account(entry["id"])
+        assert pub_entry["cached"]["ok"] is True and pub_entry["cached"]["summary"]["counts"]["jobs_live"] == 3
+        def _offline(url, token, timeout=None):
+            raise RuntimeError("offline/unreachable: Name or service not known")
+        linked._http_get = _offline
+        pub_entry = linked.refresh_account(entry["id"])
+        assert pub_entry["cached"]["ok"] is False and "offline" in pub_entry["cached"]["error"]
+        # remote action payload carries the action verbatim (scan_now etc.)
+        seen_payload = {}
+        def _fake_post(url, token, payload, timeout=None):
+            seen_payload.update(payload); assert token == tok
+            return {"ok": True, "action": payload["action"]}
+        linked._http_post = _fake_post
+        out = linked.post_action(entry, "scan_now")
+        assert out["ok"] is True and seen_payload["action"] == "scan_now"
+    finally:
+        linked._http_get, linked._http_post = _orig_get, _orig_post
+
+    # --- per-model AI save: upsert + key preservation + validation -----------
+    from jobpilot import llm as _llm
+    _seen = {}
+    h3 = object.__new__(api.Handler); h3.headers = {}
+    h3._ok = lambda obj, code=200: _seen.update(code=code, obj=obj)
+    h3._err = lambda msg, code=400: _seen.update(code=code, err=msg)
+    h3._post("/api/ai/model-save", {"id": "t1", "label": "TestProv", "base_url": "https://prov.example/v1",
+                                    "model": "prov-model", "api_key": "prov-key-1", "enabled": True})
+    assert _seen.get("code") == 200, _seen
+    _pool = _llm.get_pool(db.get_settings())
+    _mine = [e for e in _pool if e.get("model") == "prov-model"]
+    assert _mine and _mine[0]["api_key"] == "prov-key-1" and _mine[0]["label"] == "TestProv", _mine
+    # blank key on re-save keeps the saved key for the same id/base+model
+    _seen.clear()
+    h3._post("/api/ai/model-save", {"id": "t1", "label": "TestProv", "base_url": "https://prov.example/v1",
+                                    "model": "prov-model", "api_key": "", "enabled": True})
+    assert _seen.get("code") == 200, _seen
+    _mine = [e for e in _llm.get_pool(db.get_settings()) if e.get("model") == "prov-model"]
+    assert _mine[0]["api_key"] == "prov-key-1", _mine
+    # incomplete / keyless remote model is rejected; local no-key model saves
+    _seen.clear()
+    h3._post("/api/ai/model-save", {"base_url": "https://x.example/v1", "model": "", "api_key": "k", "enabled": True})
+    assert _seen.get("code") == 400, _seen
+    _seen.clear()
+    h3._post("/api/ai/model-save", {"base_url": "https://x.example/v1", "model": "m1", "api_key": "", "enabled": True})
+    assert _seen.get("code") == 400 and "API key missing" in _seen.get("err", ""), _seen
+    _seen.clear()
+    h3._post("/api/ai/model-save", {"id": "local1", "label": "Ollama", "base_url": "http://localhost:11434/v1",
+                                    "model": "llama3", "api_key": "", "enabled": True})
+    assert _seen.get("code") == 200, _seen
+
+    linked.revoke_admin_token()
+    assert not linked.has_admin_token() and not linked.verify_admin_token(tok)
+    linked.remove_account(entry["id"])
+    assert linked.list_accounts() == []
+
+    print("ALL LINKED/PROFILE TESTS PASSED")
+finally:
+    if _orig_host is not None:
+        os.environ["JOBPILOT_HOST"] = _orig_host
+    AGENT.scanning = False

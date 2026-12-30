@@ -431,6 +431,7 @@ the installer itself signed too.
 ```powershell
 python tests\test_core.py
 python tests\test_remote.py
+python tests\test_linked_profiles.py
 ```
 test_core covers matching/hard constraints, email extraction safety,
 generation (no invented facts), CV extraction and duplicate-application
@@ -438,3 +439,29 @@ prevention. test_remote covers the server-deployment guards: password
 enforcement on public binds, desktop-only features (installer, in-app
 tunnel, form assist) refusing cleanly on a server, the Tunnel Gmail
 redirect URI, `JOBPILOT_DATA_DIR`, and the exposed-server blockers.
+test_linked_profiles covers multi-profile accounts (per-profile fields,
+CV/documents and SMTP/Gmail/IMAP settings; one active run at a time) and
+linked machines (admin-token hashing/gating, redacted diagnostic summary,
+encrypted linked-account tokens, remote admin actions).
+
+### Linked machines + multiple profiles (v1.1.36)
+
+**Several people, one account login:** My Profile → *Profiles on this
+account* (or the sidebar switcher / sign-in picker) manages person profiles.
+Each profile owns its fields, CV/Career Vault documents and its email setup
+(SMTP, Gmail OAuth, IMAP, signature, report address — blank until configured
+for that person, so sends are blocked rather than sent as someone else).
+**Only one profile runs at a time:** switching is refused mid-scan and the
+new profile's rescore serializes on the agent scan lock. The account
+password, tunnel and AI models stay shared; jobs/applications history is
+account-wide and matches always score against the active profile.
+
+**Admin-inspect another machine (Settings → Linked machines):** the target
+machine's admin generates an inspector token there (shown once; only its
+hash is stored). The inspector machine adds the target's tunnel/LAN URL +
+token and gets a read-only diagnostic summary (scan health/errors,
+performance counts, blockers, readiness without secret values, recent
+activity) plus remote admin actions — scan now, rescore, agent
+pause/start, tunnel start/stop, update check, and shipping a silent
+upgrade install (installer URL or its configured update source; data kept).
+Revoke the token on the target machine at any time to cut access instantly.

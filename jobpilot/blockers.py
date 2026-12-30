@@ -27,8 +27,8 @@ def email_preset(email):
 def compute(settings=None, profile=None):
     settings = settings or db.get_settings(); profile = profile or db.get_profile()
     out = []
-    def n(q):
-        r = db.row(q); return list(r.values())[0] if r else 0
+    def n(q, a=()):
+        r = db.row(q, a); return list(r.values())[0] if r else 0
     missing_email = mailer.smtp_missing(settings)
     if missing_email:
         out.append({"id": "email-not-configured", "severity": "blocker",
@@ -98,7 +98,8 @@ def compute(settings=None, profile=None):
                     "title": "Live server must be the ONLY executor",
                     "detail": "Pause the GitHub Actions schedule (repo variable JOBPILOT_ACTIONS_SCHEDULE=false, the workflow-disable switch, or the Cloud Command page) and stop the desktop app/agent — never run two executors against copies of the data or applications can duplicate.",
                     "view": "cloud", "fix": "none"})
-    docs = n("SELECT COUNT(*) FROM documents")
+    _frag, _args = db.doc_scope()
+    docs = n(f"SELECT COUNT(*) FROM documents WHERE {_frag}", _args)
     if not docs:
         out.append({"id": "no-cv", "severity": "warning",
                     "title": "No CV in Career Vault yet",
@@ -116,7 +117,7 @@ def _deterministic_fix(blocker_id, settings, profile):
         return {"summary": "No preset matched this email domain — enter your provider's SMTP host/port/username/app password in Settings.",
                 "action": "goto", "target": "settings", "patch": {}}
     if blocker_id in ("profile-incomplete", "no-cv"):
-        doc = db.row("SELECT extracted_text FROM documents ORDER BY created_at DESC LIMIT 1")
+        doc = db.latest_cv_document()
         if doc and (doc.get("extracted_text") or "").strip():
             sug = suggest_profile_fields(doc["extracted_text"])
             patch = {k: v for k, v in sug.items() if v and not str(profile.get(k) or "").strip()}

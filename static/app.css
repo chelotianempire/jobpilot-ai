@@ -173,5 +173,12 @@ pre.wrap{white-space:pre-wrap;background:#081020;border:1px solid var(--line);bo
 .muted{color:var(--muted);font-size:13px;line-height:1.55}
 .mt{margin-top:14px}.mb{margin-bottom:14px}
 .kbd{background:#16263f;border:1px solid var(--line);border-radius:6px;padding:1px 7px;font-size:11px}
+.upload-status{background:#0a1120;border:1px solid #2b4a7d;border-radius:12px;padding:12px 14px;font-size:13.5px;line-height:1.55}
+.upload-status.ok{border-color:rgba(52,211,153,.55);background:rgba(52,211,153,.07)}
+.upload-status.err{border-color:rgba(251,113,133,.55);background:rgba(251,113,133,.07)}
+.pending-row{border:1px solid var(--line);border-radius:11px;padding:9px 12px}
+.pending-row.done{border-color:rgba(52,211,153,.55)}
+.pending-row.error{border-color:rgba(251,113,133,.55)}
+.pending-row.working{border-color:#2b4a7d}
 .spin{width:15px;height:15px;border:2px solid rgba(255,255,255,.35);border-top-color:#fff;border-radius:50%;display:inline-block;animation:sp .7s linear infinite}
 @keyframes sp{to{transform:rotate(360deg)}}

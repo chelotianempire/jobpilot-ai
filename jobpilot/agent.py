@@ -1904,7 +1904,7 @@ class Agent:
                           ORDER BY a.updated_at ASC LIMIT ?""", (limit,))
         checked = resent = blocked = failed = duplicate_blocked = 0
         missing = mailer.smtp_missing(settings)
-        has_cv_doc = bool(db.row("SELECT id FROM documents WHERE category='CV / Resume' LIMIT 1"))
+        has_cv_doc = db.has_cv_document()
         for a in rows:
             job = db.row("SELECT * FROM jobs WHERE id=?", (a["job_id"],))
             if not job: continue
@@ -2718,9 +2718,7 @@ class Agent:
                         _fok, _fwhy, _shot = False, "duplicate position already sent", ""
                     else:
                         try:
-                            _cv_doc = (db.row("SELECT storage_path FROM documents WHERE category='CV / Resume' "
-                                              "ORDER BY created_at DESC LIMIT 1")
-                                       or db.row("SELECT storage_path FROM documents ORDER BY created_at DESC LIMIT 1") or {})
+                            _cv_doc = db.latest_cv_document() or {}
                             _cv_path = ""
                             try:
                                 _p = db.resolve_document_path(_cv_doc) if _cv_doc else None
@@ -2887,9 +2885,7 @@ class Agent:
 
 # ---------------------------------------------------------------------------
 def _cv_attachments():
-    doc = db.row("SELECT id,filename,storage_path FROM documents WHERE category='CV / Resume' ORDER BY created_at DESC LIMIT 1")
-    if not doc:
-        doc = db.row("SELECT id,filename,storage_path FROM documents ORDER BY created_at DESC LIMIT 1")
+    doc = db.latest_cv_document()
     if not doc: return [], []
     # cloud runs restore vault/ under a different data dir — resolve there
     # (documents.storage_path points at the seeding PC's absolute path)
@@ -3187,7 +3183,7 @@ def application_checklist(subject="", body="", cover_letter="", profile=None, jo
     # 10. CV attached when one exists in Career Vault, and mentioned in the email
     if has_cv_doc is None:
         try:
-            has_cv_doc = bool(db.row("SELECT id FROM documents WHERE category='CV / Resume' LIMIT 1"))
+            has_cv_doc = db.has_cv_document()
         except Exception:
             has_cv_doc = False
     if method != "email":
@@ -4004,7 +4000,7 @@ def _submit_application_locked(app_id, settings=None, profile=None):
         return False, "duplicate-position-email"
     # re-read current attachments (CV may have changed)
     att_bytes, att_names = _cv_attachments()
-    if not att_bytes and db.row("SELECT id FROM documents WHERE category='CV / Resume' LIMIT 1"):
+    if not att_bytes and db.has_cv_document():
         db.add_event(app_id, "Send blocked — CV attachment unavailable",
                      "A CV is in Career Vault but its file could not be read — application NOT sent without the CV.")
         db.log_activity("email", "Send blocked: CV attachment unavailable",
@@ -4244,7 +4240,7 @@ def build_hub_status(last_mode="", last_result=None):
         try: return int((db.row(sql, args) or {}).get("c") or 0)
         except Exception: return 0
     att_bytes, att_names = _cv_attachments()
-    try: has_cv_doc = bool(db.row("SELECT id FROM documents WHERE category='CV / Resume' LIMIT 1"))
+    try: has_cv_doc = db.has_cv_document()
     except Exception: has_cv_doc = False
     app_sql = """SELECT a.id, a.status, a.method, a.recipient, a.subject, a.attachments,
                         a.prepared_at, a.submitted_at, a.updated_at, a.origin, a.provider_ref,

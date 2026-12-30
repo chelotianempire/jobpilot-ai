@@ -11,6 +11,10 @@
 <div class="layout">
   <aside class="side">
     <div class="brand"><div class="logo" id="brandLogo">J</div><div><b>JobPilot AI</b><small>Local · Background agent</small></div></div>
+    <div style="padding:0 18px 10px">
+      <label class="hint" for="profileSelect" style="display:block;margin-bottom:4px">Active profile — same account login, one profile runs at a time</label>
+      <select id="profileSelect" class="inp" style="width:100%" title="Switch the active person profile (its fields, CV and documents become active; jobs rescore against it)"></select>
+    </div>
     <nav id="nav"></nav>
   </aside>
 
@@ -59,6 +63,7 @@
         <h3>Documents to add</h3>
         <p class="hint mt">Choose what each file is <b>before</b> adding it — the category is saved with the file (a certificate should never land as a CV). The suggested type follows the filename; change it if wrong.</p>
         <div id="pendingList" class="stack mt"></div>
+        <div id="pendingStatus" class="mt" style="display:none"></div>
         <div style="display:flex;gap:8px;margin-top:12px">
           <button class="btn sm" type="button" id="pendingAddBtn">Add to Vault</button>
           <button class="btn ghost sm" type="button" id="pendingCancelBtn">Clear</button>
@@ -68,6 +73,7 @@
       <div class="filters">
         <div class="field"><label>Category</label><select class="inp" id="vaultFilter"><option value="">All documents</option></select></div>
         <span class="muted" id="vaultCount"></span>
+        <span class="hint" id="vaultProfileHint"></span>
       </div>
       <div class="docgrid" id="docGrid"></div>
       <div class="empty" id="vaultEmpty" style="display:none"><b>No documents yet</b>Upload your CV first — it powers matching and every application.</div>
@@ -75,6 +81,18 @@
 
     <!-- PROFILE -->
     <section class="view" id="view-profile">
+      <div class="card mb">
+        <div class="row-between"><div><h3>Profiles on this account</h3>
+        <p class="hint">One account login, several person profiles — each with its own fields, CV, Career Vault documents <b>and its own email setup</b> (SMTP, Gmail, IMAP, signature, report address — blank until configured for that person, so nobody ever sends as somebody else). <b>Only one profile runs at a time:</b> switch (sidebar or below), the agent retargets to that profile and live jobs rescore against it. Only the account password, tunnel and AI models stay shared.</p></div></div>
+        <div id="profileList" class="stack mt"></div>
+        <div class="grid3 mt">
+          <div class="field"><label>New profile label</label><input class="inp" id="newProfileLabel" placeholder="e.g. Amina — second profile"></div>
+          <div class="field"><label>Full name (optional starter)</label><input class="inp" id="newProfileName" placeholder="Person's full name"></div>
+          <div class="field"><label>Email (optional starter)</label><input class="inp" id="newProfileEmail" type="email" placeholder="person@example.com"></div>
+        </div>
+        <div class="mt"><button class="btn sm" type="button" id="addProfileBtn">Add profile</button>
+        <span class="hint">After adding: Switch to it, fill the form below, then upload its CV in Career Vault (documents belong to the active profile).</span></div>
+      </div>
       <div class="card mb">
         <div class="row-between"><div><h3>Career profile</h3><p class="hint">Only facts you save here are used in applications. Blank = omitted, never guessed.</p></div><span class="pill violet" id="profilePct">0% complete</span></div>
         <div class="progress mt"><i id="profileBar" style="width:0%"></i></div>
@@ -88,6 +106,7 @@
           <button class="btn" type="button" id="profileCvBtn">Upload CV &amp; auto-fill</button>
           <button class="btn ghost" type="button" id="reparseLatestBtn" title="Re-analyze the newest CV in your Vault (with AI if connected)">Re-parse latest CV</button>
         </div></div>
+        <div id="profileCvStatus" class="mt" style="display:none"></div>
         <div id="suggestionReview" class="mt" style="display:none"></div>
       </div>
       <form id="profileForm" class="stack">
@@ -117,7 +136,7 @@
               <button class="btn ghost sm" type="button" id="pTemplateApply">Apply template</button>
               <button class="btn ghost sm" type="button" id="pTemplateCustom">✦ Tailor from my CV (AI)</button>
               <button class="btn ghost sm" type="button" id="pTemplateDelete" style="display:none">Delete custom</button>
-            </div><span class="hint">Fills Target job titles below with an extensive role list (and core skills/industries when those fields are empty). Then edit, add or remove titles freely and Save.</span></div>
+            </div><div id="pTemplateStatus" class="mt" style="display:none"></div><span class="hint">Fills Target job titles below with an extensive role list (and core skills/industries when those fields are empty). Then edit, add or remove titles freely and Save.</span></div>
           <div class="grid3">
             <div class="field"><label>Target job titles</label><textarea class="inp" name="target_titles" rows="3" placeholder="Accountant, Finance Officer"></textarea></div>
             <div class="field"><label>Industries</label><input class="inp" name="industries"></div>
@@ -338,7 +357,7 @@
           </div>
           <div class="mt" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center"><button class="btn sm" type="submit">Save automation</button><button class="btn ghost sm" type="button" id="notifyTestBtn">Send test notification</button></div>
         </form>
-        <form class="settings-group card" data-group="Email (SMTP)"><div class="row-between"><h3>Email sending (SMTP) — required to send</h3><span class="pill amber" id="smtpStatus">Not configured</span></div><p class="hint mb mt">Email setup is <b>mandatory before any application can be sent</b> — the Send button stays locked until host, port, From address and password are saved here. Stored only on this PC in the local SQLite database.</p>
+        <form class="settings-group card" data-group="Email (SMTP)"><div class="row-between"><h3>Email sending (SMTP) — required to send</h3><span class="pill amber" id="smtpStatus">Not configured</span></div><p class="hint mb mt">Email setup is <b>mandatory before any application can be sent</b> — the Send button stays locked until host, port, From address and password are saved here. Stored only on this PC in the local SQLite database. <b>These settings belong to the ACTIVE profile</b> (sidebar switcher at top-left): each person profile configures its own SMTP/Gmail/IMAP/signature here — a new profile starts blank and cannot send until its own email is set up.</p>
           <div class="grid3">
             <div class="field"><label>SMTP host</label><input class="inp" name="smtp_host" placeholder="smtp.gmail.com"></div>
             <div class="field"><label>Port</label><input class="inp" name="smtp_port" type="number" placeholder="587"></div>
@@ -402,7 +421,7 @@
           <div class="mt"><button class="btn sm" type="submit">Save update settings</button></div>
         </form>
         <form class="settings-group card" data-group="AI agents"><div class="row-between"><h3>AI agents (optional)</h3><span class="pill grey" id="aiStatus">Local agents only</span></div>
-          <p class="hint mb mt"><b>You only paste keys — JobPilot delegates automatically.</b> Popular free/open providers are preconfigured below: paste your key into a row and Save (Ollama needs none). Add any other OpenAI-compatible endpoint with “+ Add a model”. For each task the app picks the best available model by ability — strongest writer for applications, fastest for extraction/summaries/classification — and falls through to the next model, then local rules, if one fails. Keys stay only in your local SQLite database and are never shown again.</p>
+          <p class="hint mb mt"><b>You only paste keys — JobPilot delegates automatically.</b> Popular free/open providers are preconfigured below: paste your key into a row and Save (Ollama needs none). Add any other OpenAI-compatible endpoint with “+ Add a model”. For each task the app picks the best available model by ability — strongest writer for applications, fastest for extraction/summaries/classification — and falls through to the next model, then local rules, if one fails. Keys stay only in your local SQLite database and are never shown again. <b>Each row shows its own status pill</b> (✓ Configured / ✗ Not configured — missing… / ● Unsaved changes / Saved · disabled) with its own <b>Test this model</b> and <b>Save this model</b> buttons — test as typed first (a blank key reuses the saved key), then save just that row; the card-level Save below still saves everything at once.</p>
           <div id="aiPoolList"></div>
           <div class="mt"><button class="btn ghost sm" type="button" id="aiAddBtn">+ Add a model</button></div>
           <div id="aiAutoAssign" class="hint mt" style="background:#0a1120;border:1px solid var(--line);border-radius:11px;padding:10px 12px">No models added yet — every specialist uses its built-in local engine.</div>
@@ -453,6 +472,26 @@
             <div class="cf-url hint"></div>
           </div>
         </div>
+        <div class="card"><div class="row-between"><h3>Linked machines — admin inspection &amp; remote fixes</h3><span class="pill grey" id="linkAdminState">No admin token</span></div>
+          <p class="hint mb mt"><b>Inspect and fix another JobPilot machine without going to it.</b> This machine is the admin: generate an inspector token below and give it (privately — chat/WhatsApp, never GitHub) to that machine's admin. They add <b>your</b> machine here with their token and can then see its performance + diagnostics, and run admin actions on it: start a scan/rescore, pause/start the agent, start/stop its tunnel, check for updates and <b>ship an upgrade</b> (silent install from a Setup.exe URL, e.g. a GitHub Release — data kept). The token can never send mail, change settings or read CVs/passwords, and <b>Revoke</b> kills it instantly. Other way round works too: add THEIR machine + THEIR token (generated on their machine, same card) to inspect them here.</p>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <button class="btn sm" type="button" id="linkAdminGenBtn">Generate my admin token</button>
+            <button class="btn danger sm" type="button" id="linkAdminRevokeBtn">Revoke token</button>
+            <span class="hint">Generating a new token invalidates the old one. The token is shown once — copy it immediately.</span>
+          </div>
+          <textarea id="linkAdminTokenOut" class="inp mt" rows="2" readonly style="display:none;width:100%" placeholder="Your new admin token appears here once — copy it now and send it privately to the linked machine's admin."></textarea>
+          <div class="grid3 mt">
+            <div class="field"><label>Linked machine name</label><input class="inp" id="linkName" placeholder="e.g. Kamau's PC"></div>
+            <div class="field"><label>Its JobPilot address</label><input class="inp" id="linkUrl" placeholder="https://kamau.circles.co.ke or http://192.168.1.20:8765"></div>
+            <div class="field"><label>Its admin token</label><input class="inp" id="linkToken" type="password" autocomplete="new-password" placeholder="Token generated on that machine"></div>
+          </div>
+          <div class="mt" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <button class="btn sm" type="button" id="linkAddBtn">Add linked machine &amp; test</button>
+            <button class="btn ghost sm" type="button" id="linkRefreshAllBtn">Refresh all</button>
+            <span class="hint" id="linkMsg"></span>
+          </div>
+          <div id="linkedList" class="stack mt"></div>
+        </div>
         <div class="card"><h3>Local database (SQLite) — live</h3><p class="hint mb">Every number in this app is a real query against the SQLite database on this PC (<span class="kbd">data\jobpilot.db</span>) — no dummy data.</p><div id="dbCounts" class="muted">Loading live counts…</div>
           <div class="mt" style="display:flex;gap:9px;flex-wrap:wrap"><button class="btn ghost sm" type="button" id="exportBtn">Export my data (JSON)</button>
           <button class="btn danger sm" type="button" id="resetBtn">Reset all local data</button></div>
@@ -487,6 +526,7 @@
     <h2>Welcome back to JobPilot</h2>
     <p class="hint mt mb" id="lockSub">Enter your account password to sign in.</p>
     <form id="lockForm" class="stack" style="gap:11px;text-align:left">
+      <div class="field" id="lockProfileWrap" style="display:none"><label>Sign in as profile (same account password)</label><select class="inp" id="lockProfile"></select></div>
       <div class="field"><label>Password</label><input class="inp" id="lockPass" type="password" autocomplete="current-password" required></div>
       <label style="display:flex;gap:8px;align-items:center;font-size:13px;color:var(--muted)"><input type="checkbox" onchange="document.getElementById('lockPass').type=this.checked?'text':'password'" style="width:15px;height:15px"> Show password</label>
       <button class="btn" type="submit" style="justify-content:center">Sign in</button>
@@ -531,7 +571,7 @@
           <button class="btn ghost sm" type="button" id="wTemplateApply">Apply template</button>
           <button class="btn ghost sm" type="button" id="wTemplateCustom">✦ Tailor a custom template from my CV (AI)</button>
           <button class="btn ghost sm" type="button" id="wTemplateDelete" style="display:none">Delete custom template</button>
-        </div><span class="hint">Fills the target titles above with an extensive role list for that profession (and adds core skills when your skills field is empty). Everything stays editable — add, remove or rewrite titles freely.</span></div>
+        </div><div id="wTemplateStatus" class="mt" style="display:none"></div><span class="hint">Fills the target titles above with an extensive role list for that profession (and adds core skills when your skills field is empty). Everything stays editable — add, remove or rewrite titles freely.</span></div>
       <div class="field mt"><label>Professional summary</label><textarea class="inp" id="wSummary" placeholder="2–4 sentences: what you do, strongest areas, years of experience"></textarea></div>
       <div class="grid2 mt">
         <div class="field"><label>Experience</label><textarea class="inp" id="wExperience" placeholder="e.g. 3 years as Accountant at …"></textarea></div>
@@ -557,6 +597,7 @@
       <input type="file" id="wCvInput" accept=".pdf,.docx,.txt,.md" hidden>
       <button class="btn" type="button" id="wCvBtn">Upload CV &amp; auto-fill</button>
       <button class="btn ghost" type="button" id="wCvReviewBtn" style="display:none">Review filled profile →</button>
+      <div id="wCvStatus" class="mt" style="display:none"></div>
       <p class="hint mt" id="wCvNote"></p>
     </div>
     <div class="wiz-step" data-step="5" style="display:none">

@@ -90,6 +90,8 @@ def init_schema(c):
       max_years_exp TEXT DEFAULT '',
       automation_mode TEXT DEFAULT 'hybrid', match_threshold INTEGER DEFAULT 55,
       updated_at TEXT DEFAULT '');
+    CREATE TABLE IF NOT EXISTS person_profiles(id TEXT PRIMARY KEY, label TEXT DEFAULT '',
+      data TEXT DEFAULT '{}', settings TEXT DEFAULT '', created_at TEXT DEFAULT '', updated_at TEXT DEFAULT '');
     CREATE TABLE IF NOT EXISTS documents(id TEXT PRIMARY KEY, filename TEXT, category TEXT,
       mime TEXT, size INTEGER, storage_path TEXT, extracted_text TEXT DEFAULT '',
       extraction_status TEXT DEFAULT '', verified INTEGER DEFAULT 0,
@@ -162,15 +164,52 @@ def init_schema(c):
                    # alongside the original listing URL in `url`.
                    "ALTER TABLE jobs ADD COLUMN apply_url TEXT DEFAULT ''",
                    "ALTER TABLE detail_cache ADD COLUMN apply_url TEXT DEFAULT ''",
-                   "ALTER TABLE detail_cache ADD COLUMN description TEXT DEFAULT ''"):
+                   "ALTER TABLE detail_cache ADD COLUMN description TEXT DEFAULT ''",
+                   # Multi-profile (one account login, several person profiles):
+                   # each vault document belongs to one person profile. Existing
+                   # documents belong to the legacy 'main' profile.
+                   "ALTER TABLE documents ADD COLUMN profile_ref TEXT DEFAULT 'main'",
+                   "ALTER TABLE person_profiles ADD COLUMN settings TEXT DEFAULT ''"):
         try: c.execute(stmt)
         except sqlite3.OperationalError: pass
+    _seed_person_profiles(c)
     _migrate_sources(c)
     _migrate_career_pages(c)
     _migrate_target_titles(c)
     _migrate_freshness_state(c)
     _migrate_secrets(c)
     c.commit()
+
+
+def _seed_person_profiles(c):
+    """Ensure the legacy singleton profile (profile id=1) exists as the 'main'
+    person profile, and that every pre-existing vault document belongs to it.
+    Multi-profile: one account login can hold several person profiles (own
+    profile fields + CV/documents each); the ACTIVE one's fields are mirrored
+    into profile id=1, which all existing agent code reads."""
+    try:
+        n = c.execute("SELECT COUNT(*) FROM person_profiles").fetchone()[0]
+        if not n:
+            r = c.execute("SELECT * FROM profile WHERE id=1").fetchone()
+            data = {}
+            label = "Main profile"
+            ts = now_iso()
+            if r:
+                cols = [d[0] for d in c.execute("SELECT * FROM profile WHERE id=1 LIMIT 0").description or []]
+                rd = dict(zip(cols, r))
+                data = {f: (rd.get(f) or "") for f in
+                        ["full_name","email","phone","location","summary","skills","education",
+                         "experience","certifications","languages","availability","target_titles",
+                         "industries","locations_pref","remote_pref","min_salary","currency",
+                         "exclusions","home_country","apply_scope","restrict_city","restrict_country",
+                         "max_years_exp","automation_mode","match_threshold"]}
+                label = (rd.get("full_name") or "").strip() or "Main profile"
+                ts = rd.get("updated_at") or ts
+            c.execute("INSERT OR IGNORE INTO person_profiles(id,label,data,created_at,updated_at) VALUES('main',?,?,?,?)",
+                      (label, json.dumps(data), ts, ts))
+        c.execute("UPDATE documents SET profile_ref='main' WHERE profile_ref IS NULL OR profile_ref=''")
+    except Exception:
+        pass
 
 
 _OLD_DEFAULT_SOURCES = {"remotive", "remoteok", "arbeitnow", "myjobmag", "brightermonday", "jobwebkenya", "careers"}
@@ -504,21 +543,88 @@ DEFAULT_SETTINGS = {
     # Automatic cloud sync (Cloud Hub): while the GitHub cloud schedule is
     # active, auto-pull newer bundles + safely auto-seed local edits.
     "auto_cloud_sync": "true",
+    # Multi-profile: several person profiles (own fields + CV/documents) under
+    # the one account login; active_profile_id mirrors into profile id=1.
+    "active_profile_id": "main",
+    # Linked machines (admin inspection): other JobPilot installs this admin
+    # may inspect read-only via their admin token. linked_accounts holds the
+    # remote tokens (credstore-encrypted); admin_token_hash is the SHA-256 of
+    # THIS machine's inspector token (plaintext shown once at generation).
+    "linked_accounts": "[]", "linked_cache": "{}", "admin_token_hash": "",
 }
+# Settings that belong to a PERSON, not the account: a second profile must
+# send as itself (its own SMTP identity, Gmail OAuth, IMAP inbox, signature
+# and report address), never as the main profile. These keys are stored per
+# person profile (person_profiles.settings, secrets encrypted like the base
+# settings) and overlaid onto get_settings() for the ACTIVE profile; the main
+# profile starts with no overlay (inherits the existing account values), a
+# newly added profile starts blank — sends stay blocked until that person
+# configures their own email, exactly as a fresh install behaves. Everything
+# else (account, tunnel, AI models, sources, automation) stays account-wide.
+PROFILE_SETTING_KEYS = ["smtp_host", "smtp_port", "smtp_from", "smtp_user", "smtp_pass", "smtp_tls",
+                        "email_signature", "imap_host", "imap_port", "imap_user", "imap_pass",
+                        "gmail_client_id", "gmail_client_secret", "gmail_refresh_token", "report_email"]
+
+def _profile_settings_overlay(pid):
+    try:
+        r = row("SELECT settings FROM person_profiles WHERE id=?", (pid,))
+        if not r or not r.get("settings"):
+            return {}
+        ov = json.loads(r["settings"])
+        if not isinstance(ov, dict):
+            return {}
+        return {k: credstore.decrypt_value(DATA_DIR, k, ov.get(k) or "")
+                for k in PROFILE_SETTING_KEYS if k in ov}
+    except Exception:
+        return {}
+
 def get_settings():
     s = dict(DEFAULT_SETTINGS)
     for r in rows("SELECT k,v FROM settings"):
         s[r["k"]] = credstore.decrypt_value(DATA_DIR, r["k"], r["v"])
+    # Per-person overlay for a non-main active profile (see
+    # PROFILE_SETTING_KEYS). The MAIN profile's storage IS the base settings
+    # table (upgrades keep working exactly as before); secondary profiles
+    # carry their own values in person_profiles.settings.
+    try:
+        pid = str(s.get("active_profile_id") or "main")
+        if pid != "main":
+            for k, v in _profile_settings_overlay(pid).items():
+                s[k] = v
+    except Exception:
+        pass
     return s
 
 def set_settings(patch):
     s = get_settings()
+    pid = str(s.get("active_profile_id") or "main")
     for k, v in patch.items():
         if k in DEFAULT_SETTINGS:
             s[k] = "" if v is None else str(v)
+            # Secondary profiles keep person-specific keys in their own
+            # overlay only — never overwrite the main profile's base values.
+            if pid != "main" and k in PROFILE_SETTING_KEYS:
+                continue
             stored = credstore.encrypt_value(DATA_DIR, k, s[k])
             execute("INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, stored))
-    return s
+    # Secondary profile: persist person-specific keys into its own settings
+    # row (secrets encrypted like the base table), so switching profiles
+    # switches the sending identity with it.
+    try:
+        mine = [k for k in (patch or {}) if k in PROFILE_SETTING_KEYS]
+        if mine and pid != "main":
+            r = row("SELECT settings FROM person_profiles WHERE id=?", (pid,))
+            ov = {}
+            if r and r.get("settings"):
+                try: ov = json.loads(r["settings"]) or {}
+                except Exception: ov = {}
+                if not isinstance(ov, dict): ov = {}
+            for k in mine:
+                ov[k] = credstore.encrypt_value(DATA_DIR, k, s.get(k, ""))
+            execute("UPDATE person_profiles SET settings=? WHERE id=?", (json.dumps(ov), pid))
+    except Exception:
+        pass
+    return get_settings()
 
 def _migrate_secrets(c):
     """Encrypt any plaintext credentials left by older versions (one-time,
@@ -541,6 +647,169 @@ def get_profile():
     for f in PROFILE_FIELDS:
         p.setdefault(f, "")
     return p
+
+# -- person profiles (multi-profile under the one account login) --------------
+# The singleton profile row (id=1) always holds the ACTIVE person profile —
+# every existing consumer (agent, matching, mailer, UI forms) keeps reading
+# it unchanged. person_profiles stores one JSON snapshot per person; switching
+# copies the target snapshot into profile id=1 (after saving the outgoing
+# active profile's edits back to its snapshot). Documents carry profile_ref,
+# so each person has their own CV/resources while account, settings (SMTP/AI)
+# and the shared jobs/applications history stay account-wide by design.
+
+def _profile_defaults():
+    return {"remote_pref": "Remote or hybrid", "currency": "USD", "apply_scope": "all",
+            "automation_mode": "hybrid", "match_threshold": 55}
+
+def _snapshot(p):
+    out = {f: (p or {}).get(f, "") for f in PROFILE_FIELDS}
+    for k, v in _profile_defaults().items():
+        if out.get(k) in (None, ""): out[k] = v
+    try: out["match_threshold"] = max(0, min(100, int(out.get("match_threshold"))))
+    except Exception: out["match_threshold"] = 55
+    return out
+
+def _clamp_patch(patch):
+    out = {}
+    for f in PROFILE_FIELDS:
+        if f not in (patch or {}): continue
+        v = patch[f]
+        if f == "match_threshold":
+            try: v = max(0, min(100, int(v)))
+            except Exception: v = 55
+        elif f == "apply_scope":
+            v = str(v or "all").strip().lower()
+            if v not in ("all", "local", "international", "restricted"): v = "all"
+        elif f in ("restrict_city", "restrict_country"):
+            v = str(v or "").strip()[:160]
+        out[f] = v
+    return out
+
+def active_profile_id():
+    try:
+        pid = str(get_settings().get("active_profile_id") or "main").strip()
+    except Exception:
+        pid = "main"
+    return pid or "main"
+
+def _ensure_person_profiles():
+    try: _seed_person_profiles(connect())
+    except Exception: pass
+
+def _sync_active_snapshot():
+    """Persist profile id=1's current fields into the active person's row
+    (skipped when unchanged, so read paths stay write-free)."""
+    try:
+        pid = active_profile_id()
+        snap = _snapshot(get_profile())
+        r = row("SELECT data FROM person_profiles WHERE id=?", (pid,))
+        if r:
+            try: cur = json.loads(r.get("data") or "{}")
+            except Exception: cur = {}
+            if isinstance(cur, dict) and {k: str(cur.get(k, "")) for k in PROFILE_FIELDS} == \
+                    {k: str(snap.get(k, "")) for k in PROFILE_FIELDS}:
+                return
+        execute("UPDATE person_profiles SET data=?,updated_at=? WHERE id=?",
+                (json.dumps(snap), now_iso(), pid))
+    except Exception:
+        pass
+
+def _person_public(r, active_id):
+    try: data = json.loads(r.get("data") or "{}")
+    except Exception: data = {}
+    if not isinstance(data, dict): data = {}
+    label = (r.get("label") or "").strip()
+    if r.get("id") == "main" and (not label or label == "Main profile"):
+        label = str(data.get("full_name") or "").strip() or "Main profile"
+    pid = r.get("id") or ""
+    dref = row("SELECT COUNT(*) c FROM documents WHERE profile_ref=? OR (profile_ref='' AND ?='main')", (pid, pid)) or {}
+    return {"id": pid, "label": label or str(data.get("full_name") or pid),
+            "full_name": data.get("full_name") or "", "email": data.get("email") or "",
+            "target_titles": data.get("target_titles") or "",
+            "home_country": data.get("home_country") or "",
+            "apply_scope": data.get("apply_scope") or "all",
+            "active": pid == active_id, "documents": int(dref.get("c") or 0),
+            "updated_at": r.get("updated_at") or ""}
+
+def list_profiles():
+    _ensure_person_profiles(); _sync_active_snapshot()
+    active = active_profile_id()
+    return [_person_public(r, active) for r in
+            rows("SELECT * FROM person_profiles ORDER BY created_at ASC, id ASC")]
+
+def get_person_profile(pid):
+    _ensure_person_profiles()
+    r = row("SELECT * FROM person_profiles WHERE id=?", (pid,))
+    return _person_public(r, active_profile_id()) if r else None
+
+def create_profile(label="", patch=None):
+    _ensure_person_profiles()
+    data = _snapshot({**_profile_defaults(), **_clamp_patch(patch or {})})
+    label = str(label or data.get("full_name") or "New profile").strip()[:80] or "New profile"
+    pid = new_id(); ts = now_iso()
+    # Blank per-person settings: this person's SMTP/Gmail/IMAP/signature must
+    # be configured for THEM (sends stay blocked until then — never silently
+    # send as another profile).
+    blank_settings = json.dumps({k: "" for k in PROFILE_SETTING_KEYS})
+    execute("INSERT INTO person_profiles(id,label,data,settings,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+            (pid, label, json.dumps(data), blank_settings, ts, ts))
+    return get_person_profile(pid)
+
+def switch_profile(pid):
+    _ensure_person_profiles()
+    r = row("SELECT * FROM person_profiles WHERE id=?", (pid,))
+    if not r: raise ValueError("profile not found")
+    _sync_active_snapshot()
+    try: data = json.loads(r.get("data") or "{}")
+    except Exception: data = {}
+    snap = _snapshot(data if isinstance(data, dict) else {})
+    cols = [f for f in PROFILE_FIELDS]
+    execute(f"UPDATE profile SET {', '.join(f + '=?' for f in cols)},updated_at=? WHERE id=1",
+            [snap.get(f, "") for f in cols] + [now_iso()])
+    set_settings({"active_profile_id": pid})
+    return get_person_profile(pid)
+
+def rename_profile(pid, label):
+    _ensure_person_profiles()
+    label = str(label or "").strip()[:80]
+    if not label: raise ValueError("label is required")
+    execute("UPDATE person_profiles SET label=?,updated_at=? WHERE id=?", (label, now_iso(), pid))
+    return get_person_profile(pid)
+
+def delete_profile(pid):
+    _ensure_person_profiles()
+    if pid == "main": raise ValueError("the main (first) profile cannot be deleted — rename it instead")
+    if pid == active_profile_id(): raise ValueError("switch to another profile before deleting the active one")
+    if not row("SELECT id FROM person_profiles WHERE id=?", (pid,)): raise ValueError("profile not found")
+    # Their documents move to the main profile (files are kept, never deleted).
+    execute("UPDATE documents SET profile_ref='main' WHERE profile_ref=?", (pid,))
+    execute("DELETE FROM person_profiles WHERE id=?", (pid,))
+    return True
+
+def doc_scope():
+    """SQL fragment + args restricting documents to the active person profile
+    (legacy '' refs count as 'main')."""
+    pid = active_profile_id()
+    return "(profile_ref=? OR (profile_ref='' AND ?='main'))", [pid, pid]
+
+def document_visible(doc):
+    if not doc: return False
+    return (doc.get("profile_ref") or "main") == active_profile_id()
+
+def latest_cv_document(min_text=0):
+    """Newest CV (then newest document) belonging to the ACTIVE profile."""
+    frag, args = doc_scope()
+    extra = " AND LENGTH(extracted_text)>=?" if min_text else ""
+    r = row(f"SELECT * FROM documents WHERE category='CV / Resume' AND {frag}{extra} ORDER BY created_at DESC LIMIT 1",
+            args + ([int(min_text)] if min_text else []))
+    if not r:
+        r = row(f"SELECT * FROM documents WHERE {frag}{extra} ORDER BY created_at DESC LIMIT 1",
+                args + ([int(min_text)] if min_text else []))
+    return r
+
+def has_cv_document():
+    frag, args = doc_scope()
+    return bool(row(f"SELECT id FROM documents WHERE category='CV / Resume' AND {frag} LIMIT 1", args))
 
 def update_profile(patch):
     p = get_profile()
@@ -589,6 +858,7 @@ def update_profile(patch):
     if cols:
         args.append(now_iso())
         execute(f"UPDATE profile SET {','.join(cols)},updated_at=? WHERE id=1", args)
+        _sync_active_snapshot()
     return get_profile()
 
 def get_cv_text(limit=12000):
@@ -596,10 +866,11 @@ def get_cv_text(limit=12000):
     Matching uses it as evidence — a CV in the vault shouldn't be invisible
     to skills/years scoring just because profile fields weren't re-filled."""
     try:
-        r = row("SELECT extracted_text FROM documents WHERE category='CV / Resume' "
-                "ORDER BY created_at DESC LIMIT 1")
+        frag, args = doc_scope()
+        r = row(f"SELECT extracted_text FROM documents WHERE category='CV / Resume' AND {frag} "
+                "ORDER BY created_at DESC LIMIT 1", args)
         if not r:
-            r = row("SELECT extracted_text FROM documents ORDER BY created_at DESC LIMIT 1")
+            r = row(f"SELECT extracted_text FROM documents WHERE {frag} ORDER BY created_at DESC LIMIT 1", args)
         return ((r or {}).get("extracted_text") or "")[:limit]
     except Exception:
         return ""
@@ -780,11 +1051,12 @@ def set_job_state(job_id, state, reason="", cooldown_hours=0, next_check_at=""):
 def reset_all():
     c = connect()
     with _lock:
-        for t in ["documents","matches","applications","app_events","handoffs","messages","activity","agent_runs","jobs","detail_cache","hunt_state"]:
+        for t in ["documents","matches","applications","app_events","handoffs","messages","activity","agent_runs","jobs","detail_cache","hunt_state","person_profiles"]:
             c.execute(f"DELETE FROM {t}")
         c.execute("DELETE FROM profile WHERE id=1")
         c.execute("INSERT INTO profile(id,updated_at) VALUES(1,?)", (now_iso(),))
         c.execute("DELETE FROM settings")
+        _seed_person_profiles(c)
         c.commit()
     for d in (VAULT_DIR, GENERATED_DIR):
         if d.exists():

@@ -1,5 +1,42 @@
 # Changelog
 
+## v1.1.36 - Linked machines (admin inspection + remote fixes/upgrades), multi-profile accounts, upload progress everywhere
+
+### Added
+- **Linked machines (Settings → Linked machines — admin inspection):** this
+  machine's admin generates an inspector token (shown once, stored only as a
+  SHA-256 hash); another JobPilot registers this machine's address + token
+  and can fetch a **read-only diagnostic summary** (agent/scan health +
+  last-run errors, performance counts, blockers/issues, readiness —
+  email/AI/IMAP/Gmail/tunnel — profiles, recent activity; never any secret
+  values) and, crucially, **run admin actions without physical access**:
+  start a scan, rescore, pause/start the agent, start/stop the tunnel,
+  check for updates, and **ship an upgrade** (silent install from a
+  Setup.exe URL such as a GitHub Release, or the machine's configured
+  update source; data kept, app reopens upgraded). Tokens are
+  credstore-encrypted on the inspector, revocable instantly on the target,
+  and can never send mail, change settings or read CVs/passwords.
+- **Multiple person profiles under one account login (My Profile + sidebar
+  switcher + sign-in profile picker):** add profiles with their own fields,
+  CV and Career Vault documents (documents carry a profile owner; uploads,
+  matching CV text, attachments and the Vault all scope to the ACTIVE
+  profile). **Only one profile runs at a time** — switching is refused
+  mid-scan, and the incoming profile's rescore serializes on the agent scan
+  lock. Account password, SMTP/AI settings and shared jobs/applications
+  history stay account-wide; the legacy profile becomes "main" automatically.
+- **Per-model AI test/save/status:** every AI pool row now shows its own
+  status pill (✓ Configured / ✗ Not configured — missing… / ● Unsaved
+  changes / Saved · disabled) plus **Test this model** (tests the row as
+  typed; a blank key reuses the saved key for that base URL + model) and
+  **Save this model** (upserts only that row, preserving saved keys) buttons.
+- **Upload/parsing progress everywhere:** Vault batch uploads now show
+  per-file working/done/failed rows that stay visible (the category filter
+  resets so new files actually show), and the My Profile CV upload, wizard
+  CV upload, Vault re-parse and "Tailor a custom template from CV" flows get
+  a persistent status box with a moving bar + elapsed-seconds timer while
+  the server works, ending in a stayed ✓/✗ result (never a disappearing
+  toast alone).
+
 ## v1.1.35 - Permanent GitHub-task failure fixes: watchdog pause stand-down, new-key sync guard, Node 24 actions
 
 ### Fixes

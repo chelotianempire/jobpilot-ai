@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.1.37 - Sign-in screen: always-visible profile picker + create-a-second-profile
+
+### Fixed
+- **Sign-in (lock) screen now shows the profile picker always and can create
+  a second profile:** v1.1.36's picker was hidden (`display:none`) until more
+  than one profile already existed, and creating a profile was only possible
+  inside My Profile after sign-in — so from the sign-in page there was no way
+  to choose a profile or add one. The picker now renders whenever any profile
+  exists, and a "＋ Create a new profile instead" toggle on the lock screen
+  collects label/name/email. Creation stays password-first: the account
+  password is verified via unlock before `POST /api/profiles` runs (an
+  unauthenticated create is still refused 401), then the new profile is
+  switched to active and the app reloads into it, ready to fill in My Profile
+  and upload its CV.
+
 ## v1.1.36 - Linked machines (admin inspection + remote fixes/upgrades), multi-profile accounts, upload progress everywhere
 
 ### Added

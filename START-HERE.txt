@@ -1,4 +1,4 @@
-JobPilot AI v1.1.36 - quick start
+JobPilot AI v1.1.37 - quick start
 ================================
 
 1. Double-click JobPilotAI.exe
@@ -20,6 +20,10 @@ JobPilot AI v1.1.36 - quick start
    and scoring real jobs immediately, and keeps working when you close
    the browser. Use the Start/Pause button (top bar) and the pulse icon
    (status + what's running now) anytime.
+
+v1.1.37 adds: the sign-in screen now always shows the profile picker and a
+"Create a new profile instead" option (same account password; the new profile
+becomes active after sign-in).
 
 v1.1.36 adds: (1) Linked machines in Settings — an admin token lets another
 JobPilot's admin inspect this machine's performance/diagnostics read-only

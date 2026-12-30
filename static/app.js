@@ -2117,18 +2117,50 @@ async function init(){
     const ls = $("#lockScreen"); if(ls) ls.style.display = "grid";
     if(acct.name) $("#lockSub").textContent = `Signed in as ${acct.name} — enter your password.`;
     const lps = $("#lockProfile");
-    if(lps && (acct.profiles||[]).length > 1){
+    /* Picker is always shown (even with a single profile) so it is discoverable,
+       and a create-a-second-profile option sits right on the sign-in screen.
+       Creation still requires the account password: unlock is verified first,
+       so nobody who can merely reach this page can add a profile. */
+    if(lps && (acct.profiles||[]).length){
       $("#lockProfileWrap").style.display = "";
       lps.innerHTML = acct.profiles.map(p=>`<option value="${esc(p.id)}" ${p.active?"selected":""}>${esc(p.label)}${p.active?" ● active":""}</option>`).join("");
     }
+    let lockCreateMode = false;
+    const lct = $("#lockCreateToggle"), lcw = $("#lockCreateWrap"), lsub = $("#lockSubmit");
+    if(lct) lct.addEventListener("click", ()=>{
+      lockCreateMode = !lockCreateMode;
+      if(lcw) lcw.style.display = lockCreateMode ? "" : "none";
+      const pw = $("#lockProfileWrap"); if(pw) pw.style.display = lockCreateMode ? "none" : "";
+      lct.textContent = lockCreateMode ? "← Sign in as an existing profile instead" : "＋ Create a new profile instead";
+      if(lsub) lsub.textContent = lockCreateMode ? "Create profile & sign in" : "Sign in";
+      $("#lockErr").textContent = "";
+    });
     $("#lockForm").addEventListener("submit", async e=>{
       e.preventDefault();
+      const newBody = lockCreateMode ? {label: (($("#lockNewLabel")||{}).value||"").trim(),
+                                        full_name: (($("#lockNewName")||{}).value||"").trim(),
+                                        email: (($("#lockNewEmail")||{}).value||"").trim()} : null;
+      if(newBody && !Object.values(newBody).some(v=>String(v||"").trim())){
+        $("#lockErr").textContent = "Give the new profile at least a label or a name."; return;
+      }
       try{
         await api("/api/unlock",{method:"POST",body:JSON.stringify({password: $("#lockPass").value})});
-        const chosen = lps ? lps.value : "";
-        if(chosen && chosen !== acct.active_profile_id){
-          try{ await api("/api/profiles/"+chosen+"/switch",{method:"POST",body:JSON.stringify({rescore:true})}); }
-          catch(swErr){ $("#lockErr").textContent = "Signed in, but profile switch failed: " + swErr.message + " (use the sidebar switcher after sign-in)"; return; }
+        if(newBody){
+          let created = null;
+          try{
+            const cr = await api("/api/profiles",{method:"POST",body:JSON.stringify(newBody)});
+            created = cr.created || (cr.profiles||[]).find(p=>p.id && !(acct.profiles||[]).some(o=>o.id===p.id));
+          }catch(cErr){ $("#lockErr").textContent = "Signed in, but creating the profile failed: " + cErr.message + " (you can add it in My Profile → Profiles on this account)"; return; }
+          if(created && created.id){
+            try{ await api("/api/profiles/"+created.id+"/switch",{method:"POST",body:JSON.stringify({rescore:true})}); }
+            catch(swErr){ $("#lockErr").textContent = "Profile created and signed in, but switching to it failed: " + swErr.message + " (use the sidebar switcher after sign-in)"; return; }
+          }
+        }else{
+          const chosen = lps ? lps.value : "";
+          if(chosen && chosen !== acct.active_profile_id){
+            try{ await api("/api/profiles/"+chosen+"/switch",{method:"POST",body:JSON.stringify({rescore:true})}); }
+            catch(swErr){ $("#lockErr").textContent = "Signed in, but profile switch failed: " + swErr.message + " (use the sidebar switcher after sign-in)"; return; }
+          }
         }
         /* Reload into the CURRENT server build: a tab opened before an upgrade
            would otherwise keep running its stale in-memory JS (no new

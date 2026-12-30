@@ -448,6 +448,9 @@ encrypted linked-account tokens, remote admin actions).
 
 **Several people, one account login:** My Profile → *Profiles on this
 account* (or the sidebar switcher / sign-in picker) manages person profiles.
+The sign-in screen always shows the picker and a "Create a new profile
+instead" toggle — creation is password-first (unlock verifies before the
+profile is created), then the new profile becomes active.
 Each profile owns its fields, CV/Career Vault documents and its email setup
 (SMTP, Gmail OAuth, IMAP, signature, report address — blank until configured
 for that person, so sends are blocked rather than sent as someone else).

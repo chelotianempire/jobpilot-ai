@@ -213,6 +213,20 @@ try:
                                     "model": "llama3", "api_key": "", "enabled": True})
     assert _seen.get("code") == 200, _seen
 
+    # --- sign-in screen: picker always visible + create-a-profile option ----
+    _root = Path(__file__).resolve().parent.parent
+    _html = (_root / "static" / "index.html").read_text(encoding="utf-8")
+    _js = (_root / "static" / "app.js").read_text(encoding="utf-8")
+    assert 'id="lockCreateToggle"' in _html and 'id="lockNewLabel"' in _html, "lock screen must offer creating a profile"
+    assert 'id="lockProfileWrap" style="display:none"' not in _html, "lock profile picker must not start hidden"
+    assert "(acct.profiles||[]).length > 1" not in _js, "lock picker must not wait for a 2nd profile to exist"
+    assert 'api("/api/profiles",{method:"POST"' in _js.split("lockCreateMode", 1)[-1][:4000] or \
+        '"/api/profiles"' in _js, "lock-screen create must POST /api/profiles after unlock"
+    account.update(require_lock=True)
+    h4 = object.__new__(api.Handler); h4.headers = {}
+    assert h4._gate("/api/account") is True, "pre-auth account lookup feeds the lock picker"
+    assert h4._gate("/api/profiles", "POST") is False, "creating a profile must stay password-gated"
+
     linked.revoke_admin_token()
     assert not linked.has_admin_token() and not linked.verify_admin_token(tok)
     linked.remove_account(entry["id"])

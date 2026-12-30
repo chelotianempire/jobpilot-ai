@@ -526,10 +526,17 @@
     <h2>Welcome back to JobPilot</h2>
     <p class="hint mt mb" id="lockSub">Enter your account password to sign in.</p>
     <form id="lockForm" class="stack" style="gap:11px;text-align:left">
-      <div class="field" id="lockProfileWrap" style="display:none"><label>Sign in as profile (same account password)</label><select class="inp" id="lockProfile"></select></div>
+      <div class="field" id="lockProfileWrap"><label>Sign in as profile (same account password — only one profile runs at a time)</label><select class="inp" id="lockProfile"></select></div>
+      <div id="lockCreateWrap" style="display:none">
+        <div class="field"><label>New profile label *</label><input class="inp" id="lockNewLabel" placeholder="e.g. Amina — second profile" autocomplete="off"></div>
+        <div class="field"><label>Full name</label><input class="inp" id="lockNewName" placeholder="Person's full name" autocomplete="off"></div>
+        <div class="field"><label>Email</label><input class="inp" id="lockNewEmail" type="email" placeholder="person@example.com" autocomplete="off"></div>
+        <p class="hint">The new profile is added under this same account (same password). After sign-in it becomes the active profile — fill its fields in My Profile and upload its CV in Career Vault. Its email setup starts blank, so it can never send as another profile.</p>
+      </div>
       <div class="field"><label>Password</label><input class="inp" id="lockPass" type="password" autocomplete="current-password" required></div>
       <label style="display:flex;gap:8px;align-items:center;font-size:13px;color:var(--muted)"><input type="checkbox" onchange="document.getElementById('lockPass').type=this.checked?'text':'password'" style="width:15px;height:15px"> Show password</label>
-      <button class="btn" type="submit" style="justify-content:center">Sign in</button>
+      <button class="btn ghost sm" type="button" id="lockCreateToggle" style="justify-content:center">＋ Create a new profile instead</button>
+      <button class="btn" type="submit" id="lockSubmit" style="justify-content:center">Sign in</button>
       <p class="hint" id="lockErr" style="color:var(--red)"></p>
       <p class="hint">Locked out? Stop JobPilot and delete <span class="kbd">data\account.json</span> — your profile data is kept and setup runs again.</p>
     </form>

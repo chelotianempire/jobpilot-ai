@@ -457,6 +457,10 @@ profile uses the account password), and whenever it becomes active without
 finished setup it runs its own setup wizard — own password step when it has
 none yet, CV upload + parsing, career essentials, its own SMTP/IMAP — while
 shared account steps (AI models, tunnel) are skipped, never duplicated.
+Deleting a profile (as main) deletes that standalone account **entirely with
+all its data** — own password, fields, email setup and Vault documents/CV
+files — never merged into main (v1.1.39); shared jobs/applications history
+(by design account-wide) is unaffected.
 Each profile owns its fields, CV/Career Vault documents and its email setup
 (SMTP, Gmail OAuth, IMAP, signature, report address — blank until configured
 for that person, so sends are blocked rather than sent as someone else).

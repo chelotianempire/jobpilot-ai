@@ -502,8 +502,9 @@ async function changeProfilePassword(id, label){
   }catch(e){ toast(e.message, true); }
 }
 async function deleteProfile(id, label){
-  if(!confirm(`Delete profile "${label}"? Its documents move to the main profile (files are kept) and its profile fields are removed. This cannot be undone.`)) return;
-  try{ await api("/api/profiles/"+id,{method:"DELETE"}); toast("Profile deleted (its documents moved to the main profile)."); loadProfiles(); }
+  if(!confirm(`Delete the standalone account "${label}" ENTIRELY? Its own password, profile fields, email setup and ALL its Career Vault documents/CV (files on disk) are permanently deleted — nothing is merged into or kept under the main profile. Shared jobs/applications history stays. This cannot be undone.`)) return;
+  const wasActive = id === state.activeProfileId;
+  try{ await api("/api/profiles/"+id,{method:"DELETE"}); toast("Account deleted entirely with all its data."); if(wasActive){ location.reload(); } else { loadProfiles(); } }
   catch(e){ toast(e.message, true); }
 }
 

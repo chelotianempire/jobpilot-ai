@@ -1610,11 +1610,13 @@ class Handler(BaseHTTPRequestHandler):
     def _delete(self, path):
         m = re.match(r"^/api/profiles/([\w-]+)$", path)
         if m:
+            if m.group(1) == db.active_profile_id() and AGENT.scanning:
+                return self._err("a scan/rescore is running on this profile — wait for it to finish, then delete it", 409)
             try:
                 db.delete_profile(m.group(1))
             except Exception as e:
                 return self._err(str(e)[:300], 409)
-            db.log_activity("profile", "Profile deleted", "Its documents were moved to the main profile (files kept).")
+            db.log_activity("profile", f"Profile account deleted: {m.group(1)}", "The standalone account was deleted entirely with all its data (own password, fields, email setup, Vault documents/CV files) — nothing merged into main. Shared jobs/applications history stays.")
             return self._ok({"profiles": db.list_profiles(), "active_id": db.active_profile_id()})
         m = re.match(r"^/api/linked/([\w-]+)$", path)
         if m:

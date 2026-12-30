@@ -65,15 +65,24 @@ try:
     db.switch_profile(second["id"])
     assert db.get_profile()["skills"] == "Nursing, ICU", "second profile edits must persist in its snapshot"
 
-    # --- delete: main undeletable, docs move to main, files kept -------------
+    # --- delete: main undeletable; a profile account is deleted ENTIRELY -----
     try:
         db.delete_profile("main"); raise AssertionError("main must not be deletable")
     except ValueError:
         pass
     db.switch_profile("main")
     db.delete_profile(second["id"])
-    assert db.row("SELECT profile_ref FROM documents WHERE id=?", (d_two,))["profile_ref"] == "main"
+    assert db.row("SELECT id FROM documents WHERE id=?", (d_two,)) is None, "deleted account's documents must be deleted, not merged into main"
     assert all(p["id"] != second["id"] for p in db.list_profiles())
+    # deleting the ACTIVE profile switches back to main first, then deletes all
+    temp = db.create_profile("Temp Person", {"full_name": "Temp Person"})
+    d_temp = add_doc("temp-cv.txt", "CV / Resume", "Temp Person CV unique-temp-text", temp["id"])
+    db.switch_profile(temp["id"])
+    assert db.active_profile_id() == temp["id"]
+    db.delete_profile(temp["id"])
+    assert db.active_profile_id() == "main", "deleting the active profile must fall back to main"
+    assert db.row("SELECT id FROM documents WHERE id=?", (d_temp,)) is None
+    assert all(p["id"] != temp["id"] for p in db.list_profiles())
 
     # --- one profile run at a time: switch refused while scanning ------------
     h = object.__new__(api.Handler)

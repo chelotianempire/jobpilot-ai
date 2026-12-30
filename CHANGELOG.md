@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.1.39 - Deleting a profile deletes the entire account with all its data
+
+### Fixed
+- **Profile deletion is now total, never a merge into main:** deleting a
+  standalone profile (My Profile → Delete, as the main account) removes the
+  whole account — its row (own password, profile fields, per-person email
+  settings/secrets) **and** all its Career Vault documents and CV files on
+  disk. Previously its documents were moved to the main profile; that no
+  longer happens. Deleting the currently active profile switches back to
+  main first (refused mid-scan); the main profile itself remains
+  undeletable. Account-wide jobs/applications history is shared by design
+  and is unaffected, as it carries no per-profile ownership.
+
 ## v1.1.38 - Standalone profile accounts: own password each + per-profile setup wizard
 
 ### Added

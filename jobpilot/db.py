@@ -820,12 +820,24 @@ def rename_profile(pid, label):
     return get_person_profile(pid)
 
 def delete_profile(pid):
+    """Delete a standalone profile account ENTIRELY: its row (fields, per-person
+    email settings/secrets, own password) plus ALL its Vault documents and their
+    files on disk. Nothing is merged into or kept under the main profile.
+    Jobs/applications history is account-wide by design and is not per-profile
+    data, so it stays. The main profile itself can never be deleted. Deleting
+    the ACTIVE profile first switches back to main so nothing dangles."""
     _ensure_person_profiles()
     if pid == "main": raise ValueError("the main (first) profile cannot be deleted — rename it instead")
-    if pid == active_profile_id(): raise ValueError("switch to another profile before deleting the active one")
     if not row("SELECT id FROM person_profiles WHERE id=?", (pid,)): raise ValueError("profile not found")
-    # Their documents move to the main profile (files are kept, never deleted).
-    execute("UPDATE documents SET profile_ref='main' WHERE profile_ref=?", (pid,))
+    if pid == active_profile_id():
+        switch_profile("main")
+    for d in rows("SELECT * FROM documents WHERE profile_ref=?", (pid,)):
+        try:
+            p = resolve_document_path(d)
+            if p: p.unlink(missing_ok=True)
+        except Exception:
+            pass
+    execute("DELETE FROM documents WHERE profile_ref=?", (pid,))
     execute("DELETE FROM person_profiles WHERE id=?", (pid,))
     return True
 

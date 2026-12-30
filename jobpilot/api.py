@@ -585,7 +585,8 @@ class Handler(BaseHTTPRequestHandler):
             out = account_mod.public()
             out["locked_now"] = account_mod.locked() and not self._authed()
             try:
-                out["profiles"] = [{"id": p["id"], "label": p["label"], "active": bool(p["active"])}
+                out["profiles"] = [{"id": p["id"], "label": p["label"], "active": bool(p["active"]),
+                                    "has_password": bool(p.get("has_password"))}
                                    for p in db.list_profiles()]
                 out["active_profile_id"] = db.active_profile_id()
             except Exception:
@@ -775,12 +776,18 @@ class Handler(BaseHTTPRequestHandler):
             return self._ok(p)
         # -- person profiles: several profiles, one account login -------------
         if path == "/api/profiles":
+            _new_pw = str((body or {}).get("password") or "")
+            if _new_pw and len(_new_pw.strip()) < 8:
+                return self._err("the new profile's password must be at least 8 characters")
             try:
                 prof = db.create_profile((body or {}).get("label", ""), body or {})
+                if prof and _new_pw:
+                    # Standalone account: the new profile gets its OWN password.
+                    prof = db.set_profile_password(prof["id"], _new_pw)
             except Exception as e:
                 return self._err(str(e)[:300])
             _lbl = prof.get("label") if prof else "profile"
-            db.log_activity("profile", f"Profile added: {_lbl}", "New person profile added under this account (switch to it, then fill its fields + upload its CV).")
+            db.log_activity("profile", f"Profile added: {_lbl}", "New standalone profile account added" + (" with its own sign-in password" if _new_pw else " (no own password yet — set one in its setup wizard)") + " (switch to it, then its setup wizard fills its fields + CV).")
             return self._ok({"profiles": db.list_profiles(), "active_id": db.active_profile_id(),
                              "created": prof}, 201)
         m = re.match(r"^/api/profiles/([\w-]+)/switch$", path)
@@ -802,8 +809,13 @@ class Handler(BaseHTTPRequestHandler):
                              "profile": db.get_profile(), "rescoring": rescoring})
         m = re.match(r"^/api/profiles/([\w-]+)$", path)
         if m and self.command == "POST":
+            _pid, _b = m.group(1), (body or {})
             try:
-                return self._ok(db.rename_profile(m.group(1), (body or {}).get("label", "")))
+                if str(_b.get("password") or ""):
+                    out = db.set_profile_password(_pid, _b.get("password"))
+                    db.log_activity("account", f"Password set for profile {_pid}", "That profile now signs in with its own password (settings changes only).")
+                    return self._ok(out)
+                return self._ok(db.rename_profile(_pid, _b.get("label", "")))
             except Exception as e:
                 return self._err(str(e)[:300], 404)
         # -- linked machines (admin inspection of other installs) -------------
@@ -1416,12 +1428,20 @@ class Handler(BaseHTTPRequestHandler):
             _ip = self.client_address[0] if self.client_address else ""
             if _unlock_rate_limited(_ip):
                 return self._err("too many failed sign-in attempts — wait a few minutes and try again", 429)
-            if not account_mod.verify((body or {}).get("password","")):
+            _pw = (body or {}).get("password","")
+            _pid = str((body or {}).get("profile_id") or "").strip()
+            # Standalone profile accounts: signing in AS a profile that has its
+            # own password requires THAT password; the main profile (and legacy
+            # profiles without one) use the account password.
+            _ok = (db.verify_profile_password(_pid, _pw)
+                   if _pid and _pid != "main" and db.profile_has_password(_pid)
+                   else account_mod.verify(_pw))
+            if not _ok:
                 _unlock_failed(_ip)
-                return self._err("wrong password", 401)
+                return self._err("wrong password" + (f" for this profile" if _pid and _pid != "main" else ""), 401)
             _unlock_clear(_ip)
             tok = _secrets.token_hex(24); _SESSIONS.add(tok)
-            payload = _json({"unlocked": True})
+            payload = _json({"unlocked": True, "profile_id": _pid or db.active_profile_id()})
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Set-Cookie", f"jp_session={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000{_cookie_suffix(self.headers)}")

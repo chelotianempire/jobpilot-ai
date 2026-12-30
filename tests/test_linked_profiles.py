@@ -227,6 +227,25 @@ try:
     assert h4._gate("/api/account") is True, "pre-auth account lookup feeds the lock picker"
     assert h4._gate("/api/profiles", "POST") is False, "creating a profile must stay password-gated"
 
+    # --- standalone profile accounts: own password per profile (v1.1.38) -----
+    solo = db.create_profile("Solo Person", {"full_name": "Solo Person", "email": "solo@example.com"})
+    assert solo["has_password"] is False, solo
+    assert db.verify_profile_password(solo["id"], "anything123") is False, "no own password set -> never verifies"
+    try:
+        db.set_profile_password(solo["id"], "short"); assert False, "short password must be rejected"
+    except ValueError: pass
+    out = db.set_profile_password(solo["id"], "solopass123")
+    assert out["has_password"] is True and "password_hash" not in json.dumps(out), out
+    assert db.profile_has_password(solo["id"]) is True
+    assert db.verify_profile_password(solo["id"], "solopass123") is True
+    assert db.verify_profile_password(solo["id"], "wrongpass") is False
+    assert db.verify_profile_password(solo["id"], "longenoughpassword") is False, "main account password must not unlock a standalone profile"
+    # lock screen + wizard: own-password creation fields and profile-mode wizard
+    assert 'id="lockNewPass"' in _html and "lockNewPass2" in _js, "lock-screen create must collect the new profile's OWN password"
+    assert "wizProfileMode" in _js and "wizStepList" in _js, "new profiles must run the setup wizard in profile mode"
+    assert "profile_id: chosenPre" in _js, "sign-in must verify against the picked profile"
+    db.delete_profile(solo["id"])
+
     linked.revoke_admin_token()
     assert not linked.has_admin_token() and not linked.verify_admin_token(tok)
     linked.remove_account(entry["id"])

@@ -1,4 +1,4 @@
-JobPilot AI v1.1.37 - quick start
+JobPilot AI v1.1.38 - quick start
 ================================
 
 1. Double-click JobPilotAI.exe
@@ -21,8 +21,15 @@ JobPilot AI v1.1.37 - quick start
    the browser. Use the Start/Pause button (top bar) and the pulse icon
    (status + what's running now) anytime.
 
+v1.1.38 adds: every new profile is a STANDALONE account like the main one —
+its own sign-in password, and whenever it becomes active without setup it
+runs its own setup wizard (own password if not set yet, CV upload + parsing,
+career essentials, its own email setup). AI models/tunnel stay shared and
+are never duplicated. The sign-in screen's profile picker verifies each
+profile's own password.
+
 v1.1.37 adds: the sign-in screen now always shows the profile picker and a
-"Create a new profile instead" option (same account password; the new profile
+"Create a new profile instead" option (the new profile
 becomes active after sign-in).
 
 v1.1.36 adds: (1) Linked machines in Settings — an admin token lets another

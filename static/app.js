@@ -444,9 +444,9 @@ async function loadProfiles(){
   const list = $("#profileList");
   if(list) list.innerHTML = state.profiles.length ? state.profiles.map(p=>`
     <div class="row-between" style="gap:8px;border:1px solid var(--line);border-radius:10px;padding:9px 12px">
-      <span><b>${esc(p.label||p.full_name||"Profile")}</b> ${p.active?'<span class="pill green">Active — the one running</span>':'<span class="pill grey">Standby</span>'}
+      <span><b>${esc(p.label||p.full_name||"Profile")}</b> ${p.active?'<span class="pill green">Active — the one running</span>':'<span class="pill grey">Standby</span>'}${p.id!=="main"&&!p.has_password?' <span class="pill amber">No own password yet</span>':""}
       <span class="muted">${p.documents||0} document(s)${p.full_name?(" · "+esc(p.full_name)):""}${p.target_titles?(" · targets: "+esc(String(p.target_titles).slice(0,80))):""}</span></span>
-      <span style="display:flex;gap:6px;flex:none">${p.active?"":`<button class="btn sm" type="button" onclick="switchProfile('${esc(p.id)}')">Switch — run this profile</button>`}${p.id!=="main"&&!p.active?`<button class="btn danger sm" type="button" onclick="deleteProfile('${esc(p.id)}','${esc(p.label||"profile").replace(/'/g,"")}')">Delete</button>`:""}</span>
+      <span style="display:flex;gap:6px;flex:none">${p.active?"":`<button class="btn sm" type="button" onclick="switchProfile('${esc(p.id)}')">Switch — run this profile</button>`}${p.id!=="main"?`<button class="btn ghost sm" type="button" onclick="changeProfilePassword('${esc(p.id)}','${esc(p.label||"profile").replace(/'/g,"")}')">Its sign-in password</button>`:""}${p.id!=="main"&&!p.active?`<button class="btn danger sm" type="button" onclick="deleteProfile('${esc(p.id)}','${esc(p.label||"profile").replace(/'/g,"")}')">Delete</button>`:""}</span>
     </div>`).join("") : `<p class="hint">No profiles found.</p>`;
   const vh = $("#vaultProfileHint");
   if(vh){ const a = state.profiles.find(p=>p.active); vh.textContent = a ? `Documents shown belong to active profile: ${a.label||a.full_name||""} (uploads go to this profile)` : ""; }
@@ -454,7 +454,7 @@ async function loadProfiles(){
 }
 async function switchProfile(id){
   if(!id || id === state.activeProfileId) return;
-  if(!confirm("Switch the active profile? Only ONE profile runs at a time: the agent stops work on the current profile, this profile becomes active (its fields + CV/documents), and live jobs rescore against it in the background.")){ loadProfiles().catch(()=>{}); return; }
+  if(!confirm("Switch the active profile? Only ONE profile runs at a time: the agent stops work on the current profile, this profile becomes active (its fields + CV/documents), and live jobs rescore against it in the background. If this profile has no setup yet (blank essentials or no own password), its setup wizard will open.")){ loadProfiles().catch(()=>{}); return; }
   try{
     const r = await api("/api/profiles/"+id+"/switch",{method:"POST",body:JSON.stringify({rescore:true})});
     toast(r.rescoring ? "Profile switched — it is now the only one running; jobs are rescoring against it in the background." : "Profile switched — it is now the only one running.");
@@ -465,10 +465,39 @@ async function createProfile(){
   const label = ($("#newProfileLabel")||{}).value || "";
   const body = {label, full_name: (($("#newProfileName")||{}).value || "").trim(), email: (($("#newProfileEmail")||{}).value || "").trim()};
   if(!Object.values(body).some(v=>String(v||"").trim())){ toast("Give the new profile at least a label or a name.", true); return; }
+  const pw = (($("#newProfilePass")||{}).value || ""), pw2 = (($("#newProfilePass2")||{}).value || "");
+  if(pw || pw2){
+    if(pw.trim().length < 8){ toast("The new profile's password must be at least 8 characters.", true); return; }
+    if(pw !== pw2){ toast("The new profile's passwords do not match.", true); return; }
+    body.password = pw;
+  }
   try{
-    await api("/api/profiles",{method:"POST",body:JSON.stringify(body)});
-    ["newProfileLabel","newProfileName","newProfileEmail"].forEach(i=>{ const el=$("#"+i); if(el) el.value=""; });
-    toast("Profile added under this account. Switch to it, fill My Profile below, then upload its CV in Career Vault.");
+    const r = await api("/api/profiles",{method:"POST",body:JSON.stringify(body)});
+    ["newProfileLabel","newProfileName","newProfileEmail","newProfilePass","newProfilePass2"].forEach(i=>{ const el=$("#"+i); if(el) el.value=""; });
+    const createdId = r.created && r.created.id;
+    if(createdId){
+      /* Standalone account: switch to it so its setup wizard opens (own
+         password if blank above, CV parsing, essentials, its own email). */
+      try{
+        await api("/api/profiles/"+createdId+"/switch",{method:"POST",body:JSON.stringify({rescore:true})});
+        toast("Profile account added — opening its setup wizard…");
+        setTimeout(()=>location.reload(), 400);
+        return;
+      }catch(swErr){ toast("Profile added, but switching to it failed: " + swErr.message + " — use Switch below, its wizard will open.", true); }
+    }
+    loadProfiles();
+  }catch(e){ toast(e.message, true); }
+}
+async function changeProfilePassword(id, label){
+  const pw = prompt(`New sign-in password for "${label}" (at least 8 characters):`);
+  if(pw === null) return;
+  if(pw.trim().length < 8){ toast("Password must be at least 8 characters.", true); return; }
+  const pw2 = prompt("Confirm the new password:");
+  if(pw2 === null) return;
+  if(pw !== pw2){ toast("Passwords do not match.", true); return; }
+  try{
+    await api("/api/profiles/"+id,{method:"POST",body:JSON.stringify({password:pw})});
+    toast(`"${label}" now signs in with its own password.`);
     loadProfiles();
   }catch(e){ toast(e.message, true); }
 }
@@ -1783,16 +1812,42 @@ function wireCloudButtons(){
 
 /* ---- setup wizard ---- */
 let wizStep = 1;
+/* Profile mode (v1.1.38): a newly added profile is a standalone account like
+   the main one, so it runs the SAME wizard scoped to itself — its own
+   password step (only when it has none yet), CV parsing, essentials and its
+   own email (SMTP/IMAP). Shared account steps are skipped entirely: main
+   account & security (1, unless the password sub-step is needed), AI model
+   connection (2 — models are account-wide, never duplicated) and the
+   Cloudflare connect step (7 — the tunnel is account-wide). */
+let wizProfileMode = false, _wizHasPw = true, _wizProfileId = "";
+function wizStepList(){
+  if(!wizProfileMode) return [1,2,3,4,5,6,7];
+  return _wizHasPw ? [3,4,5,6] : [1,3,4,5,6];
+}
 const WIZ_LABELS = ["Account & security","Connect an AI model","CV auto-complete","Career profile essentials","Email sending (SMTP)","Optional extras","Connect & start"];
-function openWizard(){
+function openWizard(profileMode, opts){
   const ov = $("#wizardOverlay"); if(!ov) return;
-  ov.style.display = "grid"; wizStep = 1; showWizStep(); prefillWizard(); loadWizPresets();
+  wizProfileMode = !!profileMode;
+  _wizHasPw = !!(opts && opts.hasPassword);
+  _wizProfileId = (opts && opts.profileId) || state.activeProfileId || "";
+  const t = $("#wizTitle"); if(t) t.textContent = wizProfileMode ? "Set up this profile account" : "Set up JobPilot AI";
+  const p = $("#wizPill"); if(p) p.textContent = wizProfileMode ? "New profile setup" : "First-run setup";
+  /* Shared AI fields on the extras step: hidden (never duplicated) per profile */
+  ["wAiBase","wAiModel","wAiKey"].forEach(id=>{
+    const e = document.getElementById(id), f = e && e.closest(".field");
+    if(f) f.style.display = wizProfileMode ? "none" : "";
+  });
+  ov.style.display = "grid"; wizStep = wizStepList()[0]; showWizStep(); prefillWizard(); loadWizPresets();
 }
 async function prefillWizard(){
   try{
     const a = await api("/api/account");
     if(a.name) $("#wName").value = a.name; if(a.email) $("#wEmail").value = a.email;
     const p = await api("/api/profile");
+    if(wizProfileMode){
+      /* This person's own identity, never the main account's */
+      $("#wName").value = p.full_name || ""; $("#wEmail").value = p.email || "";
+    }
     const set = (id,v)=>{ const e=$(id); if(e && v) e.value=v; };
     set("#wLocation", p.location); set("#wSkills", p.skills); set("#wTargets", p.target_titles);
     set("#wSummary", p.summary); set("#wExperience", p.experience); set("#wEducation", p.education);
@@ -1810,13 +1865,21 @@ async function prefillWizard(){
   }catch(e){}
 }
 function showWizStep(){
+  const list = wizStepList(), idx = Math.max(0, list.indexOf(wizStep)), last = idx === list.length-1;
   $$(".wiz-step").forEach(s=>{ s.style.display = (+s.dataset.step === wizStep) ? "" : "none"; });
-  $("#wizStepLabel").textContent = `Step ${wizStep} of ${WIZ_LABELS.length} — ${WIZ_LABELS[wizStep-1]}${(wizStep===1||wizStep===4) ? " (mandatory)" : (wizStep===5 ? " (mandatory to send)" : " (optional)")}`;
-  $("#wizBar").style.width = (wizStep/WIZ_LABELS.length*100) + "%";
-  $("#wizBack").style.visibility = wizStep===1 ? "hidden" : "visible";
-  $("#wizSkip").style.display = [2,3,5,6,7].includes(wizStep) ? "" : "none";
+  if(wizStep===1){
+    /* Step 1 doubles as the new profile's own-password step in profile mode */
+    const av = $("#wizAvatarBlock"), lf = $("#wizLockField"), tt = $("#wizStep1Title");
+    if(av) av.style.display = wizProfileMode ? "none" : "";
+    if(lf) lf.style.display = wizProfileMode ? "none" : "";
+    if(tt) tt.innerHTML = wizProfileMode ? 'This profile\'s own account &amp; password <span class="pill red">Mandatory</span>' : '1 · Account &amp; security <span class="pill red">Mandatory</span>';
+  }
+  $("#wizStepLabel").textContent = `Step ${idx+1} of ${list.length} — ${WIZ_LABELS[wizStep-1]}${(wizStep===1||wizStep===4) ? " (mandatory)" : (wizStep===5 ? " (mandatory to send)" : " (optional)")}`;
+  $("#wizBar").style.width = ((idx+1)/list.length*100) + "%";
+  $("#wizBack").style.visibility = idx===0 ? "hidden" : "visible";
+  $("#wizSkip").style.display = (wizProfileMode ? [3,5].includes(wizStep) : [2,3,5,6,7].includes(wizStep)) ? "" : "none";
   $("#wizSkip").textContent = wizStep===5 ? "Skip for now (sending stays locked)" : (wizStep===7 ? "Use on this computer only" : "Skip this step");
-  $("#wizNext").textContent = wizStep===7 ? "Start using JobPilot" : "Continue";
+  $("#wizNext").textContent = last ? (wizProfileMode ? "Finish — use this profile" : "Start using JobPilot") : "Continue";
   if(wizStep===2) checkOnline();
   if(wizStep===4) loadProfessionTemplates();
   if(wizStep===7) refreshCloudStatus();
@@ -1825,10 +1888,12 @@ function showWizStep(){
     const emailSet = $("#wSmtpHost").value.trim() && $("#wSmtpFrom").value.trim();
     $("#wReview").innerHTML = `<div class="hint" style="background:#0a1120;border:1px solid var(--line);border-radius:11px;padding:12px">
       <b style="color:var(--text)">Review before finishing</b><br>
-      Account: ${esc($("#wName").value||"—")} &lt;${esc($("#wEmail").value||"—")}&gt; · Country: ${esc($("#wCountry").value||"—")}<br>
+      ${wizProfileMode
+        ? `Profile account: ${esc($("#wName").value||"—")} &lt;${esc($("#wEmail").value||"—")}&gt; · Country: ${esc($("#wCountry").value||"—")}${_wizHasPw ? "" : " · own password: set on step 1 ✓"}<br>`
+        : `Account: ${esc($("#wName").value||"—")} &lt;${esc($("#wEmail").value||"—")}&gt; · Country: ${esc($("#wCountry").value||"—")}<br>`}
       Profile: location ${esc($("#wLocation").value||"—")} · scope ${esc($("#wScope").value)}<br>
       Email sending: ${emailSet ? "configured ✓ (add the app password in Settings if not entered)" : "<span style='color:var(--amber)'>not set up — sending locked until Settings → Email is completed</span>"}<br>
-      After finishing, the agent starts scanning in the background.</div>`;
+      ${wizProfileMode ? "AI models and tunnel stay shared with the main account — nothing is duplicated. After finishing, this profile becomes the one running." : "After finishing, the agent starts scanning in the background."}</div>`;
   }
 }
 function wizValidate(){
@@ -1836,7 +1901,11 @@ function wizValidate(){
   if(wizStep===1){
     if(!v("#wName") || !v("#wEmail").includes("@")){ toast("Mandatory: enter your full name and a valid email.", true); return false; }
     const pw = $("#wPass").value;
-    if(pw || !acctHasPass){
+    if(wizProfileMode){
+      /* Standalone profile account: its OWN password is mandatory here */
+      if(pw.trim().length < 8){ toast("This profile's own password must be at least 8 characters (mandatory step).", true); return false; }
+      if(pw !== $("#wPass2").value){ toast("Passwords do not match.", true); return false; }
+    }else if(pw || !acctHasPass){
       if(pw.trim().length < 8){ toast("Password must be at least 8 characters (mandatory step).", true); return false; }
       if(pw !== $("#wPass2").value){ toast("Passwords do not match.", true); return false; }
     }
@@ -1947,10 +2016,14 @@ async function saveWizardData(){
   const btn = $("#wizNext"); const old = btn ? btn.innerHTML : "";
   if(btn){ btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Saving…'; }
   try{
-    const acctBody = {name: $("#wName").value.trim(), email: $("#wEmail").value.trim(),
-      require_lock: $("#wLock").checked, setup_complete: true};
-    if($("#wPass").value) acctBody.password = $("#wPass").value;
-    await api("/api/account",{method:"POST",body:JSON.stringify(acctBody)});
+    if(!wizProfileMode){
+      /* Full first-run only: the shared account identity + its password.
+         Profile mode NEVER touches the main account (name/email/password). */
+      const acctBody = {name: $("#wName").value.trim(), email: $("#wEmail").value.trim(),
+        require_lock: $("#wLock").checked, setup_complete: true};
+      if($("#wPass").value) acctBody.password = $("#wPass").value;
+      await api("/api/account",{method:"POST",body:JSON.stringify(acctBody)});
+    }
     const loc = $("#wLocation").value.trim();
     const country = $("#wCountry").value.trim() || (loc.includes(",") ? loc.rsplit(",",1).pop().trim() : "");
     state.profile = await api("/api/profile",{method:"POST",body:JSON.stringify({
@@ -1958,6 +2031,12 @@ async function saveWizardData(){
       home_country: country, apply_scope: $("#wScope").value, skills: $("#wSkills").value.trim(),
       target_titles: $("#wTargets").value.trim(), summary: $("#wSummary").value.trim(),
       experience: $("#wExperience").value.trim(), education: $("#wEducation").value.trim()})});
+    if(wizProfileMode && !_wizHasPw && $("#wPass").value){
+      /* Standalone profile account: persist its OWN sign-in password */
+      const pid = _wizProfileId || state.activeProfileId;
+      if(pid) await api("/api/profiles/"+pid,{method:"POST",body:JSON.stringify({password: $("#wPass").value})});
+      _wizHasPw = true;
+    }
     const sp = {};
     const put = (k,id)=>{ const e=$(id); if(e && e.value.trim()) sp[k]=e.value.trim(); };
     put("smtp_host","#wSmtpHost"); put("smtp_port","#wSmtpPort"); put("smtp_from","#wSmtpFrom");
@@ -1965,14 +2044,15 @@ async function saveWizardData(){
     if($("#wSmtpPass").value) sp.smtp_pass = $("#wSmtpPass").value;
     put("imap_host","#wImapHost"); put("imap_user","#wImapUser");
     if($("#wImapPass").value) sp.imap_pass = $("#wImapPass").value;
-    const aiBase2 = $("#wAiBase2") ? $("#wAiBase2").value.trim() : "";
-    const aiModel2 = $("#wAiModel2") ? $("#wAiModel2").value.trim() : "";
+    const aiBase2 = !wizProfileMode && $("#wAiBase2") ? $("#wAiBase2").value.trim() : "";
+    const aiModel2 = !wizProfileMode && $("#wAiModel2") ? $("#wAiModel2").value.trim() : "";
     if(aiBase2 && aiModel2){
       const entry = (wizAiEntry && wizAiEntry.base_url===aiBase2 && wizAiEntry.model===aiModel2) ? wizAiEntry
         : {id:"wizard-ai", label:((($("#wAiPreset")||{}).selectedOptions||[])[0]?.textContent||"My model").split(" — ")[0],
            base_url:aiBase2, model:aiModel2, api_key:$("#wAiKey2").value, enabled:true};
       sp.ai_models_pool = JSON.stringify(wizMergePool(entry).pool);
-    } else {
+    } else if(!wizProfileMode) {
+      /* AI models are account-wide: a profile wizard never touches them */
       put("ai_base_url","#wAiBase"); put("ai_model","#wAiModel");
       if($("#wAiKey").value) sp.ai_api_key = $("#wAiKey").value;
     }
@@ -1986,7 +2066,9 @@ async function saveWizardData(){
 async function finishWizard(alreadySaved){
   if(!alreadySaved && !(await saveWizardData())) return;
   $("#wizardOverlay").style.display = "none";
-  toast("Setup complete — welcome to JobPilot AI. The agent is finding jobs in the background.");
+  toast(wizProfileMode
+    ? "Profile setup complete — this standalone profile is now the one running, with its own password, CV/documents and email setup. AI models stay shared."
+    : "Setup complete — welcome to JobPilot AI. The agent is finding jobs in the background.");
   loadAccountMeta(); loadSettings(); refreshDashMeta();
   if(state.view==="profile") loadProfile(); else go("overview");
   scanNow();
@@ -2123,7 +2205,7 @@ async function init(){
        so nobody who can merely reach this page can add a profile. */
     if(lps && (acct.profiles||[]).length){
       $("#lockProfileWrap").style.display = "";
-      lps.innerHTML = acct.profiles.map(p=>`<option value="${esc(p.id)}" ${p.active?"selected":""}>${esc(p.label)}${p.active?" ● active":""}</option>`).join("");
+      lps.innerHTML = acct.profiles.map(p=>`<option value="${esc(p.id)}" ${p.active?"selected":""}>${esc(p.label)}${p.active?" ● active":""}${p.id!=="main"?(p.has_password?" — own password":" — account password"):""}</option>`).join("");
     }
     let lockCreateMode = false;
     const lct = $("#lockCreateToggle"), lcw = $("#lockCreateWrap"), lsub = $("#lockSubmit");
@@ -2133,6 +2215,8 @@ async function init(){
       const pw = $("#lockProfileWrap"); if(pw) pw.style.display = lockCreateMode ? "none" : "";
       lct.textContent = lockCreateMode ? "← Sign in as an existing profile instead" : "＋ Create a new profile instead";
       if(lsub) lsub.textContent = lockCreateMode ? "Create profile & sign in" : "Sign in";
+      const lpl = $("#lockPassLabel");
+      if(lpl) lpl.textContent = lockCreateMode ? "Your CURRENT account password (authorizes creating the new standalone account)" : "Password";
       $("#lockErr").textContent = "";
     });
     $("#lockForm").addEventListener("submit", async e=>{
@@ -2143,8 +2227,21 @@ async function init(){
       if(newBody && !Object.values(newBody).some(v=>String(v||"").trim())){
         $("#lockErr").textContent = "Give the new profile at least a label or a name."; return;
       }
+      if(newBody){
+        /* The new standalone account gets its OWN password (checked here and
+           again server-side); the password field below only AUTHORIZES the
+           creation with the current account password. */
+        const npw = ($("#lockNewPass")||{}).value || "", npw2 = (($("#lockNewPass2")||{}).value || "");
+        if(npw.trim().length < 8){ $("#lockErr").textContent = "The new profile's own password must be at least 8 characters."; return; }
+        if(npw !== npw2){ $("#lockErr").textContent = "The new profile's passwords do not match."; return; }
+        newBody.password = npw;
+      }
       try{
-        await api("/api/unlock",{method:"POST",body:JSON.stringify({password: $("#lockPass").value})});
+        /* Sign-in as a picked profile: unlock verifies THAT profile's own
+           password when it has one (main/legacy: the account password).
+           Create mode: unlock verifies the authorizing account password. */
+        const chosenPre = !newBody && lps ? lps.value : "";
+        await api("/api/unlock",{method:"POST",body:JSON.stringify({password: $("#lockPass").value, profile_id: chosenPre})});
         if(newBody){
           let created = null;
           try{
@@ -2342,17 +2439,22 @@ async function bootApp(){
   const rlb = $("#reparseLatestBtn"); if(rlb) rlb.onclick = reparseLatest;
   const qab = $("#quitAppBtn"); if(qab) qab.onclick = quitApp;
   $("#wCvInput").onchange = e=>{ wizardUploadCV(e.target.files[0]); e.target.value = ""; };
-  $("#wizBack").onclick = ()=>{ if(wizStep>1){ wizStep--; showWizStep(); } };
+  $("#wizBack").onclick = ()=>{
+    const l = wizStepList(), i = l.indexOf(wizStep);
+    if(i>0){ wizStep = l[i-1]; showWizStep(); }
+  };
   $("#wizSkip").onclick = async ()=>{
-    if(wizStep>=7) finishWizard(true);
+    const l = wizStepList(), last = wizStep === l[l.length-1];
+    if(last) finishWizard(!wizProfileMode);
     else if(wizStep===6){ if(await saveWizardData()){ wizStep=7; showWizStep(); } }
-    else { wizStep++; showWizStep(); }
+    else { wizStep = l[l.indexOf(wizStep)+1]; showWizStep(); }
   };
   $("#wizNext").onclick = async ()=>{
     if(!wizValidate()) return;
-    if(wizStep===6){ if(await saveWizardData()){ wizStep=7; showWizStep(); } }
-    else if(wizStep>=7) finishWizard(true);
-    else { wizStep++; showWizStep(); }
+    const l = wizStepList(), last = wizStep === l[l.length-1];
+    if(last) finishWizard(!wizProfileMode);
+    else if(wizStep===6){ if(await saveWizardData()){ wizStep=7; showWizStep(); } }
+    else { wizStep = l[l.indexOf(wizStep)+1]; showWizStep(); }
   };
   $("#exportBtn").onclick = async ()=>{
     const data = await api("/api/export");
@@ -2370,5 +2472,22 @@ async function bootApp(){
   const acct = await loadAccountMeta();
   checkNewNotifications();
   if(acct && !acct.setup_complete) openWizard();
+  else if(acct){
+    /* A freshly added standalone profile that has not finished setup (blank
+       essentials and/or no own password yet) opens ITS setup wizard whenever
+       it becomes active — after lock-screen creation, in-app creation, or a
+       sidebar switch. Shared steps (AI models, tunnel) are skipped there. */
+    const actP = (acct.profiles||[]).find(p=>p.active);
+    if(actP && actP.id && actP.id!=="main"){
+      try{
+        const p = await api("/api/profile");
+        const blank = !(p.location||"").trim() && !(p.skills||"").trim() && !(p.target_titles||"").trim();
+        if(blank || !actP.has_password){
+          await loadProfiles().catch(()=>{});
+          openWizard(true, {hasPassword: !!actP.has_password, profileId: actP.id});
+        }
+      }catch(e){}
+    }
+  }
 }
 document.addEventListener("DOMContentLoaded", init);

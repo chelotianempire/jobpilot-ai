@@ -83,15 +83,17 @@
     <section class="view" id="view-profile">
       <div class="card mb">
         <div class="row-between"><div><h3>Profiles on this account</h3>
-        <p class="hint">One account login, several person profiles — each with its own fields, CV, Career Vault documents <b>and its own email setup</b> (SMTP, Gmail, IMAP, signature, report address — blank until configured for that person, so nobody ever sends as somebody else). <b>Only one profile runs at a time:</b> switch (sidebar or below), the agent retargets to that profile and live jobs rescore against it. Only the account password, tunnel and AI models stay shared.</p></div></div>
+        <p class="hint">Each profile here is a <b>standalone account like the main one</b> — its own sign-in password, its own fields, CV, Career Vault documents <b>and its own email setup</b> (SMTP, Gmail, IMAP, signature, report address — blank until configured for that person, so nobody ever sends as somebody else). Adding one switches to it and opens its setup wizard (essentials, CV parsing, email — AI models and other shared account settings are not duplicated). <b>Only one profile runs at a time:</b> switch (sidebar or below), the agent retargets to that profile and live jobs rescore against it.</p></div></div>
         <div id="profileList" class="stack mt"></div>
         <div class="grid3 mt">
           <div class="field"><label>New profile label</label><input class="inp" id="newProfileLabel" placeholder="e.g. Amina — second profile"></div>
           <div class="field"><label>Full name (optional starter)</label><input class="inp" id="newProfileName" placeholder="Person's full name"></div>
           <div class="field"><label>Email (optional starter)</label><input class="inp" id="newProfileEmail" type="email" placeholder="person@example.com"></div>
+          <div class="field"><label>Its own password (optional)</label><input class="inp" id="newProfilePass" type="password" autocomplete="new-password" placeholder="Mandatory in its wizard if left blank"></div>
+          <div class="field"><label>Confirm password</label><input class="inp" id="newProfilePass2" type="password" autocomplete="new-password"></div>
         </div>
-        <div class="mt"><button class="btn sm" type="button" id="addProfileBtn">Add profile</button>
-        <span class="hint">After adding: Switch to it, fill the form below, then upload its CV in Career Vault (documents belong to the active profile).</span></div>
+        <div class="mt"><button class="btn sm" type="button" id="addProfileBtn">Add profile &amp; run its setup wizard</button>
+        <span class="hint">After adding: it becomes active and its setup wizard opens (own password if blank above, CV upload + parsing, essentials, its own email). Documents belong to the active profile.</span></div>
       </div>
       <div class="card mb">
         <div class="row-between"><div><h3>Career profile</h3><p class="hint">Only facts you save here are used in applications. Blank = omitted, never guessed.</p></div><span class="pill violet" id="profilePct">0% complete</span></div>
@@ -526,14 +528,16 @@
     <h2>Welcome back to JobPilot</h2>
     <p class="hint mt mb" id="lockSub">Enter your account password to sign in.</p>
     <form id="lockForm" class="stack" style="gap:11px;text-align:left">
-      <div class="field" id="lockProfileWrap"><label>Sign in as profile (same account password — only one profile runs at a time)</label><select class="inp" id="lockProfile"></select></div>
+      <div class="field" id="lockProfileWrap"><label>Sign in as profile (each standalone profile uses its own password — only one runs at a time)</label><select class="inp" id="lockProfile"></select></div>
       <div id="lockCreateWrap" style="display:none">
-        <div class="field"><label>New profile label *</label><input class="inp" id="lockNewLabel" placeholder="e.g. Amina — second profile" autocomplete="off"></div>
+        <div class="field"><label>New account label *</label><input class="inp" id="lockNewLabel" placeholder="e.g. Amina — second account" autocomplete="off"></div>
         <div class="field"><label>Full name</label><input class="inp" id="lockNewName" placeholder="Person's full name" autocomplete="off"></div>
         <div class="field"><label>Email</label><input class="inp" id="lockNewEmail" type="email" placeholder="person@example.com" autocomplete="off"></div>
-        <p class="hint">The new profile is added under this same account (same password). After sign-in it becomes the active profile — fill its fields in My Profile and upload its CV in Career Vault. Its email setup starts blank, so it can never send as another profile.</p>
+        <div class="field"><label>This profile's OWN password *</label><input class="inp" id="lockNewPass" type="password" autocomplete="new-password" placeholder="At least 8 characters — its standalone sign-in password"></div>
+        <div class="field"><label>Confirm its password *</label><input class="inp" id="lockNewPass2" type="password" autocomplete="new-password"></div>
+        <p class="hint">The new profile is a <b>standalone account like the main one</b>, with its own password, its own setup wizard (essentials, CV parsing, email setup) after sign-in, and its own documents. Shared account things — AI models, tunnel, settings — are not duplicated. Creating it is authorized by YOUR current account password below.</p>
       </div>
-      <div class="field"><label>Password</label><input class="inp" id="lockPass" type="password" autocomplete="current-password" required></div>
+      <div class="field"><label id="lockPassLabel">Password</label><input class="inp" id="lockPass" type="password" autocomplete="current-password" required></div>
       <label style="display:flex;gap:8px;align-items:center;font-size:13px;color:var(--muted)"><input type="checkbox" onchange="document.getElementById('lockPass').type=this.checked?'text':'password'" style="width:15px;height:15px"> Show password</label>
       <button class="btn ghost sm" type="button" id="lockCreateToggle" style="justify-content:center">＋ Create a new profile instead</button>
       <button class="btn" type="submit" id="lockSubmit" style="justify-content:center">Sign in</button>
@@ -546,11 +550,11 @@
 <!-- First-run setup wizard -->
 <div id="wizardOverlay" class="wizard" style="display:none">
   <div class="wizardbox">
-    <div class="row-between"><div><h2>Set up JobPilot AI</h2><p class="hint mt" id="wizStepLabel">Step 1 of 5</p></div><span class="pill violet">First-run setup</span></div>
+    <div class="row-between"><div><h2 id="wizTitle">Set up JobPilot AI</h2><p class="hint mt" id="wizStepLabel">Step 1 of 5</p></div><span class="pill violet" id="wizPill">First-run setup</span></div>
     <div class="progress mt mb"><i id="wizBar" style="width:20%"></i></div>
     <div class="wiz-step" data-step="1">
-      <h3 class="mb">1 · Account &amp; security <span class="pill red">Mandatory</span></h3>
-      <div style="display:flex;gap:14px;align-items:center" class="mb">
+      <h3 class="mb" id="wizStep1Title">1 · Account &amp; security <span class="pill red">Mandatory</span></h3>
+      <div id="wizAvatarBlock" style="display:flex;gap:14px;align-items:center" class="mb">
         <img id="wizAvatarPrev" style="display:none;width:64px;height:64px;border-radius:50%;object-fit:cover;border:1px solid var(--line)" alt="Preview">
         <div><input type="file" id="wizAvatarInput" accept="image/*" hidden><button class="btn ghost sm" type="button" id="wizAvatarBtn">Upload profile picture</button><div class="hint mt">Optional — PNG/JPG, shown in the top bar.</div></div>
       </div>
@@ -560,7 +564,7 @@
         <div class="field"><label>Country</label><div class="countrywrap"><input class="inp" id="wCountry" placeholder="Start typing — e.g. Kenya" autocomplete="off"><div class="countrydrop" id="wCountryDrop" style="display:none"></div></div></div>
         <div class="field"><label>Password *</label><input class="inp" id="wPass" type="password" autocomplete="new-password" placeholder="At least 8 characters"></div>
         <div class="field"><label>Confirm password *</label><input class="inp" id="wPass2" type="password" autocomplete="new-password"></div>
-        <div class="field"><label>App lock</label><label style="display:flex;gap:8px;align-items:center;font-size:13.5px;padding:9px 0"><input type="checkbox" id="wLock" checked style="width:16px;height:16px"> Require password when opening JobPilot</label></div>
+        <div class="field" id="wizLockField"><label>App lock</label><label style="display:flex;gap:8px;align-items:center;font-size:13.5px;padding:9px 0"><input type="checkbox" id="wLock" checked style="width:16px;height:16px"> Require password when opening JobPilot</label></div>
       </div>
       <p class="hint mt">The password is stored hashed on this device only. It protects a cloud deployment too — set a strong one if you'll deploy.</p>
     </div>

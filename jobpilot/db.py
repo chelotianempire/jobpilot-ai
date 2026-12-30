@@ -1,5 +1,5 @@
 """Local SQLite store for JobPilot AI (standalone, single-user)."""
-import json, os, re, sqlite3, sys, threading, uuid
+import hashlib, json, os, re, secrets, sqlite3, sys, threading, uuid
 from datetime import datetime, timedelta, timezone
 
 from . import credstore
@@ -91,7 +91,8 @@ def init_schema(c):
       automation_mode TEXT DEFAULT 'hybrid', match_threshold INTEGER DEFAULT 55,
       updated_at TEXT DEFAULT '');
     CREATE TABLE IF NOT EXISTS person_profiles(id TEXT PRIMARY KEY, label TEXT DEFAULT '',
-      data TEXT DEFAULT '{}', settings TEXT DEFAULT '', created_at TEXT DEFAULT '', updated_at TEXT DEFAULT '');
+      data TEXT DEFAULT '{}', settings TEXT DEFAULT '', password_hash TEXT DEFAULT '',
+      password_salt TEXT DEFAULT '', created_at TEXT DEFAULT '', updated_at TEXT DEFAULT '');
     CREATE TABLE IF NOT EXISTS documents(id TEXT PRIMARY KEY, filename TEXT, category TEXT,
       mime TEXT, size INTEGER, storage_path TEXT, extracted_text TEXT DEFAULT '',
       extraction_status TEXT DEFAULT '', verified INTEGER DEFAULT 0,
@@ -169,7 +170,12 @@ def init_schema(c):
                    # each vault document belongs to one person profile. Existing
                    # documents belong to the legacy 'main' profile.
                    "ALTER TABLE documents ADD COLUMN profile_ref TEXT DEFAULT 'main'",
-                   "ALTER TABLE person_profiles ADD COLUMN settings TEXT DEFAULT ''"):
+                   "ALTER TABLE person_profiles ADD COLUMN settings TEXT DEFAULT ''",
+                   # Standalone per-profile accounts (v1.1.38): each non-main
+                   # profile can carry its OWN sign-in password (PBKDF2 like
+                   # the account password); main keeps using account.json.
+                   "ALTER TABLE person_profiles ADD COLUMN password_hash TEXT DEFAULT ''",
+                   "ALTER TABLE person_profiles ADD COLUMN password_salt TEXT DEFAULT ''"):
         try: c.execute(stmt)
         except sqlite3.OperationalError: pass
     _seed_person_profiles(c)
@@ -724,6 +730,7 @@ def _person_public(r, active_id):
     pid = r.get("id") or ""
     dref = row("SELECT COUNT(*) c FROM documents WHERE profile_ref=? OR (profile_ref='' AND ?='main')", (pid, pid)) or {}
     return {"id": pid, "label": label or str(data.get("full_name") or pid),
+            "has_password": bool((r.get("password_hash") or "").strip()),
             "full_name": data.get("full_name") or "", "email": data.get("email") or "",
             "target_titles": data.get("target_titles") or "",
             "home_country": data.get("home_country") or "",
@@ -754,6 +761,42 @@ def create_profile(label="", patch=None):
     execute("INSERT INTO person_profiles(id,label,data,settings,created_at,updated_at) VALUES(?,?,?,?,?,?)",
             (pid, label, json.dumps(data), blank_settings, ts, ts))
     return get_person_profile(pid)
+
+# -- standalone per-profile passwords (v1.1.38) --------------------------------
+# A non-main profile is a standalone account like the main one: it can carry
+# its OWN sign-in password (PBKDF2, same parameters as account.py). The main
+# profile keeps using the account.json password; a profile without its own
+# password falls back to the account password at sign-in (legacy behavior).
+
+def _profile_pw_hash(password, salt=None):
+    salt = salt or secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", (password or "").strip().encode(), bytes.fromhex(salt), 240_000)
+    return salt, dk.hex()
+
+def profile_has_password(pid):
+    r = row("SELECT password_hash FROM person_profiles WHERE id=?", (pid,))
+    return bool(r and (r.get("password_hash") or "").strip())
+
+def set_profile_password(pid, password):
+    """Set a profile's own sign-in password. Raises ValueError if too short
+    or the profile does not exist. Returns the public profile dict."""
+    _ensure_person_profiles()
+    if not row("SELECT id FROM person_profiles WHERE id=?", (pid,)):
+        raise ValueError("profile not found")
+    if len(str(password or "").strip()) < 8:
+        raise ValueError("password must be at least 8 characters")
+    salt, h = _profile_pw_hash(password)
+    execute("UPDATE person_profiles SET password_hash=?,password_salt=?,updated_at=? WHERE id=?",
+            (h, salt, now_iso(), pid))
+    return get_person_profile(pid)
+
+def verify_profile_password(pid, password):
+    """True only when the profile HAS its own password and it matches."""
+    r = row("SELECT password_hash,password_salt FROM person_profiles WHERE id=?", (pid,))
+    if not r or not (r.get("password_hash") or "").strip():
+        return False
+    _salt, h = _profile_pw_hash(password or "", r.get("password_salt") or "")
+    return secrets.compare_digest(h, r["password_hash"])
 
 def switch_profile(pid):
     _ensure_person_profiles()

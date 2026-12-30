@@ -1,5 +1,28 @@
 # Changelog
 
+## v1.1.38 - Standalone profile accounts: own password each + per-profile setup wizard
+
+### Added
+- **Each new profile is a complete standalone account, like the main one —
+  with its OWN sign-in password.** `person_profiles` gains a PBKDF2
+  password (same scheme as the account password); the sign-in picker's
+  unlock verifies the picked profile's own password (the main profile and
+  legacy profiles without one still use the account password). The
+  lock-screen "create a new profile" flow now collects the new account's
+  own password (current account password only authorizes creation), the
+  in-app add-profile form accepts one too, and My Profile → *Its sign-in
+  password* sets/changes it later (`POST /api/profiles/<id>`).
+- **New profiles run the setup wizard scoped to themselves:** whenever a
+  non-main profile becomes active without finished setup (blank essentials
+  and/or no own password — after lock-screen creation, in-app creation, or a
+  sidebar switch), the wizard opens in profile mode: its own password step
+  (only when it has none yet), CV upload + parsing into ITS Career Vault,
+  career essentials + profession templates, its own SMTP step and IMAP
+  extras. Shared account steps are skipped and never duplicated — AI model
+  connection (models are account-wide) and the Cloudflare tunnel step stay
+  main-account only; a profile-mode save never touches the main account
+  identity or password.
+
 ## v1.1.37 - Sign-in screen: always-visible profile picker + create-a-second-profile
 
 ### Fixed

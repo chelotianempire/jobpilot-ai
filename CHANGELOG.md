@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.1.40 - Sign-in screen subtitle follows the picked profile account
+
+### Fixed
+- **No more misleading "Signed in as \<main account\>" on the lock screen:**
+  with several standalone profile accounts, the subtitle now starts neutral
+  ("Choose the profile account you're signing in as…") and updates with the
+  picker selection — `Signing in to the "\<label\>" account — enter its own
+  password` (or "the account password" for main/legacy profiles) — and
+  switches to a creation message while the create-a-profile form is open.
+
 ## v1.1.39 - Deleting a profile deletes the entire account with all its data
 
 ### Fixed

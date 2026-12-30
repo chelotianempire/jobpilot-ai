@@ -251,6 +251,8 @@ try:
     assert db.verify_profile_password(solo["id"], "longenoughpassword") is False, "main account password must not unlock a standalone profile"
     # lock screen + wizard: own-password creation fields and profile-mode wizard
     assert 'id="lockNewPass"' in _html and "lockNewPass2" in _js, "lock-screen create must collect the new profile's OWN password"
+    assert "Signed in as ${acct.name}" not in _js, "lock screen must not claim the main account's identity with multiple profiles"
+    assert "Signing in to the" in _js and "updLockSub" in _js, "lock subtitle must follow the picked profile account"
     assert "wizProfileMode" in _js and "wizStepList" in _js, "new profiles must run the setup wizard in profile mode"
     assert "profile_id: chosenPre" in _js, "sign-in must verify against the picked profile"
     db.delete_profile(solo["id"])

@@ -2198,7 +2198,9 @@ async function init(){
   try{ acct = await api("/api/account"); }catch(e){}
   if(acct && acct.locked_now){
     const ls = $("#lockScreen"); if(ls) ls.style.display = "grid";
-    if(acct.name) $("#lockSub").textContent = `Signed in as ${acct.name} — enter your password.`;
+    /* Never claim a single identity up front: with several standalone profile
+       accounts the subtitle follows the picker's selection (below). */
+    $("#lockSub").textContent = "Choose the profile account you're signing in as, then enter its password.";
     const lps = $("#lockProfile");
     /* Picker is always shown (even with a single profile) so it is discoverable,
        and a create-a-second-profile option sits right on the sign-in screen.
@@ -2209,6 +2211,20 @@ async function init(){
       lps.innerHTML = acct.profiles.map(p=>`<option value="${esc(p.id)}" ${p.active?"selected":""}>${esc(p.label)}${p.active?" ● active":""}${p.id!=="main"?(p.has_password?" — own password":" — account password"):""}</option>`).join("");
     }
     let lockCreateMode = false;
+    const updLockSub = ()=>{
+      const el = $("#lockSub"); if(!el) return;
+      if(lockCreateMode){
+        el.textContent = "Creating a new standalone profile account — authorize with your current account password below, and set the new account's own password above.";
+        return;
+      }
+      const profs = acct.profiles || [];
+      const sel = profs.find(p=>p.id===(lps ? lps.value : "")) || profs.find(p=>p.active) || profs[0];
+      if(!sel){ el.textContent = "Enter your account password to sign in."; return; }
+      const own = sel.id!=="main" && sel.has_password;
+      el.textContent = `Signing in to the "${sel.label}" account — enter ${own ? "its own password" : "the account password"}.`;
+    };
+    updLockSub();
+    if(lps) lps.onchange = updLockSub;
     const lct = $("#lockCreateToggle"), lcw = $("#lockCreateWrap"), lsub = $("#lockSubmit");
     if(lct) lct.addEventListener("click", ()=>{
       lockCreateMode = !lockCreateMode;
@@ -2218,6 +2234,7 @@ async function init(){
       if(lsub) lsub.textContent = lockCreateMode ? "Create profile & sign in" : "Sign in";
       const lpl = $("#lockPassLabel");
       if(lpl) lpl.textContent = lockCreateMode ? "Your CURRENT account password (authorizes creating the new standalone account)" : "Password";
+      updLockSub();
       $("#lockErr").textContent = "";
     });
     $("#lockForm").addEventListener("submit", async e=>{

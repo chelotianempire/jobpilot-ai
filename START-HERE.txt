@@ -1,4 +1,4 @@
-JobPilot AI v1.1.39 - quick start
+JobPilot AI v1.1.40 - quick start
 ================================
 
 1. Double-click JobPilotAI.exe
@@ -20,6 +20,11 @@ JobPilot AI v1.1.39 - quick start
    and scoring real jobs immediately, and keeps working when you close
    the browser. Use the Start/Pause button (top bar) and the pulse icon
    (status + what's running now) anytime.
+
+v1.1.40 adds: the sign-in screen no longer claims one identity up front —
+its subtitle follows the profile account you pick ("Signing in to the ..."
+account — enter its own/account password), and switches to a creation
+message in create mode.
 
 v1.1.39 adds: deleting a profile deletes the entire standalone account with
 all its data (own password, fields, email setup, Vault documents/CV files) —

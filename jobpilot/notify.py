@@ -27,8 +27,9 @@ def _toast_windows(title, body):
     avatar_uri = ""
     try:
         from . import account as _acct
-        f = _acct.avatar_file()
-        if f: avatar_uri = f.resolve().as_uri()
+        if db.active_profile_id() == "main":  # account avatar is main's; other consoles use the brand mark
+            f = _acct.avatar_file()
+            if f: avatar_uri = f.resolve().as_uri()
     except Exception:
         pass
     if not avatar_uri: avatar_uri = _brand_avatar_uri()

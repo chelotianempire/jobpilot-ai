@@ -365,6 +365,36 @@ try:
             _AG.set_enabled(False)
             cloudsync._sched_cache.update(at=0.0, state="unknown")
 
+        # --- per-profile cloud guards: main's cloud schedule only excludes MAIN
+        # locally; another profile runs locally regardless (and never pauses
+        # the schedule, publishes the lease, or syncs the bundle).
+        _other = db.create_profile("Other Person", {"full_name": "Other Person"})
+        db.switch_profile(_other["id"])
+        _gh_state["schedule"] = "active"
+        _gh_state["runs"] = [{"run_number": 9, "status": "queued", "conclusion": None, "html_url": "x"}]
+        assert cloudsync.local_scan_block_reason() == "", "other profile must not be blocked by main's cloud run"
+        _AG.scan_async = lambda why="manual": None
+        try:
+            _AG.set_enabled(True)
+            assert _AG.enabled()
+            assert _gh_state["schedule"] == "active", "local start by another profile must not pause main's schedule"
+            assert cloudsync.publish_local_executor_state(True, True, force=True) is False
+            assert cloudsync.sync_up().get("ok") is False
+            assert cloudsync.sync_down().get("ok") is False
+            assert cloudsync.auto_sync_tick({}).get("action") == "non-main-profile"
+            try:
+                cloudsync.prepare_for_cloud(); raise AssertionError("cloud dispatch must be main-only")
+            except RuntimeError as e:
+                assert "main profile" in str(e), e
+        finally:
+            _AG.scan_async = _AG_scan_async_orig
+            _AG.set_enabled(False)
+        db.switch_profile("main")
+        assert cloudsync.local_scan_block_reason(), "main is still excluded while its cloud run is queued"
+        db.delete_profile(_other["id"])
+        _gh_state["runs"] = []; _gh_state["schedule"] = "disabled"
+        cloudsync._sched_cache.update(at=0.0, state="unknown")
+
         # --- automatic cloud sync: dirty marking, debounce, push, conflict ---
         import time as _time
         assert cloudsync.auto_sync_enabled({}) is True

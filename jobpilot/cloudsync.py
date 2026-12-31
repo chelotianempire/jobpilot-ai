@@ -269,6 +269,11 @@ def local_scan_block_reason(timeout=12):
             return ""
     except Exception:
         pass
+    try:
+        if db.active_profile_id() != "main":
+            return ""  # another profile's local run is unrelated to main's cloud schedule
+    except Exception:
+        pass
     st = workflow_run_state(timeout=timeout)
     return st.get("reason") or "" if st.get("reachable") and st.get("active") else ""
 
@@ -320,6 +325,13 @@ def prepare_local_agent_start(timeout=20):
             return {"ok": True, "guarded": False, "paused_cloud": False}
     except Exception:
         pass
+    try:
+        if db.active_profile_id() != "main":
+            # Local run belonging to another profile: never blocked by, and
+            # never pauses, the main profile's cloud schedule.
+            return {"ok": True, "guarded": False, "paused_cloud": False}
+    except Exception:
+        pass
     st = workflow_run_state(timeout=timeout)
     if st.get("running"):
         raise RuntimeError(st.get("reason") or
@@ -366,6 +378,8 @@ def prepare_for_cloud(timeout=20):
             return {"local_paused": False}
     except Exception:
         pass
+    if db.active_profile_id() != "main":
+        raise RuntimeError("Cloud runs are managed from the main profile — switch to main (with the account password) to dispatch or schedule cloud runs.")
     from .agent import AGENT
     if AGENT.scanning:
         raise RuntimeError("A local scan is currently running on this PC - wait for it to finish "
@@ -511,13 +525,20 @@ def _put_local_lock(payload, timeout=12):
 
 
 def publish_local_executor_state(agent_enabled=False, scanning=False, force=False, timeout=12):
-    """Publish/refresh the local desktop lease. Best-effort; never raises."""
+    """Publish/refresh the local desktop lease. Best-effort; never raises.
+    Only the MAIN profile's local runs claim the lease: another profile
+    running locally must neither block nor be blocked by main's cloud runs."""
+    try:
+        if db.active_profile_id() != "main":
+            return False
+    except Exception:
+        pass
     active = bool(agent_enabled or scanning)
     now = datetime.now(timezone.utc)
     payload = {"active": active, "agent_enabled": bool(agent_enabled), "scanning": bool(scanning),
                "updated_at": now.isoformat(timespec="seconds"),
                "expires_at": (now + timedelta(seconds=LOCAL_LOCK_TTL)).isoformat(timespec="seconds"),
-               "source": "jobpilot-desktop"}
+               "source": "jobpilot-desktop", "profile_id": "main"}
     with _LOCAL_LOCK_WRITE_LOCK:
         last = _LOCAL_STATE.get("payload") or {}
         same = (bool(last.get("active")) == active
@@ -630,6 +651,8 @@ def stop_local_lock_heartbeat(publish_inactive=True):
 
 
 def sync_up(source="manual"):
+    if db.active_profile_id() != "main":
+        return {"ok": False, "detail": "Cloud sync runs from the main profile only — switch to main (with the account password) to sync the cloud bundle."}
     if not _SYNC_LOCK.acquire(blocking=False):
         raise RuntimeError("a sync is already in progress")
     tmp = Path(tempfile.mktemp(suffix=".enc"))
@@ -717,6 +740,8 @@ def _restore_backup_resilient(data_dir, backup, state_raw=None):
 
 
 def sync_down(source="manual"):
+    if db.active_profile_id() != "main":
+        return {"ok": False, "detail": "Cloud sync runs from the main profile only — switch to main (with the account password) to sync the cloud bundle."}
     from . import cloudflare as cf_mod
     from .agent import AGENT
     if AGENT.scanning:
@@ -1033,6 +1058,11 @@ def auto_sync_tick(settings=None):
     settings = settings if settings is not None else db.get_settings()
     if not auto_sync_enabled(settings):
         return {"action": "disabled"}
+    try:
+        if db.active_profile_id() != "main":
+            return {"action": "non-main-profile"}  # bundle sync is main-workspace only
+    except Exception:
+        pass
     if os.environ.get("JOBPILOT_CLOUD", "").strip().lower() in ("1", "true", "yes"):
         return {"action": "cloud-mode"}
     try:

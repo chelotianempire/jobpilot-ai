@@ -1137,6 +1137,11 @@ class Agent:
         if _cloud_mode() or not _cloud_guard_active():
             return
         try:
+            if db.active_profile_id() != "main":
+                return  # main's cloud schedule never pauses another profile's local run
+        except Exception:
+            pass
+        try:
             from . import cloudsync as _cs
             st = _cs.workflow_run_state(timeout=12)
         except Exception:

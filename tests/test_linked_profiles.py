@@ -526,6 +526,20 @@ try:
         updater.auto_check_once({})
         assert len(_ucalls["launch"]) == _n + 1, _ucalls
 
+        # Automatic upgrades happen from ANY profile's console, not just main:
+        # forced download+install launches under a second profile too, and the
+        # activity/notification is stamped to that profile's workspace.
+        _upg = db.create_profile("Upgrade Person", {"full_name": "Upgrade Person"})
+        db.switch_profile(_upg["id"])
+        updater._forced_launched.clear(); updater._forced_warned.clear()
+        _n = len(_ucalls["launch"])
+        _r = updater.auto_check_once({})
+        assert _r["update_available"] and len(_ucalls["launch"]) == _n + 1, (_r, _ucalls)
+        _ua = db.row("SELECT profile_id FROM activity WHERE kind='update' AND title LIKE 'Forced upgrade to v9.9.9%' ORDER BY created_at DESC LIMIT 1")
+        assert _ua and _ua["profile_id"] == _upg["id"], _ua
+        db.switch_profile("main")
+        db.delete_profile(_upg["id"])
+
         # Blank manifest URL falls back to the official GitHub releases feed,
         # and check() reports the update as forced from that source.
         assert updater.effective_manifest_url({}) == updater.DEFAULT_MANIFEST_URL

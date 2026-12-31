@@ -1,5 +1,25 @@
 # Changelog
 
+## v1.1.53 - Cloud guards are workspace-aware; upgrades fire from any profile
+
+### Fixed
+- **Main's cloud schedule no longer blocks other profiles locally.** The
+  local/cloud mutual exclusion was profile-blind: while the GitHub cloud
+  schedule/run was active, every local profile was refused/auto-paused and
+  starting a local agent tried to pause main's schedule. Now the exclusion
+  applies only to the main profile (the cloud bundle's workspace): other
+  profiles scan/run locally regardless — without pausing main's schedule,
+  publishing the executor lease (lease payloads now carry `profile_id` and
+  only main publishes), or syncing the bundle (sync up/down and auto-sync
+  are main-only, as is cloud dispatch/scheduling). Still only one profile
+  runs locally at a time (single active profile + switch pauses).
+- **Automatic upgrades happen from whichever profile is active.** The
+  forced-upgrade thread, manifest feed, download/resume, close-first
+  install and notifications are profile-independent (verified by a new
+  second-profile forced-upgrade test); upgrade activity is stamped to the
+  active workspace, and toasts no longer borrow main's account avatar in
+  other profiles' consoles.
+
 ## v1.1.52 - Each profile is its own workspace (protected per-person consoles)
 
 ### Fixed

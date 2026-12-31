@@ -1,5 +1,24 @@
 # Changelog
 
+## v1.1.50 - Installer downloads resume after network drops instead of restarting
+
+### Fixed
+- **Upgrade downloads survive network switches/drops.** The installer
+  downloader re-opened its `.exe.download` partial with `"wb"` on every
+  retry (truncating all progress), had no HTTP Range resume, and used a
+  600s read timeout — so a network change mid-download stalled for minutes
+  and then restarted the 141 MB download from zero (stuck partials from
+  v1.1.39/v1.1.45 were still on disk; a v1.1.49 attempt lost 52.9 MB the
+  same way). Downloads now resume with `Range: bytes=<saved>-` (append on
+  206; full rewrite only if the server ignores Range), a silent read times
+  out after 30s and resumes, retries back off in-call, `IncompleteRead`
+  bytes are saved, the advertised total is verified before the file is
+  accepted, and the partial is preserved across auto-check passes so a
+  download still completes when the network returns after a long outage.
+  GitHub's asset endpoint was verified to honor Range (206 probe); new
+  `test_core` cases cover reset-mid-transfer, preserved-partial resume on
+  the next call, and Range-ignored rewrite.
+
 ## v1.1.49 - Automatic upgrades survive GitHub API rate limits
 
 ### Fixed

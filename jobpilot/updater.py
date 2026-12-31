@@ -23,7 +23,7 @@ relaunches the app afterwards (Inno [Run] postinstall), and on startup
 ``note_version_change`` records/logs/notifies the successful upgrade
 (old → new version) the first time the new version runs.
 """
-import json, os, re, shutil, subprocess, sys, threading, time, urllib.parse, urllib.request
+import http.client, json, os, re, subprocess, sys, threading, time, urllib.parse, urllib.request
 from pathlib import Path
 
 from . import __version__ as _VERSION
@@ -392,8 +392,21 @@ def check(settings=None):
     return res
 
 
+_DOWNLOAD_CHUNK = 1024 * 256
+_DOWNLOAD_READ_TIMEOUT = 30  # per-read stall timeout: a dead socket (network switch/drop) fails fast and resumes instead of hanging for minutes
+_DOWNLOAD_MAX_ATTEMPTS = 12  # in-call resume retries; the preserved .download partial also resumes on later auto-check passes
+
+
 def download_installer(url, version):
-    """Download an installer into data/updates/ and return its path."""
+    """Download an installer into data/updates/ and return its path.
+
+    Resumable: an interrupted transfer (network switch/drop or a stalled
+    read) keeps its ``.exe.download`` partial and the next attempt continues
+    with an HTTP Range request from the saved byte count instead of starting
+    over — within this call (retry/backoff) and across calls, so a download
+    still completes when the network fails and later returns. A server that
+    ignores Range (200 full body) simply rewrites the file from scratch.
+    """
     if not installer_supported():
         raise RuntimeError(SERVER_UPDATE_HINT)
     from . import db
@@ -405,16 +418,88 @@ def download_installer(url, version):
     dest = dest_dir / name
     if dest.exists() and dest.stat().st_size > 0:
         return str(dest)
-    db.log_activity("update", f"Downloading upgrade v{version}",
-                    f"From {url} — the app will confirm when the download finishes.")
-    req = urllib.request.Request(url, headers={"User-Agent": "JobPilotAI"})
     tmp = dest.with_suffix(".exe.download")
-    with urllib.request.urlopen(req, timeout=600) as r, open(tmp, "wb") as f:
-        shutil.copyfileobj(r, f, length=1024 * 256)
-    tmp.replace(dest)
-    db.log_activity("update", f"Upgrade v{version} downloaded",
-                    f"Saved to {dest} — closing the app first, then running the installer.")
-    return str(dest)
+    have = tmp.stat().st_size if tmp.exists() else 0
+    db.log_activity("update", f"Downloading upgrade v{version}",
+                    f"From {url} — the app will confirm when the download finishes."
+                    + (f" Resuming from {have} bytes already downloaded." if have else ""))
+    expected = None  # total installer size, once the server advertises it
+    last_exc = None
+    for attempt in range(_DOWNLOAD_MAX_ATTEMPTS):
+        have = tmp.stat().st_size if tmp.exists() else 0
+        headers = {"User-Agent": "JobPilotAI"}
+        if have:
+            headers["Range"] = f"bytes={have}-"
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=_DOWNLOAD_READ_TIMEOUT) as r:
+                status = getattr(r, "status", 200) or 200
+                hdrs = getattr(r, "headers", None) or {}
+                if have and status == 206:
+                    mode = "ab"
+                    cr = hdrs.get("Content-Range") or ""
+                    m = re.search(r"bytes (\d+)-(\d+)/(\d+|\*)", cr)
+                    if m and int(m.group(1)) != have:
+                        tmp.unlink(missing_ok=True)  # resume point mismatch: restart clean
+                        continue
+                    if m and m.group(3) != "*":
+                        expected = int(m.group(3))
+                else:
+                    # Full-body response (200, or nothing to resume from): rewrite from scratch.
+                    mode = "wb"
+                    cl = hdrs.get("Content-Length") or ""
+                    expected = int(cl) if str(cl).isdigit() else None
+                with open(tmp, mode) as f:
+                    while True:
+                        try:
+                            chunk = r.read(_DOWNLOAD_CHUNK)
+                        except http.client.IncompleteRead as e:
+                            if e.partial:
+                                f.write(e.partial)
+                            raise
+                        if not chunk:
+                            break
+                        f.write(chunk)
+            total = tmp.stat().st_size if tmp.exists() else 0
+            if expected is not None and total != expected:
+                if total > expected:
+                    tmp.unlink(missing_ok=True)  # stale partial: restart clean next attempt
+                raise ConnectionError(f"incomplete download: {total} of {expected} bytes")
+            tmp.replace(dest)
+            db.log_activity("update", f"Upgrade v{version} downloaded",
+                            f"Saved to {dest} — closing the app first, then running the installer.")
+            return str(dest)
+        except urllib.error.HTTPError as e:
+            if e.code == 416 and tmp.exists():
+                # Range at/past EOF: the saved partial is the complete file when it matches the advertised total.
+                cr = ""
+                try:
+                    cr = (e.headers.get("Content-Range") or "") if e.headers else ""
+                except Exception:
+                    cr = ""
+                m = re.search(r"/(\d+)\s*$", cr or "")
+                total_416 = int(m.group(1)) if m else expected
+                if total_416 is not None and tmp.stat().st_size == total_416:
+                    tmp.replace(dest)
+                    db.log_activity("update", f"Upgrade v{version} downloaded",
+                                    f"Saved to {dest} — closing the app first, then running the installer.")
+                    return str(dest)
+                tmp.unlink(missing_ok=True)
+                expected = None
+                continue
+            last_exc = e
+            if e.code in (404, 410):
+                raise
+        except (http.client.HTTPException, OSError) as e:
+            last_exc = e
+        # Interrupted: the .download partial stays on disk; back off, then resume from it.
+        saved = tmp.stat().st_size if tmp.exists() else 0
+        db.log_activity("update", f"Upgrade v{version} download interrupted — will resume",
+                        f"{saved} of {expected if expected is not None else '?'} bytes saved "
+                        f"({type(last_exc).__name__}: {last_exc}); resuming automatically.")
+        if attempt + 1 < _DOWNLOAD_MAX_ATTEMPTS:
+            time.sleep(min(2 ** attempt, 60))
+    raise last_exc or RuntimeError(f"download of v{version} failed")
 
 
 def launch_installer(installer_path, silent=False):

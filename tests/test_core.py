@@ -1064,6 +1064,91 @@ assert db.get_settings()["auto_update_mode"] == "install"  # forced self-update,
 # 5-minute auto-check interval, and download_installer URL parsing helper.
 assert _upd.AUTO_CHECK_INTERVAL == 5 * 60
 assert hasattr(_upd.urllib, "parse") and _upd.urllib.parse.urlparse("https://x/y.exe").path == "/y.exe"
+# download_installer must RESUME after a network drop/switch instead of
+# restarting from zero: the .exe.download partial is kept and continued with
+# a Range request (within the call and across calls), with a short stall
+# timeout so a dead socket fails fast and retries.
+import http.client as _http_client
+assert _upd._DOWNLOAD_READ_TIMEOUT <= 60
+class _NoSleep:
+    def sleep(self, seconds): pass
+class _FakeDownloadHTTP:
+    def __init__(self, body, start=0, status=200, headers=None, fail_at=None, fail_exc=None, partial_exc=False):
+        self._body, self._pos = body, start
+        self.status, self.headers = status, headers or {}
+        self._fail_at, self._fail_exc, self._partial_exc = fail_at, fail_exc, partial_exc
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def read(self, n=-1):
+        if self._fail_at is not None and self._pos >= self._fail_at:
+            exc, self._fail_at = self._fail_exc, None
+            raise exc
+        end = len(self._body) if n is None or n < 0 else min(len(self._body), self._pos + n)
+        if self._fail_at is not None:
+            end = min(end, self._fail_at)
+        chunk = self._body[self._pos:end]
+        self._pos = end
+        if self._fail_at is not None and self._pos >= self._fail_at and self._partial_exc:
+            self._fail_at = None
+            raise _http_client.IncompleteRead(chunk)
+        return chunk
+def _download_server(body, drop_plan=(), ignore_range=False):
+    state = {"requests": [], "plan": list(drop_plan)}
+    def opener(req, timeout=0):
+        rng = req.get_header("Range")
+        state["requests"].append(rng)
+        start = int(rng.split("=")[1].rstrip("-")) if rng and not ignore_range else 0
+        if rng and not ignore_range:
+            status = 206
+            hdrs = {"Content-Range": f"bytes {start}-{len(body) - 1}/{len(body)}", "Content-Length": str(len(body) - start)}
+        else:
+            status, start = 200, 0
+            hdrs = {"Content-Length": str(len(body))}
+        drop = state["plan"].pop(0) if state["plan"] else None
+        if drop:
+            fail_at, kind = drop
+            if kind == "partial":
+                return _FakeDownloadHTTP(body, start=start, status=status, headers=hdrs, fail_at=fail_at, partial_exc=True)
+            return _FakeDownloadHTTP(body, start=start, status=status, headers=hdrs, fail_at=fail_at, fail_exc=ConnectionResetError("network dropped"))
+        return _FakeDownloadHTTP(body, start=start, status=status, headers=hdrs)
+    return opener, state
+_dl_body = bytes(range(256)) * 8
+_dl_orig_time, _dl_orig_attempts = _upd.time, _upd._DOWNLOAD_MAX_ATTEMPTS
+_upd.time = _NoSleep()
+try:
+    # 1) connection reset mid-download: retry resumes at the saved byte count.
+    _opener, _state = _download_server(_dl_body, drop_plan=[(700, "reset")])
+    _upd.urllib.request.urlopen = _opener
+    _dest = _upd.download_installer("https://example.com/JobPilotAI-v9.9.9-Setup.exe", "9.9.9")
+    assert _upd.Path(_dest).read_bytes() == _dl_body, _state
+    assert _state["requests"][0] is None and _state["requests"][1] == "bytes=700-", _state
+    assert not _upd.Path(_dest).with_suffix(".exe.download").exists()
+    # 2) attempts exhausted: the partial is preserved on disk (not truncated),
+    #    and the NEXT call resumes from it and completes.
+    _opener, _state = _download_server(_dl_body, drop_plan=[(300, "reset"), (600, "partial")])
+    _upd.urllib.request.urlopen = _opener
+    _upd._DOWNLOAD_MAX_ATTEMPTS = 2
+    try:
+        _upd.download_installer("https://example.com/JobPilotAI-v9.9.8-Setup.exe", "9.9.8")
+        raise AssertionError("download should have raised after exhausting attempts")
+    except _http_client.IncompleteRead:
+        pass
+    _dl_tmp = db.DATA_DIR / "updates" / "JobPilotAI-v9.9.8-Setup.exe.download"
+    assert _dl_tmp.exists() and _dl_tmp.stat().st_size == 600, _dl_tmp  # reset kept 300, IncompleteRead bytes kept too
+    _opener, _state = _download_server(_dl_body)
+    _upd.urllib.request.urlopen = _opener
+    _dest = _upd.download_installer("https://example.com/JobPilotAI-v9.9.8-Setup.exe", "9.9.8")
+    assert _state["requests"][0] == "bytes=600-" and _upd.Path(_dest).read_bytes() == _dl_body, _state
+    # 3) server ignores Range (200 full body): file is rewritten, not appended to.
+    _dl_tmp = db.DATA_DIR / "updates" / "JobPilotAI-v9.9.7-Setup.exe.download"
+    _dl_tmp.write_bytes(_dl_body[:500])
+    _opener, _state = _download_server(_dl_body, ignore_range=True)
+    _upd.urllib.request.urlopen = _opener
+    _dest = _upd.download_installer("https://example.com/JobPilotAI-v9.9.7-Setup.exe", "9.9.7")
+    assert _state["requests"][0] == "bytes=500-" and _upd.Path(_dest).read_bytes() == _dl_body, _state
+finally:
+    _upd.urllib.request.urlopen = _orig_upopen
+    _upd.time, _upd._DOWNLOAD_MAX_ATTEMPTS = _dl_orig_time, _dl_orig_attempts
 _orig_git, _orig_srcroot = _upd._git, _upd.source_checkout_root
 _git_script = {"dirty": "", "head": "a" * 40, "remote": "b" * 40, "ver": "9.9.9"}
 _git_log = []

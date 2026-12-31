@@ -1,5 +1,33 @@
 # Changelog
 
+## v1.1.55 - A local scan hunts only the signed-in profile
+
+### Fixed
+- **Local scans no longer score the other profile's pool.** Board "latest"
+  feeds are profile-blind — a second profile's scan was spending itself
+  re-scoring the first profile's finance listings (gate-rejecting each with
+  activity spam) instead of hunting her targets. The producer now applies
+  a cheap relevance gate: a listing enters scoring only when its title/text
+  evidences the ACTIVE profile's target roles (generic aggregator titles
+  and text-less listings still pass for detail enrichment; cloud runs,
+  which are main-bundle-only and deliberately widen email enrichment, are
+  unchanged). The scan detail now names the profile it ran for and counts
+  "N skipped (outside <name> target roles)".
+- **Already-scored listings stay scored.** A listing a workspace scored
+  once (gate-rejected, no application) is a quiet fresh-skip on later scans
+  via its own match row — previously the global pipeline state belonged to
+  the job's owner profile, so every scan of a second workspace re-scored
+  the owner's whole known pool. A newly listed employer email, changed
+  fingerprint or newer posting still reopens it, and manual Rescore still
+  rescans on demand.
+- **Follow-up nudges, rescore and dashboard matches are workspace-scoped.**
+  `_followup_nudges` flagged every profile's submitted applications under
+  whoever was signed in (main's finance follow-ups landing in Faith's bell
+  and consuming the one-time notified flag), `rescore_all` rescored ALL
+  jobs under the active profile, and the dashboard recent-matches join
+  could show another workspace's score. All three now respect the active
+  profile; the bell/activity feeds were already scoped to stamped rows.
+
 ## v1.1.54 - Each workspace gets its own application per listing; Beginner Mode switch finishes
 
 ### Fixed

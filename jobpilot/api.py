@@ -262,7 +262,7 @@ def dashboard():
         "settings": _pub_settings(db.get_settings()),
         "activity": db.rows(f"SELECT * FROM activity WHERE {_actf} ORDER BY created_at DESC LIMIT 12", _actargs),
         "unread": n(f"SELECT COUNT(*) FROM activity WHERE ({_actf}) AND is_read=0", _actargs),
-        "recent_jobs": db.rows(f"SELECT j.*, m.score, m.band, m.recommendation FROM jobs j LEFT JOIN matches m ON m.job_id=j.id WHERE COALESCE(j.status,'') NOT IN ('discarded','expired') AND ({_jf}) ORDER BY {recent_order} LIMIT 6", _jargs),
+        "recent_jobs": db.rows(f"SELECT j.*, m.score, m.band, m.recommendation FROM jobs j LEFT JOIN matches m ON m.job_id=j.id AND ({_mf}) WHERE COALESCE(j.status,'') NOT IN ('discarded','expired') AND ({_jf}) ORDER BY {recent_order} LIMIT 6", list(_margs) + list(_jargs)),
         "closing_soon": db.rows(f"SELECT * FROM jobs WHERE ({_j0f}) AND closing_at<>'' AND closing_at>=date('now') ORDER BY closing_at LIMIT 5", _j0args),
     }
 

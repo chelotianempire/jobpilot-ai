@@ -1,4 +1,4 @@
-JobPilot AI v1.1.54 - quick start
+JobPilot AI v1.1.55 - quick start
 ================================
 
 1. Double-click JobPilotAI.exe
@@ -20,6 +20,10 @@ JobPilot AI v1.1.54 - quick start
    and scoring real jobs immediately, and keeps working when you close
    the browser. Use the Start/Pause button (top bar) and the pulse icon
    (status + what's running now) anytime.
+
+v1.1.55: a local scan now hunts only the signed-in profile's own target
+roles — no more scoring (and notification spam from) the other profile's
+listings, follow-ups, or rescore pool while you work in one account.
 
 v1.1.54: every profile can now apply to the same listing independently
 (its own score and application), Beginner Mode is a proper instant-save

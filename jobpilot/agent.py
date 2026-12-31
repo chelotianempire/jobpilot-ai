@@ -424,6 +424,25 @@ def _source_due(name):
     return True
 
 
+def _profile_relevant(profile, job):
+    """Cheap ACTIVE-workspace relevance gate for the scan producer: a listing
+    only enters scoring when its title/text evidences the active profile's
+    own target roles. Board "latest" feeds are profile-blind (a Kenyan
+    board's general listings are finance-heavy whatever Faith hunts), and
+    without this gate a second profile's scan spends itself re-scoring the
+    first profile's pool — finance titles, finance scores, gate-rejection
+    spam — instead of hunting her targets. Generic aggregator titles and
+    text-less listings always pass (detail enrichment can still evidence a
+    target role), as do profiles with no target titles saved."""
+    if not isinstance(profile, dict) or not (profile.get("target_titles") or "").strip():
+        return True
+    if _is_generic_title(job.get("title") or ""):
+        return True
+    if not (job.get("description") or "").strip() and not (job.get("category") or "").strip():
+        return True
+    return discovery.hunt_target(profile, job)
+
+
 def _job_fresh_skip(job):
     """Return (state, row) when a listing is already handled. Fresh email
     information overrides a no-email/seen cooldown; applied/expired/closed
@@ -472,6 +491,12 @@ def _job_fresh_skip(job):
                         (found["id"], _pid_now, _pid_now))
         if _myapp:
             return state, found
+        # Already scored in THIS workspace (gate-rejected or left below the
+        # prepare threshold — neither leaves an application): skip quietly
+        # instead of re-scoring the owner's pool on every scan.
+        if db.row("SELECT id FROM matches WHERE job_id=? AND (profile_id=? OR ((profile_id='' OR profile_id IS NULL) AND ?='main'))",
+                  (found["id"], _pid_now, _pid_now)):
+            return "seen", found
         return "", found
     # Only a freshly listed email, changed title/employer, or newer post date
     # reopens a handled listing. Reusing our own stored address must not make
@@ -487,6 +512,17 @@ def _job_fresh_skip(job):
         nxt = _parse_utc(found.get("next_check_at"))
         if nxt and nxt > datetime.now(timezone.utc):
             return state, found
+    if not _mine:
+        # Per-workspace handled: this profile already scored the listing
+        # (own match row) and none of the reopen signals above fired. The
+        # global pipeline_state/cooldown belongs to the job's owner profile,
+        # so without this check every scan of a second workspace re-scores
+        # the first workspace's whole known pool (and re-logs a gate
+        # rejection per listing). Manual rescore bypasses fresh-skip
+        # (rescore_all -> _score_and_maybe_apply directly).
+        if db.row("SELECT id FROM matches WHERE job_id=? AND (profile_id=? OR ((profile_id='' OR profile_id IS NULL) AND ?='main'))",
+                  (found["id"], _pid_now, _pid_now)):
+            return "seen", found
     return "", found
 
 
@@ -1000,7 +1036,7 @@ class Agent:
                 "applications_created": 0, "auto_approved": 0, "sent": 0, "send_failed": 0,
                 "handoffs": 0, "duplicates_skipped": 0, "in_bucket": 0, "sending_now": 0,
                 "cloud_skipped_no_email": 0, "cloud_skipped_below": 0, "cloud_skipped_expired": 0,
-                "cloud_skipped_requirements": 0, "cloud_skipped_internship": 0, "local_gate_skipped": 0, "stale_skipped": 0, "search_skipped": 0, "beginner_skipped": 0,
+                "cloud_skipped_requirements": 0, "cloud_skipped_internship": 0, "local_gate_skipped": 0, "stale_skipped": 0, "search_skipped": 0, "beginner_skipped": 0, "profile_skipped": 0,
                 "fresh_24h": 0, "fresh_7d": 0, "fresh_30d": 0, "fresh_undated": 0,
                 "career_page_failures": 0,
                  "fresh_skipped_seen": 0, "fresh_skipped_no_email": 0, "fresh_skipped_applied": 0,
@@ -2299,6 +2335,12 @@ class Agent:
                             self._pipe_inc("search_skipped")
                         elif _beginner_on and not discovery.is_beginner_job(j):
                             self._pipe_inc("beginner_skipped")
+                        elif not _cloud_mode() and not _profile_relevant(profile, j):
+                            # Local scans hunt the ACTIVE profile only. Cloud
+                            # runs are main-bundle-only by construction and
+                            # deliberately widen email enrichment to every
+                            # fresh listing, so they keep the old reach.
+                            self._pipe_inc("profile_skipped")
                         else:
                             _fresh.append(j)
                             # Recency buckets (24h / 7d / 30d) for reporting;
@@ -2611,13 +2653,15 @@ class Agent:
                 inbox_note = self._poll_inbox(settings)
                 self._followup_nudges()
             snap = self.pipeline_snapshot()
-            detail = (f"{why}: {snap['fetched']} fetched into bucket, {snap['scored']} scored, "
+            _pname = (profile.get("full_name") or "").strip() or "active profile"
+            detail = (f"{why} for {_pname}: {snap['fetched']} fetched into bucket, {snap['scored']} scored, "
                       f"{snap['applications_created']} converted to applications "
                       f"({snap['auto_approved']} auto-approved, {snap['sent']} sent, {snap['send_failed']} send-failed), "
                       f"{snap['handoffs']} handoffs, {snap['duplicates_skipped']} duplicates skipped"
                       + (f"; errors: {'; '.join(snap['errors'][:3])}" if snap["errors"] else "") + _skip_note
                       + (f"; {snap.get('stale_skipped', 0)} stale skipped" if snap.get("stale_skipped") else "")
                       + (f"; {snap.get('search_skipped', 0)} off-mode/city skipped" if snap.get("search_skipped") else "")
+                      + (f"; {snap.get('profile_skipped', 0)} skipped (outside {_pname} target roles)" if snap.get("profile_skipped") else "")
                        + (f"; {snap.get('beginner_skipped', 0)} non-beginner skipped (Beginner mode)" if snap.get("beginner_skipped") else "")
                        + (f"; fresh-state skipped: {snap.get('fresh_skipped_seen',0)} seen, "
                           f"{snap.get('fresh_skipped_no_email',0)} no-email, "
@@ -2956,7 +3000,11 @@ class Agent:
         profile = db.get_profile(); settings = db.get_settings()
         _gen = self._scan_gen
         _done = 0
-        for j in db.rows("SELECT id FROM jobs"):
+        # Active workspace's visible jobs only: rescoring the whole pool
+        # under a second profile stamped hundreds of the owner's listings
+        # with her matches (and gate-rejection activity) in one click.
+        _jf, _ja = db.job_scope("j")
+        for j in db.rows(f"SELECT j.id FROM jobs j WHERE ({_jf})", _ja):
             if self._scan_gen != _gen:
                 db.log_activity("match", "Matching Agent: rescore stopped (agent paused)",
                                 f"Rescore cancelled after {_done} job(s) — scores already written stay written.")
@@ -3049,10 +3097,16 @@ class Agent:
         return ""
 
     def _followup_nudges(self):
+        # Active workspace ONLY: nudging another profile's submitted
+        # applications stamps the follow-up activity (and consumes the
+        # one-time followup_notified flag) under whoever is signed in —
+        # main's finance follow-ups landing in Faith's bell while she scans.
+        _af, _aa = db.profile_scope("profile_id", "a")
         cutoff = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat()
-        for a in db.rows("""SELECT a.id, a.status, a.submitted_at, j.title, j.company FROM applications a
+        for a in db.rows(f"""SELECT a.id, a.status, a.submitted_at, j.title, j.company FROM applications a
                              JOIN jobs j ON j.id=a.job_id WHERE a.status='Submitted'
-                             AND a.submitted_at<>'' AND a.submitted_at<? AND (a.followup_notified IS NULL OR a.followup_notified='')""", (cutoff,)):
+                             AND a.submitted_at<>'' AND a.submitted_at<? AND (a.followup_notified IS NULL OR a.followup_notified='')
+                             AND ({_af})""", [cutoff] + list(_aa)):
             db.execute("UPDATE applications SET followup_notified=?,status='Follow-up due',updated_at=? WHERE id=?",
                        (db.now_iso(), db.now_iso(), a["id"]))
             db.add_event(a["id"], "Follow-up due", "Submitted 7+ days ago with no linked employer reply")

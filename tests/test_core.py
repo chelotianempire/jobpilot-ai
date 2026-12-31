@@ -3432,6 +3432,29 @@ db.set_job_state(_fresh_pj, "applied", "application already exists")
 _fresh_dict = {"title": "Accountant", "company": "FreshGateCo", "url": "https://probe.example/fresh-gate-1",
                "description": "Accountant role with Excel, QuickBooks and accounting in Nairobi.", "location": "Nairobi, Kenya"}
 assert _agent_mod._job_fresh_skip(dict(_fresh_dict))[0] == "applied"  # main: already handled
+# Gate-reject + follow-up fixtures (also created under main, like the real pool):
+_gate_pj, _gate_new = db.upsert_job({"title": "Registered Nurse", "company": "GateCo",
+    "url": "https://probe.example/fresh-gate-2", "description": "Registered Nurse needed for ward duties, patient care and nursing care plans in Nairobi. Nursing diploma required.",
+    "requirements": "", "location": "Nairobi, Kenya", "arrangement": "On-site", "salary": "$6,000",
+    "apply_email": "jobs@gateco.example", "source": "ProbeFresh", "published_at": _today_iso})
+assert _gate_new
+db.execute("""INSERT INTO applications(id,job_id,status,method,recipient,subject,body,cover_letter,attachments,prepared_at,origin,created_at,updated_at,profile_id)
+  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+  ("gate-app-main", _gate_pj, "Prepared", "email", "jobs@gateco.example", "s", "b", "", "[]",
+   db.now_iso(), "local", db.now_iso(), db.now_iso(), "main"))
+db.set_job_state(_gate_pj, "applied", "application already exists")
+_gate_dict = {"title": "Registered Nurse", "company": "GateCo", "url": "https://probe.example/fresh-gate-2",
+              "description": "Registered Nurse needed for ward duties, patient care and nursing care plans in Nairobi. Nursing diploma required.",
+              "location": "Nairobi, Kenya"}
+_fu_pj, _fu_new = db.upsert_job({"title": "Clinic Nurse", "company": "FuCo",
+    "url": "https://probe.example/fresh-gate-3", "description": "Clinic Nurse role in Nairobi.",
+    "requirements": "", "location": "Nairobi, Kenya", "arrangement": "On-site", "salary": "$6,000",
+    "apply_email": "jobs@fuco.example", "source": "ProbeFresh", "published_at": _today_iso})
+assert _fu_new
+db.execute("""INSERT INTO applications(id,job_id,status,method,recipient,subject,body,cover_letter,attachments,submitted_at,prepared_at,origin,created_at,updated_at,profile_id)
+  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+  ("fu-app-main", _fu_pj, "Submitted", "email", "jobs@fuco.example", "s", "b", "", "[]",
+   "2020-01-01T00:00:00Z", "2020-01-01T00:00:00Z", "local", "2020-01-01T00:00:00Z", "2020-01-01T00:00:00Z", "main"))
 _second = db.create_profile("Fresh Person", {"full_name": "Fresh Person", "email": "fresh@example.com",
     "skills": "Excel, Accounting, QuickBooks", "target_titles": "Accountant"})
 db.switch_profile(_second["id"])
@@ -3440,7 +3463,39 @@ _res_fresh = _agent_mod.AGENT._score_and_maybe_apply(_fresh_pj, db.get_profile()
 _app2 = db.row("SELECT * FROM applications WHERE job_id=? AND profile_id=?", (_fresh_pj, _second["id"]))
 _match2 = db.row("SELECT * FROM matches WHERE job_id=? AND profile_id=?", (_fresh_pj, _second["id"]))
 assert _app2 and _match2, (_res_fresh, _app2, _match2)
+# Scored-once-but-gate-rejected listing: quietly "seen" next scan (no
+# re-score / re-logged rejection every scan), until a new employer email.
+assert _agent_mod._job_fresh_skip(dict(_gate_dict))[0] == ""
+_agent_mod.AGENT._score_and_maybe_apply(_gate_pj, db.get_profile(), db.get_settings())
+assert db.row("SELECT * FROM matches WHERE job_id=? AND profile_id=?", (_gate_pj, _second["id"]))
+assert not db.row("SELECT * FROM applications WHERE job_id=? AND profile_id=?", (_gate_pj, _second["id"]))
+assert _agent_mod._job_fresh_skip(dict(_gate_dict))[0] == "seen"
+_gate_reopen = dict(_gate_dict); _gate_reopen["apply_email"] = "newjobs@gateco.co.ke"
+assert _agent_mod._job_fresh_skip(_gate_reopen)[0] == ""
+# Producer relevance gate: only her target roles enter scoring at all.
+assert _agent_mod._profile_relevant(db.get_profile(), dict(_fresh_dict)) is True
+assert _agent_mod._profile_relevant(db.get_profile(), dict(_gate_dict)) is False
+assert _agent_mod._profile_relevant(db.get_profile(), {"title": "Vacancies", "description": ""}) is True  # generic: enrichment decides
+# Follow-up nudges are the ACTIVE workspace's only: main's submitted app must
+# not be flagged (or logged to her activity) while she is active.
+_agent_mod.AGENT._followup_nudges()
+_fu_app = db.row("SELECT status, followup_notified FROM applications WHERE id='fu-app-main'")
+assert _fu_app["status"] == "Submitted" and not _fu_app["followup_notified"], _fu_app
+assert not db.row("SELECT id FROM activity WHERE profile_id=? AND title LIKE '%Follow-up due: Clinic Nurse%'", (_second["id"],))
+# Rescore touches only her visible jobs: the one she applied to, not main's pool.
+_rescore_ids = []
+_agent_mod.AGENT._score_and_maybe_apply = lambda jid, p, s: _rescore_ids.append(jid)
+try:
+    _agent_mod.AGENT.rescore_all()
+finally:
+    del _agent_mod.AGENT.__dict__["_score_and_maybe_apply"]
+assert _fresh_pj in _rescore_ids and _gate_pj not in _rescore_ids and _fu_pj not in _rescore_ids, _rescore_ids
 db.switch_profile("main")
+assert _agent_mod._job_fresh_skip(dict(_gate_dict))[0] == "reviewed"  # main: owner cooldown semantics unchanged
+_agent_mod.AGENT._followup_nudges()
+_fu_app = db.row("SELECT status, followup_notified FROM applications WHERE id='fu-app-main'")
+assert _fu_app["status"] == "Follow-up due" and _fu_app["followup_notified"], _fu_app
+assert db.row("SELECT id FROM activity WHERE profile_id='main' AND title LIKE '%Follow-up due: Clinic Nurse%'")
 db.delete_profile(_second["id"])
 
 db.set_settings({"sources": "remotive,myjobmag", "automation_mode": "approval"})

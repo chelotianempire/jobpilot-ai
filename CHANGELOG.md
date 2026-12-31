@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.1.45 - Relaunch returns to your last view (sign-in page fallback)
+
+### Fixed
+- **Upgrade/restart relaunch restores where you were:** every navigation
+  persists the current view (`localStorage jp_last_view`); on boot the app
+  restores that view instead of always landing on Overview. When the
+  server-side session ended (typical after an upgrade restart) the lock /
+  sign-in page shows first — the requested fallback — and boot restores the
+  saved view right after sign-in. Unknown/absent saved view → Overview.
+  Applies to installed-app relaunches (new browser tab, same browser
+  profile) and in-tab reloads after a version change alike.
+
 ## v1.1.44 - Close the app before upgrading; pinned release toolchain
 
 ### Fixed

@@ -465,6 +465,9 @@ try:
     assert _js.count("att.onclick = toggleAgent") == 1, "top bar is the one local start/pause control"
     assert "_agentToggleBusy" in _js and 'await api("/api/agent")' in _js.split("async function toggleAgent", 1)[1][:1500], \
         "toggle must decide from a fresh /api/agent read, not cached dashboard state"
+    # relaunch (upgrade/restart) returns to the last view; sign-in page is the fallback
+    assert 'localStorage.setItem("jp_last_view", view)' in _js, "every navigation must persist the current view"
+    assert 'localStorage.getItem("jp_last_view")' in _js and "NAV.some" in _js, "boot must restore the saved view (Overview fallback)"
 
     # close-first upgrade runner: waits for this PID to exit, then launches installer
     _pop = {}

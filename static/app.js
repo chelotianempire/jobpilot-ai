@@ -45,6 +45,7 @@ function buildNav(){
 }
 function go(view){
   state.view = view;
+  try{ localStorage.setItem("jp_last_view", view); }catch(e){}  /* relaunch restore (see bootApp) */
   $$(".view").forEach(v => v.classList.toggle("active", v.id === "view-"+view));
   $$("#nav .navbtn").forEach(b => b.classList.toggle("active", b.dataset.go === view));
   const meta = {overview:["Overview","Your job search at a glance"],vault:["Career Vault","CV, certificates & credentials — stored locally"],profile:["My Profile","Verified facts used in every application"],jobs:["Job Discovery","Live openings, scored against your profile"],applications:["Applications","Every draft, send and status in one tracker"],handoffs:["Manual Handoffs","Forms that need you — direct continue links"],inbox:["Inbox & Responses","Employer replies, classified"],analytics:["Analytics","Real numbers from your local database"],cloud:["Cloud Hub","Scheduled & cloud runs — status, schedule and commands"],settings:["Settings & Integrations","Automation, email delivery, privacy"]};
@@ -2521,7 +2522,12 @@ async function bootApp(){
     await api("/api/data/reset",{method:"POST",body:"{}"}); toast("Local data reset"); go("overview");
   };
 
-  go("overview");
+  /* Relaunch (upgrade, restart, or returning after sign-in) takes the user
+     back to the last view used in this browser; no/unknown saved view lands
+     on Overview. If the session ended, bootApp only runs after sign-in —
+     until then the lock (sign-in) page is shown, which is the fallback. */
+  const _savedView = (()=>{ try{ return localStorage.getItem("jp_last_view"); }catch(e){ return null; } })();
+  go(_savedView && NAV.some(n=>n[0]===_savedView) ? _savedView : "overview");
   setInterval(()=>{ refreshDashMeta(); checkNewNotifications(); if(++_verTick % 8 === 0) checkAppVersion(); }, 8000);
   const acct = await loadAccountMeta();
   checkNewNotifications();

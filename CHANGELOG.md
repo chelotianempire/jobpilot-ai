@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.1.58 - Always-visible Sign out & switch account
+
+### Fixed
+- **Sign out is now discoverable.** The only Sign out button lived inside
+  the My Profile account form; the always-visible sidebar now has
+  "Sign out & switch account" under the profile selector, wired to the
+  same logout flow (pause the profile's agent, drop queued sends, release
+  the executor lease) → the lock-screen account picker, where the next
+  person must enter THAT account's own password before anything runs
+  (profiles: their own sign-in password; main: the account password).
+  The sidebar switcher and per-profile buttons already enforced this
+  server-side (401 without/with the wrong password) — this makes the
+  path findable, which matters especially for non-main consoles whose
+  dropdown lists only themselves.
+
 ## v1.1.57 - Profession-first scoring that works for every profession; new profiles are never blind
 
 ### Fixed

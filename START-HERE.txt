@@ -1,4 +1,4 @@
-JobPilot AI v1.1.57 - quick start
+JobPilot AI v1.1.58 - quick start
 ================================
 
 1. Double-click JobPilotAI.exe
@@ -20,6 +20,10 @@ JobPilot AI v1.1.57 - quick start
    and scoring real jobs immediately, and keeps working when you close
    the browser. Use the Start/Pause button (top bar) and the pulse icon
    (status + what's running now) anytime.
+
+v1.1.58: the sidebar now has a visible "Sign out & switch account"
+button — signing out pauses that profile and lands on the lock screen,
+where the next person must enter their own account password to get in.
 
 v1.1.57: scoring is profession-first for every profession (not just
 finance), attache/volunteer roles count as beginner-level, restarting the

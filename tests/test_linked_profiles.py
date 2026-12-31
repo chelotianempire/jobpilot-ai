@@ -548,6 +548,7 @@ const state = {settings: {}};
     _js = (_root / "static" / "app.js").read_text(encoding="utf-8")
     assert "same account login" not in _html and "● active" not in _js, "profile labels must not conflate profile/account and executor"
     assert 'location.hash = "signin="' in _js and 'api("/api/logout"' in _js, "selecting another account must pause+sign out before unlock"
+    assert 'id="signOutBtn"' in _html and '$("#signOutBtn")' in _js, "sidebar must offer a visible sign-out (password) path"
     assert "profile_id: chosenPre" in _js, "sign-in must verify the picked profile's password"
 
     # --- v1.1.42: new releases are detected online and FORCED-upgraded -----

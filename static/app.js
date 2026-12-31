@@ -2527,10 +2527,12 @@ async function bootApp(){
       toast("Account saved"); loadAccountMeta();
     }catch(err){ toast(err.message,true); }
   });
-  $("#logoutBtn").onclick = async ()=>{
+  async function signOut(){
     await api("/api/logout",{method:"POST",body:"{}"}).catch(()=>{});
     location.reload();
-  };
+  }
+  $("#logoutBtn").onclick = signOut;
+  const sob = $("#signOutBtn"); if(sob) sob.onclick = signOut;
   $("#runWizardBtn").onclick = ()=>openWizard();
 
   /* wizard wiring */

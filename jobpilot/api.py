@@ -113,6 +113,23 @@ def _pub_settings(s):
     out["admin_token_set"] = bool(s.get("admin_token_hash"))
     return out
 
+def _account_view():
+    """Identity shown in a console: the MAIN account's public record for the
+    main profile; for other profiles their OWN workspace identity (name/email
+    from their profile, own-password status, no shared avatar)."""
+    out = account_mod.public()
+    pid = db.active_profile_id()
+    if pid != "main":
+        prof = db.get_profile()
+        out["name"] = prof.get("full_name") or ""
+        out["email"] = prof.get("email") or ""
+        out["has_password"] = bool(db.profile_has_password(pid))
+        out["avatar_name"] = ""
+        out["is_main_profile"] = False
+    else:
+        out["is_main_profile"] = True
+    return out
+
 def agent_status():
     """Live orchestrator view for the status-icon panel: which specialist
     agents exist, what engine each is delegated to, and what's running now."""
@@ -195,6 +212,12 @@ def _live_clause(since):
 def dashboard():
     prof = db.get_profile()
     _since = _live_since(); _lfrag, _largs = _live_clause(_since)
+    _jf, _jargs = db.profile_scope("profile_id", "j")
+    _j0f, _j0args = db.profile_scope("profile_id", "")
+    _af, _aargs = db.profile_scope("profile_id", "a")
+    _a0f, _a0args = db.profile_scope("profile_id", "")
+    _actf, _actargs = db.profile_scope("profile_id", "")
+    _handf = f"EXISTS (SELECT 1 FROM applications a WHERE a.id=h.application_id AND {_af})"
     recent_order = ("COALESCE(m.score,-1) DESC, j.discovered_at DESC"
                     if (prof.get("skills") or prof.get("full_name")) else "j.discovered_at DESC")
     def n(q, a=()):
@@ -207,52 +230,58 @@ def dashboard():
         "cloud_ready": account_mod.server_exposed(),
         "cloud_schedule_state": cloudsync_mod.schedule_state_cached(),
         "last_scan_at": AGENT.last_scan_at, "last_result": AGENT.last_result, "next_scan_at": AGENT.next_scan_at,
-        "jobs_total": n("SELECT COUNT(*) FROM jobs"),
-        "jobs_live": n(f"SELECT COUNT(*) FROM jobs j WHERE {_lfrag}", _largs),
-        "matches_live": n(f"SELECT COUNT(*) FROM matches m JOIN jobs j ON j.id=m.job_id WHERE m.score>=55 AND {_lfrag}", _largs),
-        "jobs_today": n("SELECT COUNT(*) FROM jobs WHERE date(discovered_at)=date('now')"),
-        "strong_matches": n(f"SELECT COUNT(*) FROM matches m JOIN jobs j ON j.id=m.job_id WHERE m.score>=85 AND {_lfrag}", _largs),
-        "good_matches": n(f"SELECT COUNT(*) FROM matches m JOIN jobs j ON j.id=m.job_id WHERE m.score>=70 AND m.score<85 AND {_lfrag}", _largs),
-        "apps_total": n("SELECT COUNT(*) FROM applications"),
-        "apps_submitted": n("SELECT COUNT(*) FROM applications WHERE submitted_at<>''"),
-        "awaiting_approval": n("SELECT COUNT(*) FROM applications WHERE status='Awaiting approval'"),
-        "handoffs_pending": n("SELECT COUNT(*) FROM handoffs WHERE status='pending'"),
-        "responses": n("SELECT COUNT(*) FROM messages WHERE category<>'Other'"),
-        "interviews": n("SELECT COUNT(*) FROM applications WHERE status='Interview'"),
-        "offers": n("SELECT COUNT(*) FROM applications WHERE status='Offer received'"),
-        "followups_due": n("SELECT COUNT(*) FROM applications WHERE status='Follow-up due'"),
+        "jobs_total": n(f"SELECT COUNT(*) FROM jobs WHERE {_j0f}", _j0args),
+        "jobs_live": n(f"SELECT COUNT(*) FROM jobs j WHERE ({_jf}) AND ({_lfrag})", list(_jargs) + list(_largs)),
+        "matches_live": n(f"SELECT COUNT(*) FROM matches m JOIN jobs j ON j.id=m.job_id WHERE m.score>=55 AND ({_jf}) AND ({_lfrag})", list(_jargs) + list(_largs)),
+        "jobs_today": n(f"SELECT COUNT(*) FROM jobs WHERE ({_j0f}) AND date(discovered_at)=date('now')", _j0args),
+        "strong_matches": n(f"SELECT COUNT(*) FROM matches m JOIN jobs j ON j.id=m.job_id WHERE m.score>=85 AND ({_jf}) AND ({_lfrag})", list(_jargs) + list(_largs)),
+        "good_matches": n(f"SELECT COUNT(*) FROM matches m JOIN jobs j ON j.id=m.job_id WHERE m.score>=70 AND m.score<85 AND ({_jf}) AND ({_lfrag})", list(_jargs) + list(_largs)),
+        "apps_total": n(f"SELECT COUNT(*) FROM applications WHERE {_a0f}", _a0args),
+        "apps_submitted": n(f"SELECT COUNT(*) FROM applications WHERE ({_a0f}) AND submitted_at<>''", _a0args),
+        "awaiting_approval": n(f"SELECT COUNT(*) FROM applications WHERE ({_a0f}) AND status='Awaiting approval'", _a0args),
+        "handoffs_pending": n(f"SELECT COUNT(*) FROM handoffs h WHERE h.status='pending' AND {_handf}", _aargs),
+        "responses": n(f"SELECT COUNT(*) FROM messages m LEFT JOIN applications a ON a.id=m.application_id WHERE m.category<>'Other' AND ({_af})", _aargs),
+        "interviews": n(f"SELECT COUNT(*) FROM applications WHERE ({_a0f}) AND status='Interview'", _a0args),
+        "offers": n(f"SELECT COUNT(*) FROM applications WHERE ({_a0f}) AND status='Offer received'", _a0args),
+        "followups_due": n(f"SELECT COUNT(*) FROM applications WHERE ({_a0f}) AND status='Follow-up due'", _a0args),
         "documents": n(f"SELECT COUNT(*) FROM documents WHERE {db.doc_scope()[0]}", db.doc_scope()[1]),
         "profile": db.get_profile(),
         "settings": _pub_settings(db.get_settings()),
-        "activity": db.rows("SELECT * FROM activity ORDER BY created_at DESC LIMIT 12"),
-        "unread": n("SELECT COUNT(*) FROM activity WHERE is_read=0"),
-        "recent_jobs": db.rows(f"SELECT j.*, m.score, m.band, m.recommendation FROM jobs j LEFT JOIN matches m ON m.job_id=j.id WHERE COALESCE(j.status,'') NOT IN ('discarded','expired') ORDER BY {recent_order} LIMIT 6"),
-        "closing_soon": db.rows("SELECT * FROM jobs WHERE closing_at<>'' AND closing_at>=date('now') ORDER BY closing_at LIMIT 5"),
+        "activity": db.rows(f"SELECT * FROM activity WHERE {_actf} ORDER BY created_at DESC LIMIT 12", _actargs),
+        "unread": n(f"SELECT COUNT(*) FROM activity WHERE ({_actf}) AND is_read=0", _actargs),
+        "recent_jobs": db.rows(f"SELECT j.*, m.score, m.band, m.recommendation FROM jobs j LEFT JOIN matches m ON m.job_id=j.id WHERE COALESCE(j.status,'') NOT IN ('discarded','expired') AND ({_jf}) ORDER BY {recent_order} LIMIT 6", _jargs),
+        "closing_soon": db.rows(f"SELECT * FROM jobs WHERE ({_j0f}) AND closing_at<>'' AND closing_at>=date('now') ORDER BY closing_at LIMIT 5", _j0args),
     }
 
 def analytics():
     def n(q, a=()):
         r = db.row(q, a); return list(r.values())[0] if r else 0
-    submitted = n("SELECT COUNT(*) FROM applications WHERE submitted_at<>''")
     _since = _live_since(); _lfrag, _largs = _live_clause(_since)
+    _jf, _jargs = db.profile_scope("profile_id", "j")
+    _j0f, _j0args = db.profile_scope("profile_id", "")
+    _af, _aargs = db.profile_scope("profile_id", "a")
+    _a0f, _a0args = db.profile_scope("profile_id", "")
+    _actf, _actargs = db.profile_scope("profile_id", "")
+    _handf = f"EXISTS (SELECT 1 FROM applications a WHERE a.id=h.application_id AND {_af})"
+    submitted = n(f"SELECT COUNT(*) FROM applications WHERE ({_a0f}) AND submitted_at<>''", _a0args)
     return {
-        "jobs_discovered": n("SELECT COUNT(*) FROM jobs"),
-        "jobs_live": n(f"SELECT COUNT(*) FROM jobs j WHERE {_lfrag}", _largs),
-        "matches_live": n(f"SELECT COUNT(*) FROM matches m JOIN jobs j ON j.id=m.job_id WHERE m.score>=55 AND {_lfrag}", _largs),
-        "strong_matches": n("SELECT COUNT(*) FROM matches WHERE score>=85"),
-        "prepared": n("SELECT COUNT(*) FROM applications"),
+        "jobs_discovered": n(f"SELECT COUNT(*) FROM jobs WHERE {_j0f}", _j0args),
+        "jobs_live": n(f"SELECT COUNT(*) FROM jobs j WHERE ({_jf}) AND ({_lfrag})", list(_jargs) + list(_largs)),
+        "matches_live": n(f"SELECT COUNT(*) FROM matches m JOIN jobs j ON j.id=m.job_id WHERE m.score>=55 AND ({_jf}) AND ({_lfrag})", list(_jargs) + list(_largs)),
+        "strong_matches": n(f"SELECT COUNT(*) FROM matches m JOIN jobs j ON j.id=m.job_id WHERE m.score>=85 AND ({_jf})", _jargs),
+        "prepared": n(f"SELECT COUNT(*) FROM applications WHERE {_a0f}", _a0args),
         "submitted": submitted,
-        "emails_sent": n("SELECT COUNT(*) FROM applications WHERE method='email' AND submitted_at<>''"),
-        "handoffs": n("SELECT COUNT(*) FROM handoffs"),
-        "handoffs_done": n("SELECT COUNT(*) FROM handoffs WHERE status='completed'"),
-        "responses": n("SELECT COUNT(*) FROM messages"),
-        "interviews": n("SELECT COUNT(*) FROM applications WHERE status='Interview'"),
-        "offers": n("SELECT COUNT(*) FROM applications WHERE status='Offer received'"),
-        "rejected": n("SELECT COUNT(*) FROM applications WHERE status='Rejected'"),
-        "by_status": db.rows("SELECT status, COUNT(*) c FROM applications GROUP BY status ORDER BY c DESC"),
-        "by_source": db.rows(f"SELECT source, COUNT(*) c FROM jobs j WHERE {_lfrag} GROUP BY source ORDER BY c DESC", _largs),
-        "by_method": db.rows("SELECT method, COUNT(*) c FROM applications GROUP BY method"),
-        "conversion": round(100 * submitted / max(1, n("SELECT COUNT(*) FROM applications")), 1),
+        "emails_sent": n(f"SELECT COUNT(*) FROM applications WHERE ({_a0f}) AND method='email' AND submitted_at<>''", _a0args),
+        "handoffs": n(f"SELECT COUNT(*) FROM handoffs h WHERE {_handf}", _aargs),
+        "handoffs_done": n(f"SELECT COUNT(*) FROM handoffs h WHERE h.status='completed' AND {_handf}", _aargs),
+        "responses": n(f"SELECT COUNT(*) FROM messages m LEFT JOIN applications a ON a.id=m.application_id WHERE ({_af})", _aargs),
+        "interviews": n(f"SELECT COUNT(*) FROM applications WHERE ({_a0f}) AND status='Interview'", _a0args),
+        "offers": n(f"SELECT COUNT(*) FROM applications WHERE ({_a0f}) AND status='Offer received'", _a0args),
+        "rejected": n(f"SELECT COUNT(*) FROM applications WHERE ({_a0f}) AND status='Rejected'", _a0args),
+        "by_status": db.rows(f"SELECT status, COUNT(*) c FROM applications WHERE {_a0f} GROUP BY status ORDER BY c DESC", _a0args),
+        "by_source": db.rows(f"SELECT source, COUNT(*) c FROM jobs j WHERE ({_jf}) AND ({_lfrag}) GROUP BY source ORDER BY c DESC", list(_jargs) + list(_largs)),
+        "by_method": db.rows(f"SELECT method, COUNT(*) c FROM applications WHERE {_a0f} GROUP BY method", _a0args),
+        "conversion": round(100 * submitted / max(1, n(f"SELECT COUNT(*) FROM applications WHERE {_a0f}", _a0args)), 1),
     }
 
 def _admin_summary():
@@ -438,12 +467,15 @@ def _jobs_query(q):
     _ms = (q.get("min_score", [""])[0] or "").strip()
     try: min_score = int(float(_ms)) if _ms else None
     except Exception: min_score = None
-    sql = """SELECT j.id,j.title,j.company,j.location,j.arrangement,j.salary,j.url,j.apply_email,j.source,
+    _jf, _jargs = db.profile_scope("profile_id", "j")
+    _af, _afargs = db.profile_scope("profile_id", "a")
+    # Per-profile console: only the active profile's jobs (legacy '' = main).
+    sql = f"""SELECT j.id,j.title,j.company,j.location,j.arrangement,j.salary,j.url,j.apply_email,j.source,
       j.published_at,j.closing_at,j.discovered_at,j.status,substr(j.description,1,400) AS excerpt,
       m.score,m.band,m.recommendation,m.scope,
-      (SELECT status FROM applications a WHERE a.job_id=j.id) AS app_status
-      FROM jobs j LEFT JOIN matches m ON m.job_id=j.id WHERE 1=1"""
-    args = []
+      (SELECT status FROM applications a WHERE a.job_id=j.id AND ({_af})) AS app_status
+      FROM jobs j LEFT JOIN matches m ON m.job_id=j.id WHERE 1=1 AND ({_jf})"""
+    args = list(_afargs) + list(_jargs)
     if search:
         sql += " AND (lower(j.title) LIKE ? OR lower(j.company) LIKE ? OR lower(j.description) LIKE ?)"; args += [f"%{search}"]*3
     if band == "discarded":
@@ -456,8 +488,8 @@ def _jobs_query(q):
         # rotated-out feeds don't show as if they were live listings.
         sql += " AND COALESCE(j.status,'') <> 'expired'"
         _lfrag, _largs = _live_clause(_live_since())
-        sql += f" AND (j.source='Added by you' OR EXISTS (SELECT 1 FROM applications a WHERE a.job_id=j.id) OR ({_lfrag}))"
-        args += list(_largs)
+        sql += f" AND (j.source='Added by you' OR EXISTS (SELECT 1 FROM applications a WHERE a.job_id=j.id AND ({_af})) OR ({_lfrag}))"
+        args += list(_afargs) + list(_largs)
     if source: sql += " AND j.source=?"; args.append(source)
     if only_strong: sql += " AND m.score>=85"
     if min_score is not None: sql += " AND COALESCE(m.score,-1) >= ?"; args.append(min_score)
@@ -612,7 +644,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/health":
             return self._ok({"ok": True, "agent": AGENT.enabled(), "scanning": AGENT.scanning})
         if path == "/api/account":
-            out = account_mod.public()
+            out = _account_view()
             out["locked_now"] = account_mod.locked() and not self._authed()
             try:
                 out["profiles"] = [{"id": p["id"], "label": p["label"], "active": bool(p["active"]),
@@ -623,6 +655,7 @@ class Handler(BaseHTTPRequestHandler):
                 out["profiles"] = []; out["active_profile_id"] = "main"
             return self._ok(out)
         if path == "/api/account/avatar":
+            if db.active_profile_id() != "main": return self._err("no avatar for this profile", 404)
             f = account_mod.avatar_file()
             if not f: return self._err("no avatar", 404)
             ctype = {".png":"image/png",".jpg":"image/jpeg",".jpeg":"image/jpeg",".webp":"image/webp",".gif":"image/gif"}.get(f.suffix.lower(), "application/octet-stream")
@@ -665,7 +698,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._ok({"scope": "local", "country": country,
                              "cities": places.cities_for(country)})
         if path == "/api/activity":
-            return self._ok(db.rows("SELECT * FROM activity ORDER BY created_at DESC LIMIT 60"))
+            _actf2, _acta2 = db.profile_scope("profile_id", "")
+            return self._ok(db.rows(f"SELECT * FROM activity WHERE {_actf2} ORDER BY created_at DESC LIMIT 60", _acta2))
         if path == "/api/blockers":
             return self._ok(blockers_mod.compute())
         if path == "/api/online":
@@ -721,9 +755,10 @@ class Handler(BaseHTTPRequestHandler):
         m = re.match(r"^/api/jobs/([\w-]+)$", path)
         if m:
             job = db.row("SELECT * FROM jobs WHERE id=?", (m.group(1),))
-            if not job: return self._err("job not found", 404)
+            if not job or not db.row_visible(job): return self._err("job not found", 404)
             job["match"] = db.row("SELECT * FROM matches WHERE job_id=?", (job["id"],))
-            job["application"] = db.row("SELECT * FROM applications WHERE job_id=?", (job["id"],))
+            _japp = db.row("SELECT * FROM applications WHERE job_id=?", (job["id"],))
+            job["application"] = _japp if (_japp and db.row_visible(_japp)) else None
             return self._ok(job)
         m = re.match(r"^/api/documents/([\w-]+)$", path)
         if m:
@@ -733,14 +768,16 @@ class Handler(BaseHTTPRequestHandler):
             status = q.get("status", [""])[0]
             sql = """SELECT a.*, j.title, j.company, j.url AS job_url, j.source, m.score
                      FROM applications a JOIN jobs j ON j.id=a.job_id LEFT JOIN matches m ON m.job_id=j.id WHERE 1=1"""
-            args = []
+            _af2, _aargs2 = db.profile_scope("profile_id", "a")
+            sql += f" AND ({_af2})"
+            args = list(_aargs2)
             if status: sql += " AND a.status=?"; args.append(status)
             return self._ok(db.rows(sql + " ORDER BY a.updated_at DESC LIMIT 300", args))
         m = re.match(r"^/api/applications/([\w-]+)$", path)
         if m:
             a = db.row("""SELECT a.*, j.title, j.company, j.url AS job_url, j.source, j.description AS job_desc, m.score
                           FROM applications a JOIN jobs j ON j.id=a.job_id LEFT JOIN matches m ON m.job_id=j.id WHERE a.id=?""", (m.group(1),))
-            if not a: return self._err("not found", 404)
+            if not a or not db.row_visible(a): return self._err("not found", 404)
             a["events"] = db.rows("SELECT * FROM app_events WHERE application_id=? ORDER BY created_at", (a["id"],))
             a["messages"] = db.rows("SELECT * FROM messages WHERE application_id=? ORDER BY created_at", (a["id"],))
             try:
@@ -751,7 +788,7 @@ class Handler(BaseHTTPRequestHandler):
         m = re.match(r"^/api/applications/([\w-]+)/eml$", path)
         if m:
             a = db.row("SELECT * FROM applications WHERE id=?", (m.group(1),))
-            if not a: return self._err("not found", 404)
+            if not a or not db.row_visible(a): return self._err("not found", 404)
             if a.get("method") != "email":
                 return self._err("this application has no email draft (manual handoff)", 400)
             if not mailer.smtp_ready(db.get_settings()):
@@ -771,19 +808,28 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
             return
         if path == "/api/handoffs":
-            return self._ok(db.rows("""SELECT h.*, j.title, j.company, j.closing_at AS job_deadline
-                FROM handoffs h LEFT JOIN jobs j ON j.id=h.job_id ORDER BY h.created_at DESC"""))
+            _hf, _hargs = db.profile_scope("profile_id", "a")
+            return self._ok(db.rows(f"""SELECT h.*, j.title, j.company, j.closing_at AS job_deadline
+                FROM handoffs h LEFT JOIN jobs j ON j.id=h.job_id
+                WHERE EXISTS (SELECT 1 FROM applications a WHERE a.id=h.application_id AND ({_hf}))
+                ORDER BY h.created_at DESC""", _hargs))
         if path == "/api/messages":
-            return self._ok(db.rows("""SELECT m.*, j.title AS job_title, j.company AS job_company
+            _mf, _margs = db.profile_scope("profile_id", "a")
+            return self._ok(db.rows(f"""SELECT m.*, j.title AS job_title, j.company AS job_company
                 FROM messages m LEFT JOIN applications a ON a.id=m.application_id
-                LEFT JOIN jobs j ON j.id=a.job_id ORDER BY m.created_at DESC LIMIT 200"""))
+                LEFT JOIN jobs j ON j.id=a.job_id WHERE ({_mf}) ORDER BY m.created_at DESC LIMIT 200""", _margs))
         if path == "/api/export":
+            _dfx, _dax = db.doc_scope()
+            _jfx, _jax = db.profile_scope("profile_id", "")
+            _afx, _aax = db.profile_scope("profile_id", "a")
+            _a0x, _a0ax = db.profile_scope("profile_id", "")
+            _actx, _actax = db.profile_scope("profile_id", "")
             data = {"exported_at": db.now_iso(), "profile": db.get_profile(),
-                    "documents": db.rows("SELECT id,filename,category,size,extraction_status,created_at FROM documents"),
-                    "jobs": db.rows("SELECT id,title,company,url,source,discovered_at FROM jobs"),
-                    "applications": db.rows("SELECT * FROM applications"),
-                    "messages": db.rows("SELECT * FROM messages"),
-                    "activity": db.rows("SELECT * FROM activity ORDER BY created_at DESC LIMIT 200")}
+                    "documents": db.rows(f"SELECT id,filename,category,size,extraction_status,created_at FROM documents WHERE {_dfx}", _dax),
+                    "jobs": db.rows(f"SELECT id,title,company,url,source,discovered_at FROM jobs WHERE {_jfx}", _jax),
+                    "applications": db.rows(f"SELECT * FROM applications WHERE {_a0x}", _a0ax),
+                    "messages": db.rows(f"SELECT m.* FROM messages m LEFT JOIN applications a ON a.id=m.application_id WHERE ({_afx}) ORDER BY m.created_at DESC", _aax),
+                    "activity": db.rows(f"SELECT * FROM activity WHERE {_actx} ORDER BY created_at DESC LIMIT 200", _actax)}
             return self._ok(data)
         # static (only files directly inside static/, no traversal)
         name = "index.html" if path == "/" else path.lstrip("/")
@@ -826,6 +872,26 @@ class Handler(BaseHTTPRequestHandler):
             # the incoming profile's rescore takes the agent scan lock.
             if AGENT.scanning:
                 return self._err("a scan/rescore is running — wait for it to finish, then switch profile (only one profile runs at a time)", 409)
+            # Protected console: entering another profile's console requires
+            # THAT profile's own password (or the account password for
+            # main/legacy profiles) — mirrors /api/unlock, rate-limited alike.
+            # No-lock installs (no passwords configured) may switch freely.
+            _target = m.group(1)
+            if _target != db.active_profile_id():
+                _ip = (self.client_address[0] if getattr(self, "client_address", None) else "") or ""
+                if _unlock_rate_limited(_ip):
+                    return self._err("too many failed attempts — wait a few minutes and try again", 429)
+                _pw = (body or {}).get("password", "")
+                if _target != "main" and db.profile_has_password(_target):
+                    _ok = db.verify_profile_password(_target, _pw)
+                elif account_mod.public().get("has_password"):
+                    _ok = account_mod.verify(_pw)
+                else:
+                    _ok = True
+                if not _ok:
+                    _unlock_failed(_ip)
+                    return self._err("enter the target profile's password to switch to it", 401)
+                _unlock_clear(_ip)
             _pause_for_signout()  # pause the outgoing profile's background work first
             try:
                 prof = db.switch_profile(m.group(1))
@@ -842,15 +908,27 @@ class Handler(BaseHTTPRequestHandler):
         if m and self.command == "POST":
             _pid, _b = m.group(1), (body or {})
             try:
+                _active = db.active_profile_id()
                 if str(_b.get("password") or ""):
+                    if _active == _pid:
+                        # Own console: changing your own password requires the
+                        # current one (when one is set).
+                        if db.profile_has_password(_pid) and not db.verify_profile_password(_pid, _b.get("current_password", "")):
+                            return self._err("current password is wrong", 401)
+                    elif _active != "main":
+                        return self._err("only the main account or the profile itself (with its current password) can change this password", 403)
+                    # main (account owner) may set any profile's password
                     out = db.set_profile_password(_pid, _b.get("password"))
                     db.log_activity("account", f"Password set for profile {_pid}", "That profile now signs in with its own password (settings changes only).")
                     return self._ok(out)
+                if _active != _pid and _active != "main":
+                    return self._err("only the main account or the profile itself can rename this profile", 403)
                 return self._ok(db.rename_profile(_pid, _b.get("label", "")))
             except Exception as e:
                 return self._err(str(e)[:300], 404)
         # -- linked machines (admin inspection of other installs) -------------
         if path == "/api/linked":
+            if db.active_profile_id() != "main": return self._err("Linked-machine admin actions are main-account only — switch to the main profile first", 403)
             try:
                 entry = linked_mod.add_account((body or {}).get("name", ""), (body or {}).get("url", ""),
                                                (body or {}).get("token", ""))
@@ -859,8 +937,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err(str(e)[:400])
             return self._ok({"accounts": linked_mod.list_accounts(), "added": pub}, 201)
         if path == "/api/linked/refresh-all":
+            if db.active_profile_id() != "main": return self._err("Linked-machine admin actions are main-account only — switch to the main profile first", 403)
             return self._ok({"accounts": linked_mod.refresh_all()})
         if path == "/api/linked/admin-token":
+            if db.active_profile_id() != "main": return self._err("Linked-machine admin actions are main-account only — switch to the main profile first", 403)
             action = str((body or {}).get("action") or "generate").strip().lower()
             if action == "revoke":
                 linked_mod.revoke_admin_token()
@@ -871,6 +951,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._ok({"admin_token_set": True, "token": tok})
         m = re.match(r"^/api/linked/([\w-]+)/refresh$", path)
         if m:
+            if db.active_profile_id() != "main": return self._err("Linked-machine admin actions are main-account only — switch to the main profile first", 403)
             try:
                 linked_mod.refresh_account(m.group(1))
             except Exception as e:
@@ -878,6 +959,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._ok({"accounts": linked_mod.list_accounts()})
         m = re.match(r"^/api/linked/([\w-]+)/(scan|rescore|agent-start|agent-pause|tunnel-start|tunnel-stop|check-update|install-update)$", path)
         if m:
+            if db.active_profile_id() != "main": return self._err("Linked-machine admin actions are main-account only — switch to the main profile first", 403)
             entry = linked_mod.get_account(m.group(1))
             if not entry: return self._err("linked account not found", 404)
             extra = {}
@@ -1055,17 +1137,21 @@ class Handler(BaseHTTPRequestHandler):
         m = re.match(r"^/api/jobs/([\w-]+)/restore$", path)
         if m:
             _job = db.row("SELECT * FROM jobs WHERE id=?", (m.group(1),))
-            if not _job: return self._err("job not found", 404)
+            if not _job or not db.row_visible(_job): return self._err("job not found", 404)
             db.execute("UPDATE jobs SET status='discovered' WHERE id=?", (m.group(1),))
             db.log_activity("agent", f"Job restored: {_job.get('title','')}", "Discarded tombstone cleared — the job can be prepared and rescanned again.")
             return self._ok(db.row("SELECT * FROM jobs WHERE id=?", (m.group(1),)))
         m = re.match(r"^/api/jobs/([\w-]+)/prepare$", path)
         if m:
+            _pj = db.row("SELECT * FROM jobs WHERE id=?", (m.group(1),))
+            if not _pj or not db.row_visible(_pj): return self._err("could not prepare (job not found or duplicate)", 404)
             app = prepare_application(m.group(1), db.get_profile())
             if not app: return self._err("could not prepare (job not found or duplicate)", 404)
             return self._ok(app, 201)
         m = re.match(r"^/api/jobs/([\w-]+)/match$", path)
         if m:
+            _mj = db.row("SELECT * FROM jobs WHERE id=?", (m.group(1),))
+            if _mj and not db.row_visible(_mj): return self._err("job not found", 404)
             AGENT._score_and_maybe_apply(m.group(1), db.get_profile(), db.get_settings())
             return self._ok(db.row("SELECT * FROM matches WHERE job_id=?", (m.group(1),)))
         if path == "/api/applications/discard-bulk":
@@ -1073,7 +1159,7 @@ class Handler(BaseHTTPRequestHandler):
             _done = _skip = 0
             for _aid in _ids[:200]:
                 _app = db.row("SELECT * FROM applications WHERE id=?", (str(_aid),))
-                if not _app or (_app.get("status") or "") in _SUBMITTED_LIKE:
+                if not _app or not db.row_visible(_app) or (_app.get("status") or "") in _SUBMITTED_LIKE:
                     _skip += 1; continue
                 _discard_application(_app); _done += 1
             db.log_activity("apply", "Bulk discard (applications)", f"Discarded {_done} pending application(s), skipped {_skip} (submitted/closed).")
@@ -1086,7 +1172,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not _h or _h.get("status") != "pending" or not _h.get("application_id"):
                     _skip += 1; continue
                 _app = db.row("SELECT * FROM applications WHERE id=?", (_h["application_id"],))
-                if not _app or (_app.get("status") or "") in _SUBMITTED_LIKE:
+                if not _app or not db.row_visible(_app) or (_app.get("status") or "") in _SUBMITTED_LIKE:
                     _skip += 1; continue
                 _discard_application(_app); _done += 1
             db.log_activity("apply", "Bulk discard (handoffs)", f"Discarded {_done} manual handoff(s), skipped {_skip}.")
@@ -1095,8 +1181,8 @@ class Handler(BaseHTTPRequestHandler):
             _ids = (body or {}).get("ids") or []
             _done = _skip = 0
             for _jid in _ids[:300]:
-                _j = db.row("SELECT id, status FROM jobs WHERE id=?", (str(_jid),))
-                if not _j or (_j.get("status") or "") == "discarded" or db.row("SELECT id FROM applications WHERE job_id=?", (str(_jid),)):
+                _j = db.row("SELECT id, status, profile_id FROM jobs WHERE id=?", (str(_jid),))
+                if not _j or not db.row_visible(_j) or (_j.get("status") or "") == "discarded" or db.row("SELECT id FROM applications WHERE job_id=?", (str(_jid),)):
                     _skip += 1; continue
                 db.execute("UPDATE jobs SET status='discarded' WHERE id=?", (str(_jid),)); _done += 1
             db.log_activity("agent", "Bulk discard (jobs)", f"Tombstoned {_done} job(s), skipped {_skip} (already discarded or has an application).")
@@ -1113,6 +1199,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._ok({"discarded": _done, "matched": len(_rows)})
         m = re.match(r"^/api/applications/([\w-]+)/regenerate$", path)
         if m:
+            _ra = db.row("SELECT * FROM applications WHERE id=?", (m.group(1),))
+            if not _ra or not db.row_visible(_ra): return self._err("not found", 404)
             _app2, _err = regenerate_application(m.group(1), ((body or {}).get("style") or "standard"))
             if not _app2: return self._err(_err or "could not regenerate", 400)
             return self._ok(_app2)
@@ -1120,7 +1208,7 @@ class Handler(BaseHTTPRequestHandler):
         if m:
             aid, action = m.group(1), m.group(2)
             app = db.row("SELECT * FROM applications WHERE id=?", (aid,))
-            if not app: return self._err("not found", 404)
+            if not app or not db.row_visible(app): return self._err("not found", 404)
             if action == "approve":
                 if app["status"] == "Awaiting approval":
                     db.execute("UPDATE applications SET status='Prepared',updated_at=? WHERE id=?", (db.now_iso(), aid))
@@ -1145,6 +1233,7 @@ class Handler(BaseHTTPRequestHandler):
             job = db.row("SELECT * FROM jobs WHERE id=?", (h.get("job_id"),))
             if not job: return self._err("job not found", 404)
             app = db.row("SELECT * FROM applications WHERE id=?", (h.get("application_id"),)) if h.get("application_id") else None
+            if app is not None and not db.row_visible(app): return self._err("handoff not found", 404)
             cv_doc = db.latest_cv_document()
             _cpath = db.resolve_document_path(cv_doc) if cv_doc else None
             cv_path = str(_cpath) if _cpath else None
@@ -1157,6 +1246,9 @@ class Handler(BaseHTTPRequestHandler):
             hid, action = m.group(1), m.group(2)
             h = db.row("SELECT * FROM handoffs WHERE id=?", (hid,))
             if not h: return self._err("not found", 404)
+            if h.get("application_id"):
+                _ha = db.row("SELECT * FROM applications WHERE id=?", (h["application_id"],))
+                if _ha is not None and not db.row_visible(_ha): return self._err("not found", 404)
             st = "completed" if action == "complete" else "skipped"
             db.execute("UPDATE handoffs SET status=? WHERE id=?", (st, hid))
             if h.get("application_id"):
@@ -1175,6 +1267,9 @@ class Handler(BaseHTTPRequestHandler):
                 ai_cat = llm.classify(db.get_settings(), subj, excerpt)
                 if ai_cat: cat = ai_cat
             aid = (body or {}).get("application_id","")
+            if aid:
+                _ma = db.row("SELECT * FROM applications WHERE id=?", (aid,))
+                if _ma is not None and not db.row_visible(_ma): return self._err("application not found", 404)
             db.execute("""INSERT INTO messages(id,application_id,sender,subject,excerpt,category,received_at,deadline,origin,created_at)
               VALUES(?,?,?,?,?,?,?,?,?,?)""",
               (db.new_id(), aid, (body or {}).get("sender","You (manual log)"), subj, excerpt[:2000], cat,
@@ -1524,6 +1619,14 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers(); self.wfile.write(payload)
             return
         if path == "/api/account":
+            if db.active_profile_id() != "main":
+                # Other profiles' consoles manage only their own identity;
+                # account security (password, lock, setup) belongs to main.
+                _prof = db.get_profile()
+                db.update_profile({"full_name": (body or {}).get("name") or _prof.get("full_name", ""),
+                                   "email": (body or {}).get("email") or _prof.get("email", "")})
+                db.log_activity("account", "Profile identity updated", db.get_profile().get("email", ""))
+                return self._ok_session(_account_view())
             pw = (body or {}).get("password") or None
             if pw and len(pw.strip()) < 8: return self._err("password must be at least 8 characters")
             out = account_mod.update(name=(body or {}).get("name"), email=(body or {}).get("email"),
@@ -1532,6 +1635,8 @@ class Handler(BaseHTTPRequestHandler):
             db.log_activity("account", "Account updated", out.get("email",""))
             return self._ok_session(out)
         if path == "/api/account/password":
+            if db.active_profile_id() != "main":
+                return self._err("The account password is managed from the main profile — switch to main (with the account password) to change it. Use 'Its sign-in password' to change this profile's own password.", 403)
             new_pw = (body or {}).get("new_password") or ""
             if len(new_pw.strip()) < 8: return self._err("new password must be at least 8 characters")
             cur = account_mod.public()
@@ -1539,6 +1644,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err("current password is wrong", 401)
             return self._ok_session(account_mod.update(password=new_pw))
         if path == "/api/account/avatar":
+            if db.active_profile_id() != "main":
+                return self._err("The account avatar is managed from the main profile", 403)
             try: data = account_mod.decode_b64((body or {}).get("content_b64",""))
             except Exception as e: return self._err(str(e))
             if not data: return self._err("empty image")
@@ -1676,16 +1783,19 @@ class Handler(BaseHTTPRequestHandler):
     def _delete(self, path):
         m = re.match(r"^/api/profiles/([\w-]+)$", path)
         if m:
+            if db.active_profile_id() not in ("main", m.group(1)):
+                return self._err("only the main account can delete another profile", 403)
             if m.group(1) == db.active_profile_id() and AGENT.scanning:
                 return self._err("a scan/rescore is running on this profile — wait for it to finish, then delete it", 409)
             try:
                 db.delete_profile(m.group(1))
             except Exception as e:
                 return self._err(str(e)[:300], 409)
-            db.log_activity("profile", f"Profile account deleted: {m.group(1)}", "The standalone account was deleted entirely with all its data (own password, fields, email setup, Vault documents/CV files) — nothing merged into main. Shared jobs/applications history stays.")
+            db.log_activity("profile", f"Profile account deleted: {m.group(1)}", "The standalone account was deleted entirely with all its data (own password, fields, email setup, Vault documents/CV files, jobs/applications/activity history) — nothing merged into main.")
             return self._ok({"profiles": db.list_profiles(), "active_id": db.active_profile_id()})
         m = re.match(r"^/api/linked/([\w-]+)$", path)
         if m:
+            if db.active_profile_id() != "main": return self._err("Linked-machine admin actions are main-account only — switch to the main profile first", 403)
             linked_mod.remove_account(m.group(1))
             return self._ok({"accounts": linked_mod.list_accounts()})
         m = re.match(r"^/api/documents/([\w-]+)$", path)
@@ -1702,6 +1812,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._ok({"ok": True})
         m = re.match(r"^/api/messages/([\w-]+)$", path)
         if m:
+            _msg = db.row("SELECT * FROM messages WHERE id=?", (m.group(1),))
+            if _msg and _msg.get("application_id"):
+                _ma = db.row("SELECT * FROM applications WHERE id=?", (_msg["application_id"],))
+                if _ma is not None and not db.row_visible(_ma): return self._err("not found", 404)
             db.execute("DELETE FROM messages WHERE id=?", (m.group(1),)); return self._ok({"ok": True})
         m = re.match(r"^/api/applications/([\w-]+)$", path)
         if m:
@@ -1709,7 +1823,7 @@ class Handler(BaseHTTPRequestHandler):
             # events/artifact), unlink any employer replies, keep the job itself
             # so it can be prepared again later from Jobs.
             app = db.row("SELECT * FROM applications WHERE id=?", (m.group(1),))
-            if not app: return self._err("not found", 404)
+            if not app or not db.row_visible(app): return self._err("not found", 404)
             _discard_application(app)
             db.log_activity("apply", "Application discarded",
                             f"{app.get('subject','')} — draft removed by user (job kept in Jobs for re-preparing).")

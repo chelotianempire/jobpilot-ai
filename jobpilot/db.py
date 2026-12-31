@@ -169,6 +169,12 @@ def init_schema(c):
                    # Multi-profile (one account login, several person profiles):
                    # each vault document belongs to one person profile. Existing
                    # documents belong to the legacy 'main' profile.
+                   # Per-profile history (v1.1.52): jobs/applications/activity
+                   # belong to the person profile that created them; legacy
+                   # rows (''/NULL) count as 'main' (see profile_scope).
+                   "ALTER TABLE jobs ADD COLUMN profile_id TEXT DEFAULT ''",
+                   "ALTER TABLE applications ADD COLUMN profile_id TEXT DEFAULT ''",
+                   "ALTER TABLE activity ADD COLUMN profile_id TEXT DEFAULT ''",
                    "ALTER TABLE documents ADD COLUMN profile_ref TEXT DEFAULT 'main'",
                    "ALTER TABLE person_profiles ADD COLUMN settings TEXT DEFAULT ''",
                    # Standalone per-profile accounts (v1.1.38): each non-main
@@ -532,6 +538,10 @@ DEFAULT_SETTINGS = {
     "ai_model_generation": "", "ai_model_document": "", "ai_model_matching": "", "ai_model_inbox": "",
     "run_limit_minutes": "0", "run_started_at": "", "cloud_url": "",
     "cloud_tunnel_name": "", "cloud_tunnel_id": "", "cloud_tunnel_mode": "", "cloud_tunnel_pid": "",
+    # Main-account decision (account-wide, writable only from the main
+    # profile): when "true", profiles without their own tunnel config use
+    # the main account's tunnel; default off = every profile its own tunnel.
+    "cloud_tunnel_share_profiles": "false",
     "ai_models_pool": "[]",
     # Gmail OAuth2 (installed-app flow): user supplies their own Google
     # OAuth client; refresh token is stored encrypted (credstore).
@@ -574,7 +584,34 @@ DEFAULT_SETTINGS = {
 # else (account, tunnel, AI models, sources, automation) stays account-wide.
 PROFILE_SETTING_KEYS = ["smtp_host", "smtp_port", "smtp_from", "smtp_user", "smtp_pass", "smtp_tls",
                         "email_signature", "imap_host", "imap_port", "imap_user", "imap_pass",
-                        "gmail_client_id", "gmail_client_secret", "gmail_refresh_token", "report_email"]
+                        "gmail_client_id", "gmail_client_secret", "gmail_refresh_token", "report_email",
+                        # Cloud tunnel is per-profile too (v1.1.52): other profiles
+                        # don't auto-share the main account's tunnel unless main
+                        # enables cloud_tunnel_share_profiles (see get_settings).
+                        "cloud_tunnel_name", "cloud_tunnel_id", "cloud_tunnel_mode", "cloud_url",
+                        # GitHub/Cloud Hub identity is per-profile workspace too:
+                        "github_repo", "github_token",
+                        # Personal preferences: each profile keeps its own
+                        # (seeded from defaults at creation, then independent).
+                        "beginner_mode", "agent_interval", "run_limit_minutes", "notifications",
+                        "skills_coverage_pct", "form_autosubmit_enabled", "form_daily_cap",
+                        "daily_report_time", "cloud_report_enabled",
+                        "sources", "custom_sources", "career_pages"]
+
+# Preference keys seeded from DEFAULT_SETTINGS for a new profile (then the
+# profile's own independent values); identity keys start blank instead.
+_PROFILE_PREF_KEYS = {"beginner_mode", "agent_interval", "run_limit_minutes", "notifications",
+                      "skills_coverage_pct", "form_autosubmit_enabled", "form_daily_cap",
+                      "daily_report_time", "cloud_report_enabled",
+                      "sources", "custom_sources", "career_pages"}
+# Machine-wide shared settings managed ONLY from the main profile (for
+# non-main consoles set_settings ignores them): AI models and the like.
+_SHARED_MAIN_ONLY_KEYS = {"ai_base_url", "ai_api_key", "ai_model", "ai_models_pool",
+                          "ai_model_generation", "ai_model_document", "ai_model_matching", "ai_model_inbox",
+                          "agent_ai_generation", "agent_ai_document", "agent_ai_matching", "agent_ai_inbox",
+                          "reliefweb_appname", "tesseract_cmd", "form_browser_path", "ocr_space_key",
+                          "update_manifest_url", "update_local_installer", "auto_cloud_sync",
+                          "cloud_tunnel_share_profiles"}
 
 def _profile_settings_overlay(pid):
     try:
@@ -606,8 +643,24 @@ def get_settings():
     try:
         pid = str(s.get("active_profile_id") or "main")
         if pid != "main":
-            for k, v in _profile_settings_overlay(pid).items():
+            _base = dict(s)
+            _ov = _profile_settings_overlay(pid)
+            for k, v in _ov.items():
                 s[k] = v
+            # Keys this profile's overlay predates (added to PROFILE_SETTING_KEYS
+            # after it was created): preferences fall back to shipped defaults,
+            # identity keys to blank — never silently to main's current values.
+            for _k in PROFILE_SETTING_KEYS:
+                if _k not in _ov:
+                    s[_k] = str(DEFAULT_SETTINGS.get(_k, "")) if _k in _PROFILE_PREF_KEYS else ""
+            # Cloud tunnel: per-profile by default — never auto-share the main
+            # account's tunnel. A profile with its own tunnel config keeps it;
+            # with none, it inherits main's ONLY when main enabled sharing
+            # (cloud_tunnel_share_profiles, decided by the main account).
+            _share = str(_base.get("cloud_tunnel_share_profiles") or "false").strip().lower() in ("true", "1", "yes", "on")
+            for _tk in ("cloud_tunnel_name", "cloud_tunnel_id", "cloud_tunnel_mode", "cloud_url"):
+                if not str(_ov.get(_tk) or "").strip():
+                    s[_tk] = _base.get(_tk, "") if _share else ""
     except Exception:
         pass
     return s
@@ -617,6 +670,8 @@ def set_settings(patch):
     pid = str(s.get("active_profile_id") or "main")
     for k, v in patch.items():
         if k in DEFAULT_SETTINGS:
+            if pid != "main" and k in _SHARED_MAIN_ONLY_KEYS:
+                continue  # shared machine settings are main-managed only
             if k == "auto_update_mode":
                 v = "install"  # forced updates: never store an opt-out mode
             s[k] = "" if v is None else str(v)
@@ -767,10 +822,12 @@ def create_profile(label="", patch=None):
     data = _snapshot({**_profile_defaults(), **_clamp_patch(patch or {})})
     label = str(label or data.get("full_name") or "New profile").strip()[:80] or "New profile"
     pid = new_id(); ts = now_iso()
-    # Blank per-person settings: this person's SMTP/Gmail/IMAP/signature must
-    # be configured for THEM (sends stay blocked until then — never silently
-    # send as another profile).
-    blank_settings = json.dumps({k: "" for k in PROFILE_SETTING_KEYS})
+    # Per-person settings: identity keys (SMTP/Gmail/IMAP/signature, tunnel,
+    # GitHub) start BLANK — configured for THEM (sends stay blocked until
+    # then, never silently send as another profile); preference keys seed
+    # from shipped defaults and then diverge independently.
+    blank_settings = json.dumps({k: (str(DEFAULT_SETTINGS.get(k, "")) if k in _PROFILE_PREF_KEYS else "")
+                                 for k in PROFILE_SETTING_KEYS})
     execute("INSERT INTO person_profiles(id,label,data,settings,created_at,updated_at) VALUES(?,?,?,?,?,?)",
             (pid, label, json.dumps(data), blank_settings, ts, ts))
     return get_person_profile(pid)
@@ -836,8 +893,8 @@ def delete_profile(pid):
     """Delete a standalone profile account ENTIRELY: its row (fields, per-person
     email settings/secrets, own password) plus ALL its Vault documents and their
     files on disk. Nothing is merged into or kept under the main profile.
-    Jobs/applications history is account-wide by design and is not per-profile
-    data, so it stays. The main profile itself can never be deleted. Deleting
+    Her stamped jobs/applications/activity history is deleted with her.
+    The main profile itself can never be deleted. Deleting
     the ACTIVE profile first switches back to main so nothing dangles."""
     _ensure_person_profiles()
     if pid == "main": raise ValueError("the main (first) profile cannot be deleted — rename it instead")
@@ -851,6 +908,12 @@ def delete_profile(pid):
         except Exception:
             pass
     execute("DELETE FROM documents WHERE profile_ref=?", (pid,))
+    execute("DELETE FROM messages WHERE application_id IN (SELECT id FROM applications WHERE profile_id=?)", (pid,))
+    execute("DELETE FROM handoffs WHERE application_id IN (SELECT id FROM applications WHERE profile_id=?)", (pid,))
+    execute("DELETE FROM app_events WHERE application_id IN (SELECT id FROM applications WHERE profile_id=?)", (pid,))
+    execute("DELETE FROM applications WHERE profile_id=?", (pid,))
+    execute("DELETE FROM jobs WHERE profile_id=?", (pid,))
+    execute("DELETE FROM activity WHERE profile_id=?", (pid,))
     execute("DELETE FROM person_profiles WHERE id=?", (pid,))
     return True
 
@@ -863,6 +926,30 @@ def doc_scope():
 def document_visible(doc):
     if not doc: return False
     return (doc.get("profile_ref") or "main") == active_profile_id()
+
+def _active_pid_fast():
+    """Active person-profile id via one settings-row read (for hot paths like
+    log_activity; the pid is stored unencrypted)."""
+    try:
+        r = row("SELECT v FROM settings WHERE k='active_profile_id'")
+        v = ((r or {}).get("v") or "").strip()
+        if v and not v.startswith("enc:"):
+            return v
+    except Exception:
+        pass
+    return active_profile_id()
+
+def profile_scope(col="profile_id", alias=""):
+    """SQL fragment + args restricting rows to the active person profile
+    (legacy ''/NULL stamps count as 'main') — same rule as doc_scope."""
+    pid = active_profile_id()
+    c = f"{alias}.{col}" if alias else col
+    return f"({c}=? OR (({c}='' OR {c} IS NULL) AND ?='main'))", [pid, pid]
+
+def row_visible(r, col="profile_id"):
+    """Python-side equivalent of profile_scope for single-row fetches."""
+    if not r: return False
+    return (r.get(col) or "main") == active_profile_id()
 
 def latest_cv_document(min_text=0):
     """Newest CV (then newest document) belonging to the ACTIVE profile."""
@@ -946,9 +1033,12 @@ def get_cv_text(limit=12000):
 
 # activity -----------------------------------------------------------------
 def log_activity(kind, title, detail=""):
-    execute("INSERT INTO activity(id,kind,title,detail,created_at) VALUES(?,?,?,?,?)",
-            (new_id(), kind, title, detail, now_iso()))
-    execute("DELETE FROM activity WHERE id NOT IN (SELECT id FROM activity ORDER BY created_at DESC LIMIT 300)")
+    pid = _active_pid_fast()
+    execute("INSERT INTO activity(id,kind,title,detail,profile_id,created_at) VALUES(?,?,?,?,?,?)",
+            (new_id(), kind, title, detail, pid, now_iso()))
+    _norm = "(CASE WHEN profile_id='' OR profile_id IS NULL THEN 'main' ELSE profile_id END)"
+    execute(f"DELETE FROM activity WHERE {_norm}=? AND id NOT IN "
+            f"(SELECT id FROM activity WHERE {_norm}=? ORDER BY created_at DESC LIMIT 300)", (pid, pid))
 
 def add_event(app_id, event, detail=""):
     execute("INSERT INTO app_events(id,application_id,event,detail,created_at) VALUES(?,?,?,?,?)",
@@ -1084,13 +1174,13 @@ def _upsert_job_impl(job):
     jid = new_id()
     execute("""INSERT INTO jobs(id,title,company,description,requirements,location,arrangement,
       salary,url,apply_email,apply_url,source,published_at,closing_at,discovered_at,last_verified,dedupe_key,status,fingerprint,
-      pipeline_state,state_reason,state_at,next_check_at,last_seen_at)
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'discovered',?,'active','',?,?,?)""",
+      pipeline_state,state_reason,state_at,next_check_at,last_seen_at,profile_id)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'discovered',?,'active','',?,?,?,?)""",
       (jid, job.get("title",""), job.get("company",""), (job.get("description","") or "")[:12000],
        job.get("requirements","")[:4000], job.get("location",""), job.get("arrangement",""),
        job.get("salary",""), job.get("url",""), job.get("apply_email",""), job.get("apply_url",""), job.get("source",""),
        job.get("published_at",""), (job.get("closing_at","") or "")[:10], ts, ts, key,
-       job_fingerprint(job), ts, "", ts))
+       job_fingerprint(job), ts, "", ts, _active_pid_fast()))
     return jid, True
 
 # fresh-run lifecycle -------------------------------------------------------

@@ -1,5 +1,37 @@
 # Changelog
 
+## v1.1.52 - Each profile is its own workspace (protected per-person consoles)
+
+### Fixed
+- **Profiles no longer see or touch each other's data.** Jobs, applications
+  and activity now carry a `profile_id` stamp (legacy rows count as main);
+  every console surface — dashboard/analytics counts, Jobs, Applications,
+  Handoffs, Inbox, Activity, exports, and detail/mutation endpoints
+  (approve/submit/discard/regenerate/handoff actions) — is scoped to the
+  active profile, so e.g. Faith Okatch no longer inherits Cheloti Amos's
+  inbox/handoffs: each profile starts from its own history. Deleting a
+  profile deletes its stamped history with it. Documents were already
+  partitioned; the account page now shows the active profile's own
+  identity, and account password/avatar changes are main-profile only.
+- **Switching into a profile requires its password.** The in-session
+  profile-switch endpoint previously switched with no credential check;
+  it now mirrors sign-in (target profile's own password, or the account
+  password for main/legacy, rate-limited), profile-password changes
+  require the current password (or the main account), and linked-machine
+  admin actions are main-only.
+- **Cloud tunnel and GitHub identity are per-profile.** Other profiles no
+  longer auto-share the main tunnel (their console reports no tunnel and
+  starting a named tunnel refuses) until they configure their own or main
+  enables "share tunnel with other profiles" in Cloud Hub (a main-only
+  decision); GitHub repo/token are likewise per-profile.
+- **Settings ownership enforced:** personal preferences (beginner mode,
+  scan interval, sources, notifications, report/form prefs…) are stored
+  per profile; shared machine settings (AI models/keys, tool paths,
+  update feed, tunnel sharing) are main-managed only — other profiles'
+  consoles show them read-only and the server ignores attempts to change
+  them. Covered by new `test_linked_profiles` partition/tunnel/switch/
+  settings-ownership cases.
+
 ## v1.1.51 - Automatic installer cleanup + Beginner mode (internship/entry-level search)
 
 ### Fixed

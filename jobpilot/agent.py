@@ -3959,9 +3959,9 @@ def _prepare_application_impl(job_id, profile, auto_approve=False):
         status = "Prepared" if _approved else "Awaiting approval"
         aid = db.new_id(); ts = db.now_iso()
         db.execute("""INSERT OR IGNORE INTO applications(id,job_id,status,method,recipient,subject,body,
-          cover_letter,attachments,prepared_at,origin,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+          cover_letter,attachments,prepared_at,origin,created_at,updated_at,profile_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
           (aid, job_id, status, "email", email, gen["subject"], gen["body"],
-           gen["cover_letter"], json.dumps(att_names), ts, _origin, ts, ts))
+           gen["cover_letter"], json.dumps(att_names), ts, _origin, ts, ts, db.active_profile_id()))
         app = db.row("SELECT * FROM applications WHERE job_id=?", (job_id,))
         if not app:
             return None  # INSERT OR IGNORE lost a race — never crash the worker
@@ -3996,9 +3996,9 @@ def _prepare_application_impl(job_id, profile, auto_approve=False):
         gen = generator.generate(profile, job, [])
     if subject_quote: gen = {**gen, "subject": subject_quote[:200]}
     db.execute("""INSERT OR IGNORE INTO applications(id,job_id,status,method,recipient,subject,body,
-      cover_letter,attachments,prepared_at,origin,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+      cover_letter,attachments,prepared_at,origin,created_at,updated_at,profile_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
       (aid, job_id, "Manual action required", "manual", "", gen["subject"], gen["body"],
-       gen["cover_letter"], json.dumps(att_names), ts, _origin, ts, ts))
+       gen["cover_letter"], json.dumps(att_names), ts, _origin, ts, ts, db.active_profile_id()))
     app = db.row("SELECT * FROM applications WHERE job_id=?", (job_id,))
     if not app: return None
     if db.row("SELECT id FROM handoffs WHERE job_id=? LIMIT 1", (job_id,)):

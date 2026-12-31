@@ -131,6 +131,154 @@ try:
     db.switch_profile("main")
     db.delete_profile(third["id"])
 
+    # --- per-profile console: jobs/applications/activity partitioned --------
+    # (rows stamp the active profile at creation; legacy '' stamps count as
+    # main; each profile's console lists/counts see only its own rows)
+    _pj1, _new1 = db.upsert_job({"title": "Main Job", "company": "Co", "url": "https://probe.example/pp-main",
+                                 "description": "d", "source": "ProbePP"})
+    assert _new1 and db.row("SELECT profile_id FROM jobs WHERE id=?", (_pj1,))["profile_id"] == "main"
+    db.execute("""INSERT INTO applications(id,job_id,status,method,recipient,subject,body,
+      cover_letter,attachments,prepared_at,origin,created_at,updated_at,profile_id)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+      ("pp-app-main", _pj1, "Prepared", "email", "a@b.c", "s", "b", "", "[]",
+       db.now_iso(), "local", db.now_iso(), db.now_iso(), "main"))
+    db.log_activity("test", "PP main activity")
+    assert db.row("SELECT profile_id FROM activity WHERE title='PP main activity'")["profile_id"] == "main"
+    _pp = db.create_profile("Partition Person", {"full_name": "Partition Person"})
+    db.switch_profile(_pp["id"])
+    _fr, _fa = db.profile_scope("profile_id", "")
+    assert db.rows(f"SELECT id FROM jobs WHERE id=? AND {_fr}", [_pj1] + _fa) == []
+    assert db.rows(f"SELECT id FROM applications WHERE id=? AND {_fr}", ["pp-app-main"] + _fa) == []
+    _pj2, _new2 = db.upsert_job({"title": "Second Job", "company": "Co", "url": "https://probe.example/pp-second",
+                                 "description": "d", "source": "ProbePP"})
+    assert _new2 and db.row("SELECT profile_id FROM jobs WHERE id=?", (_pj2,))["profile_id"] == _pp["id"]
+    db.log_activity("test", "PP second activity")
+    assert db.row("SELECT profile_id FROM activity WHERE title='PP second activity'")["profile_id"] == _pp["id"]
+    assert db.row_visible(db.row("SELECT * FROM jobs WHERE id=?", (_pj2,))) is True
+    assert db.row_visible(db.row("SELECT * FROM jobs WHERE id=?", (_pj1,))) is False
+    db.switch_profile("main")
+    _fr, _fa = db.profile_scope("profile_id", "")
+    assert [r["id"] for r in db.rows(f"SELECT id FROM jobs WHERE id=? AND {_fr}", [_pj1] + _fa)] == [_pj1]
+    assert db.rows(f"SELECT id FROM jobs WHERE id=? AND {_fr}", [_pj2] + _fa) == []
+    db.execute("UPDATE jobs SET profile_id='' WHERE id=?", (_pj1,))  # legacy stamp counts as main
+    assert db.row_visible(db.row("SELECT * FROM jobs WHERE id=?", (_pj1,))) is True
+    db.delete_profile(_pp["id"])
+    assert db.row("SELECT id FROM jobs WHERE id=?", (_pj2,)) is None, "deleted profile's jobs must go with it"
+    assert db.row("SELECT * FROM jobs WHERE id=?", (_pj1,)) is not None
+
+    # --- cloud tunnel: per-profile config, main decides sharing -------------
+    db.set_settings({"cloud_tunnel_name": "main-tunnel", "cloud_tunnel_id": "main-tid",
+                     "cloud_tunnel_mode": "named", "cloud_url": "https://main.example.com",
+                     "cloud_tunnel_share_profiles": "false",
+                     "github_token": "main-gh-token", "github_repo": "main/repo"})
+    _tp = db.create_profile("Tunnel Person", {"full_name": "Tunnel Person"})
+    _tp2 = db.create_profile("Tunnel Two", {"full_name": "Tunnel Two"})
+    db.switch_profile(_tp["id"])
+    _ts = db.get_settings()
+    assert _ts["cloud_tunnel_name"] == "" and _ts["cloud_url"] == "", "a new profile must not auto-share the main tunnel"
+    assert _ts["github_token"] == "" and _ts["github_repo"] == "", "GitHub identity is per-profile too"
+    _cfst = api.cf_mod.status()
+    assert _cfst["running"] is False and _cfst["mode"] == "none", _cfst  # her console reports no tunnel
+    db.set_settings({"cloud_tunnel_name": "her-tunnel", "cloud_tunnel_id": "her-tid", "cloud_url": "https://her.example.com"})
+    _ts = db.get_settings()
+    assert _ts["cloud_tunnel_name"] == "her-tunnel" and _ts["cloud_url"] == "https://her.example.com"
+    db.switch_profile("main")
+    _ts = db.get_settings()
+    assert _ts["cloud_tunnel_name"] == "main-tunnel" and _ts["cloud_tunnel_share_profiles"] == "false", _ts
+    # main enables sharing: a profile with no tunnel of its own inherits main's
+    db.set_settings({"cloud_tunnel_share_profiles": "true"})
+    db.switch_profile(_tp2["id"])
+    _ts = db.get_settings()
+    assert _ts["cloud_tunnel_name"] == "main-tunnel" and _ts["cloud_url"] == "https://main.example.com", _ts
+    assert _ts["github_token"] == "", "tunnel sharing never shares GitHub identity"
+    # ...but only main can flip that decision
+    db.set_settings({"cloud_tunnel_share_profiles": "false"})
+    db.switch_profile("main")
+    assert db.get_settings()["cloud_tunnel_share_profiles"] == "true", "a non-main profile must not change tunnel sharing"
+    db.set_settings({"cloud_tunnel_share_profiles": "false"})
+    db.delete_profile(_tp["id"]); db.delete_profile(_tp2["id"])
+    db.set_settings({"cloud_tunnel_name": "", "cloud_tunnel_id": "", "cloud_tunnel_mode": "", "cloud_url": "",
+                     "github_token": "", "github_repo": "chelotianempire/jobpilot-ai"})
+
+    # --- protected console: profile switch requires the target password -----
+    _gate = db.create_profile("Gate Person", {"full_name": "Gate Person"})
+    db.set_profile_password(_gate["id"], "gatepass123")
+    account.update(password="accountpass123")
+    db.switch_profile("main")
+    assert AGENT.scanning is False
+    seen.clear()
+    h._post("/api/profiles/" + _gate["id"] + "/switch", {})
+    assert seen.get("code") == 401, seen
+    seen.clear()
+    h._post("/api/profiles/" + _gate["id"] + "/switch", {"password": "wrong-pass"})
+    assert seen.get("code") == 401, seen
+    seen.clear()
+    h._post("/api/profiles/" + _gate["id"] + "/switch", {"password": "gatepass123", "rescore": False})
+    assert seen.get("code") == 200 and db.active_profile_id() == _gate["id"], seen
+    seen.clear()
+    h._post("/api/profiles/main/switch", {"password": "gatepass123", "rescore": False})
+    assert seen.get("code") == 401, seen
+    seen.clear()
+    h._post("/api/profiles/main/switch", {"password": "accountpass123", "rescore": False})
+    assert seen.get("code") == 200 and db.active_profile_id() == "main", seen
+    # account surface is per-workspace: main's password/avatar/security are
+    # main-only; another profile's console shows its OWN identity, and nobody
+    # can reset another profile's password from a foreign console.
+    h._ok_session = lambda obj, code=200: seen.update(code=code, obj=obj)
+    h.command = "POST"
+    db.switch_profile(_gate["id"])
+    seen.clear(); h._get("/api/account", {})
+    assert seen.get("obj", {}).get("is_main_profile") is False and seen["obj"]["name"] == "Gate Person" \
+        and seen["obj"]["avatar_name"] == "", seen
+    seen.clear()
+    h._post("/api/account/password", {"new_password": "hackpass123", "current_password": "accountpass123"})
+    assert seen.get("code") == 403, seen
+    seen.clear()
+    h._post("/api/account", {"name": "Gate Renamed", "email": "gate2@example.com"})
+    assert seen.get("code") == 200 and db.get_profile()["full_name"] == "Gate Renamed" \
+        and account.public()["name"] != "Gate Renamed", seen
+    seen.clear()
+    h._post("/api/profiles/main", {"password": "hackpass123"})
+    assert seen.get("code") == 403, seen
+    seen.clear()
+    h._post("/api/profiles/" + _gate["id"], {"password": "gatepass999", "current_password": "wrong"})
+    assert seen.get("code") == 401, seen
+    seen.clear()
+    h._post("/api/profiles/" + _gate["id"], {"password": "gatepass999", "current_password": "gatepass123"})
+    assert seen.get("code") == 200 and db.verify_profile_password(_gate["id"], "gatepass999"), seen
+    seen.clear()
+    h._post("/api/linked/refresh-all", {})
+    assert seen.get("code") == 403, seen
+    seen.clear()
+    h._post("/api/profiles/main/switch", {"password": "accountpass123", "rescore": False})
+    assert seen.get("code") == 200 and db.active_profile_id() == "main", seen
+    seen.clear(); h._get("/api/account", {})
+    assert seen.get("obj", {}).get("is_main_profile") is True, seen
+    db.delete_profile(_gate["id"])
+    try: account._path().unlink(missing_ok=True)
+    except Exception: pass
+
+    # --- settings ownership: personal prefs per profile, shared infra main-only
+    db.set_settings({"beginner_mode": "true", "agent_interval": "777", "sources": "remotive",
+                     "ai_model": "main-model-x"})
+    _own = db.create_profile("Owner Person", {"full_name": "Owner Person"})
+    db.switch_profile(_own["id"])
+    _os = db.get_settings()
+    assert _os["beginner_mode"] == "false" and _os["agent_interval"] == "300" \
+        and _os["sources"] != "remotive", _os  # own defaults, not main's current prefs
+    assert _os["ai_model"] == "main-model-x"  # shared infra remains visible/used
+    db.set_settings({"beginner_mode": "true", "agent_interval": "999",
+                     "ai_model": "hacked-model", "ai_models_pool": "[]"})
+    _os = db.get_settings()
+    assert _os["beginner_mode"] == "true" and _os["agent_interval"] == "999" \
+        and _os["ai_model"] == "main-model-x", _os  # own prefs stick; shared keys ignored
+    db.switch_profile("main")
+    _os = db.get_settings()
+    assert _os["beginner_mode"] == "true" and _os["agent_interval"] == "777" \
+        and _os["ai_model"] == "main-model-x", _os  # main's prefs untouched by hers
+    db.set_settings({"beginner_mode": "false", "agent_interval": "300", "ai_model": ""})
+    db.delete_profile(_own["id"])
+
     # --- admin inspector token: hash-only storage + verification -------------
     tok = linked.generate_admin_token()
     assert tok and linked.has_admin_token() and linked.verify_admin_token(tok)

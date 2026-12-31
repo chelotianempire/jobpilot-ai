@@ -200,9 +200,28 @@ def _spawn_remember(args, log_name, mode):
     except Exception: pass
     return proc
 
+def _tunnel_visible(settings):
+    """Whether the ACTIVE profile may use/report a tunnel: main always; other
+    profiles only with their own tunnel config or when main shares its tunnel
+    (get_settings already blanks/inherits values accordingly)."""
+    if db.active_profile_id() == "main":
+        return True
+    if str(settings.get("cloud_tunnel_share_profiles") or "false").strip().lower() in ("true", "1", "yes", "on"):
+        return True
+    return any(str(settings.get(k) or "").strip() for k in ("cloud_tunnel_name", "cloud_tunnel_id", "cloud_tunnel_mode"))
+
+
 def status():
     global _quick_url
     settings = db.get_settings()
+    if not _tunnel_visible(settings):
+        # This profile has no tunnel of its own and main isn't sharing: its
+        # console reports no tunnel even if another profile's process runs.
+        return {"installed": bool(cloudflared_path()), "cloudflared_path": cloudflared_path(),
+                "logged_in": logged_in(), "login_running": bool(_login_proc and _login_proc.poll() is None),
+                "running": False, "mode": "none", "public_url": "", "server_managed": server_managed(),
+                "disabled_reason": SERVER_TUNNEL_HINT if server_managed() else "",
+                "tunnel_name": "", "tunnel_id": "", "cloud_url": ""}
     proc_alive = bool(_proc and _proc.poll() is None)
     # Adopt an orphaned tunnel process from a previous server run (pid persisted)
     pid_alive = False if proc_alive else _pid_alive_cloudflared(_saved_pid())
@@ -306,6 +325,8 @@ def run_named(port=None):
     _guard_not_server_managed()
     global _proc, _mode, _last_port
     s = db.get_settings()
+    if not _tunnel_visible(s):
+        raise RuntimeError("No cloud tunnel is configured for this profile — set up your own named tunnel in Cloud Hub, or ask the main account to share its tunnel.")
     name = s.get("cloud_tunnel_name") or "jobpilot"
     _last_port = int(port or 8765)
     # Refresh ingress config so a tunnel created before this fix (or on a new

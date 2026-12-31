@@ -510,7 +510,7 @@ async function createProfile(){
       /* Standalone account: switch to it so its setup wizard opens (own
          password if blank above, CV parsing, essentials, its own email). */
       try{
-        await api("/api/profiles/"+createdId+"/switch",{method:"POST",body:JSON.stringify({rescore:true})});
+        await api("/api/profiles/"+createdId+"/switch",{method:"POST",body:JSON.stringify({rescore:true, password: pw || ""})});
         toast("Profile account added — opening its setup wizard…");
         setTimeout(()=>location.reload(), 400);
         return;
@@ -520,6 +520,12 @@ async function createProfile(){
   }catch(e){ toast(e.message, true); }
 }
 async function changeProfilePassword(id, label){
+  const target = (state.profiles||[]).find(p=>p.id===id);
+  let cur = "";
+  if(id === state.activeProfileId && target && target.has_password){
+    cur = prompt(`Current password for "${label}":`);
+    if(cur === null) return;
+  }
   const pw = prompt(`New sign-in password for "${label}" (at least 8 characters):`);
   if(pw === null) return;
   if(pw.trim().length < 8){ toast("Password must be at least 8 characters.", true); return; }
@@ -527,13 +533,13 @@ async function changeProfilePassword(id, label){
   if(pw2 === null) return;
   if(pw !== pw2){ toast("Passwords do not match.", true); return; }
   try{
-    await api("/api/profiles/"+id,{method:"POST",body:JSON.stringify({password:pw})});
+    await api("/api/profiles/"+id,{method:"POST",body:JSON.stringify({password:pw, current_password:cur})});
     toast(`"${label}" now signs in with its own password.`);
     loadProfiles();
   }catch(e){ toast(e.message, true); }
 }
 async function deleteProfile(id, label){
-  if(!confirm(`Delete the standalone account "${label}" ENTIRELY? Its own password, profile fields, email setup and ALL its Career Vault documents/CV (files on disk) are permanently deleted — nothing is merged into or kept under the main profile. Shared jobs/applications history stays. This cannot be undone.`)) return;
+  if(!confirm(`Delete the standalone account "${label}" ENTIRELY? Its own password, profile fields, email setup, ALL its Career Vault documents/CV (files on disk) and its jobs/applications/inbox history are permanently deleted — nothing is merged into or kept under the main profile. This cannot be undone.`)) return;
   const wasActive = id === state.activeProfileId;
   try{ await api("/api/profiles/"+id,{method:"DELETE"}); toast("Account deleted entirely with all its data."); if(wasActive){ location.reload(); } else { loadProfiles(); } }
   catch(e){ toast(e.message, true); }
@@ -1336,6 +1342,15 @@ async function loadSettings(){
   const acs = document.querySelector('[name="auto_cloud_sync"]'); if(acs) acs.checked = s.auto_cloud_sync !== "false";
   const fas = document.querySelector('[name="form_autosubmit_enabled"]'); if(fas) fas.checked = s.form_autosubmit_enabled === "true";
   const bm = document.querySelector('[name="beginner_mode"]'); if(bm) bm.checked = s.beginner_mode === "true";
+  $$(".cf-tunnel-share").forEach(c=>{ c.checked = s.cloud_tunnel_share_profiles === "true"; c.disabled = !!(state.activeProfileId && state.activeProfileId !== "main"); });
+  if(state.activeProfileId && state.activeProfileId !== "main"){
+    /* Shared machine settings (AI models etc.) are main-managed: visible but
+       not editable from another profile's console (the server enforces too). */
+    ["ai_base_url","ai_model","reliefweb_appname","tesseract_cmd","form_browser_path","ocr_space_key","update_manifest_url","update_local_installer"].forEach(n=>{ const el=document.querySelector(`[name="${n}"]`); if(el) el.disabled=true; });
+    document.querySelectorAll('input[name^="agent_ai_"],select[name^="ai_model_"]').forEach(el=>{ el.disabled=true; });
+    const aiForm = document.querySelector('form[data-group="AI agents"]');
+    if(aiForm) aiForm.querySelectorAll("button").forEach(b=>{ if(b.type!=="submit") b.disabled=true; });
+  }
   const cs = $("#cloudStatus");
   if(cs){ const d = state.dash||{}; if(d.cloud_ready){ cs.className="pill green"; cs.textContent="Cloud-ready (Docker)"; }
     else { cs.className="pill grey"; cs.textContent="Local only — Dockerfile included"; } }
@@ -1843,6 +1858,7 @@ function wireCloudButtons(){
     if(st && st.public_url) toast("Quick Tunnel live: " + st.public_url + " (temporary — changes on restart, sign in with your password)");
   });
   $$(".cf-stop-btn").forEach(b=>b.onclick = async e=>{ await cfAction("/api/cloud/stop", {}, b); });
+  $$(".cf-tunnel-share").forEach(c=>{ c.onchange = async e=>{ try{ await api("/api/settings",{method:"POST",body:JSON.stringify({cloud_tunnel_share_profiles: c.checked ? "true" : "false"})}); toast(c.checked ? "Cloud tunnel will be shared with profiles that have none of their own." : "Cloud tunnel sharing off — each profile uses only its own tunnel."); refreshCloudStatus(); }catch(err){ toast(err.message,true); c.checked = !c.checked; } }; });
 }
 
 /* ---- setup wizard ---- */
@@ -2309,7 +2325,7 @@ async function init(){
             created = cr.created || (cr.profiles||[]).find(p=>p.id && !(acct.profiles||[]).some(o=>o.id===p.id));
           }catch(cErr){ $("#lockErr").textContent = "Signed in, but creating the profile failed: " + cErr.message + " (you can add it in My Profile → Profiles on this account)"; return; }
           if(created && created.id){
-            try{ await api("/api/profiles/"+created.id+"/switch",{method:"POST",body:JSON.stringify({rescore:true})}); }
+            try{ await api("/api/profiles/"+created.id+"/switch",{method:"POST",body:JSON.stringify({rescore:true, password: newBody.password || ""})}); }
             catch(swErr){ $("#lockErr").textContent = "Profile created and signed in, but switching to it failed: " + swErr.message + " (use the sidebar switcher after sign-in)"; return; }
           }
         }

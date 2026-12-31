@@ -1,4 +1,4 @@
-JobPilot AI v1.1.51 - quick start
+JobPilot AI v1.1.52 - quick start
 ================================
 
 1. Double-click JobPilotAI.exe
@@ -20,6 +20,11 @@ JobPilot AI v1.1.51 - quick start
    and scoring real jobs immediately, and keeps working when you close
    the browser. Use the Start/Pause button (top bar) and the pulse icon
    (status + what's running now) anytime.
+
+v1.1.52 makes each profile its own workspace: own jobs/applications/inbox/
+documents, own email, tunnel and GitHub settings and preferences, and its
+password is required to switch in. AI models and other machine-wide
+settings stay shared and are managed from the main profile only.
 
 v1.1.51 adds automatic cleanup: superseded installer downloads are deleted
 after each upgrade, so only the current version's installer is ever kept.

@@ -1,4 +1,4 @@
-JobPilot AI v1.1.46 - quick start
+JobPilot AI v1.1.47 - quick start
 ================================
 
 1. Double-click JobPilotAI.exe
@@ -20,6 +20,12 @@ JobPilot AI v1.1.46 - quick start
    and scoring real jobs immediately, and keeps working when you close
    the browser. Use the Start/Pause button (top bar) and the pulse icon
    (status + what's running now) anytime.
+
+v1.1.47 fixes the upgrade relaunch error ("Failed to load Python DLL ...
+_MEI...\python313.dll"): the detached upgrade runner now strips PyInstaller's
+private worker variables and sets PYINSTALLER_RESET_ENVIRONMENT=1, so the
+upgraded app extracts its own DLLs instead of reusing the old app's deleted
+temp folder.
 
 v1.1.46 adds: the close-first upgrade runner now confirms the old app process
 has fully exited before launching the installer, so files are never replaced

@@ -486,6 +486,12 @@ try:
         _cmd = " ".join(str(x) for x in _pop["args"])
         assert "Wait-Process" in _cmd and str(os.getpid()) in _cmd and "VERYSILENT" in _cmd and str(_fake_exe) in _cmd, _cmd
         assert "Get-Process" in _cmd and "exit 1" in _cmd, "runner must abort if app PID is still alive"
+        # PyInstaller worker-env inheritance fix: clean env on the runner + reset flag in PS
+        _runenv = _pop["kw"].get("env") or {}
+        assert not any(k.startswith(("_PYI_", "PYINSTALLER_", "_MEIPASS")) and k != "PYINSTALLER_RESET_ENVIRONMENT"
+                       for k in _runenv), "runner env must be stripped of PyInstaller vars"
+        assert _runenv.get("PYINSTALLER_RESET_ENVIRONMENT") == "1"
+        assert "_PYI_*" in _cmd and "PYINSTALLER_RESET_ENVIRONMENT='1'" in _cmd, _cmd
         assert updater._spawn_upgrade_runner(str(_fake_exe), silent=False) is True
         assert "VERYSILENT" not in " ".join(str(x) for x in _pop["args"])
         assert updater._spawn_upgrade_runner(str(tmp / "nope.exe")) is False

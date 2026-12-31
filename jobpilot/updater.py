@@ -360,14 +360,31 @@ def launch_installer(installer_path, silent=False):
                   "and the upgraded app reopens automatically with a success message.")
 
 
+def _clean_pyi_env():
+    """Environment for the detached upgrade runner with PyInstaller's private
+    worker variables removed. PyInstaller 6.10+ treats an inherited
+    _PYI_ARCHIVE_FILE that matches the exe path as "this process is the old
+    app's worker child" and skips extraction, loading python3xx.dll from the
+    OLD _MEI folder that is deleted when the app closes ->
+    "Failed to load Python DLL". PYINSTALLER_RESET_ENVIRONMENT is PyInstaller's
+    official switch to force a fresh top-level extraction on relaunch."""
+    env = {k: v for k, v in os.environ.items()
+           if not (k.startswith("_PYI_") or k.startswith("PYINSTALLER_")
+                   or k.startswith("_MEIPASS"))}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
+
+
 def _spawn_upgrade_runner(installer_path, silent=True):
     """Detach a waiter that launches the installer only AFTER this app
     process has fully exited — files are never replaced under a running exe.
     The waiter (hidden PowerShell) outlives the app, waits for this PID to
     exit, then starts the installer; Inno's postinstall [Run] step relaunches
-    the upgraded app. Returns True when spawned — the caller should then shut
-    the app down promptly. Returns False without side effects when the
-    runner cannot be detached (caller leaves the app running and retries)."""
+    the upgraded app. Its environment is stripped of PyInstaller worker vars
+    so the relaunched exe extracts cleanly (see _clean_pyi_env).
+    Returns True when spawned — the caller should then shut the app down
+    promptly. Returns False without side effects when the runner cannot be
+    detached (caller leaves the app running and retries)."""
     if not _is_windows() or not installer_supported():
         return False
     p = Path(installer_path)
@@ -376,6 +393,10 @@ def _spawn_upgrade_runner(installer_path, silent=True):
     arg_list = ("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") if silent else ()
     exe = str(p).replace("'", "''")
     ps = ("$ErrorActionPreference='SilentlyContinue'; "
+          "Get-ChildItem Env: | Where-Object { $_.Name -like '_PYI_*' -or "
+          "$_.Name -like 'PYINSTALLER_*' -or $_.Name -like '_MEIPASS*' } | "
+          "ForEach-Object { Remove-Item \"Env:$($_.Name)\" -ErrorAction SilentlyContinue }; "
+          "$env:PYINSTALLER_RESET_ENVIRONMENT='1'; "
           f"Wait-Process -Id {os.getpid()} -Timeout 90; "
           "Start-Sleep -Seconds 2; "
           f"if (Get-Process -Id {os.getpid()} -ErrorAction SilentlyContinue) {{ exit 1 }}; "
@@ -386,7 +407,8 @@ def _spawn_upgrade_runner(installer_path, silent=True):
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
              "-WindowStyle", "Hidden", "-Command", ps],
             close_fds=True,
-            creationflags=_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP)
+            creationflags=_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP,
+            env=_clean_pyi_env())
         return True
     except Exception:
         return False

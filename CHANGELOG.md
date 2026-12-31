@@ -1,5 +1,19 @@
 # Changelog
 
+## v1.1.47 - Fix "Failed to load Python DLL" on upgrade relaunch
+
+### Fixed
+- **Upgrade relaunch no longer inherits PyInstaller's worker environment.**
+  The detached runner now strips `_PYI_*`, `PYINSTALLER_*` and `_MEIPASS*`
+  from its environment (in both Python and the PowerShell relay) and sets
+  `PYINSTALLER_RESET_ENVIRONMENT=1`. PyInstaller 6.10+ otherwise sees an
+  inherited `_PYI_ARCHIVE_FILE` matching the exe path, assumes the relaunched
+  exe is the old app's worker child, skips extraction and tries to load
+  `python313.dll` from the old `_MEI` folder deleted on shutdown — producing
+  "Failed to load Python DLL" on the post-upgrade launch while a direct
+  launch worked. This completes the close-first upgrade chain: app exits →
+  silent installer → fresh top-level relaunch → last view restored.
+
 ## v1.1.46 - Close-first upgrade runner verifies the old process exited
 
 ### Fixed

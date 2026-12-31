@@ -1,5 +1,36 @@
 # Changelog
 
+## v1.1.54 - Each workspace gets its own application per listing; Beginner Mode switch finishes
+
+### Fixed
+- **One application per (listing, workspace).** `matches`/`applications`
+  carried a global `UNIQUE(job_id)`, so a listing main had applied to was
+  skipped as already handled in every other profile, and duplicate-send
+  guards fired across workspaces. The tables now use
+  `UNIQUE(job_id, profile_id)` (existing databases are rebuilt in place at
+  startup with all rows kept and legacy rows stamped `main`): each profile
+  scores and prepares its own application for the same listing, the
+  duplicate/resend guards only see the active workspace, Rediscover wipes
+  only the active profile's pool, and job/match queries are scoped
+  consistently. A signed-in non-main console also no longer lists other
+  profiles (the directory is for the sign-in picker), and the admin
+  summary refuses non-main consoles.
+- **Beginner Mode is a real switch.** Settings → Automation now shows a
+  proper toggle with an ON/OFF state that saves immediately for the active
+  profile when flipped (reverting with an error toast if the save fails)
+  instead of a plain checkbox whose label always read OFF.
+- **Onboarding requires a home country** (it drives the local/international
+  search scope): the wizard rejects an empty country — falling back to the
+  country part of "city, country" — instead of saving scope-blind (this
+  also fixes a Python-ism, `rsplit`, that broke that fallback in the JS).
+- **Speed + scoping:** GitHub workflow state is cached 20s for polling
+  paths (the agent-start guard still reads fresh), browser/OCR detection
+  is cached 60s and warmed up at startup, executor-lease publishes run in
+  the background serialized to the latest state so they never stall
+  start/pause and can never land out of order, and blockers (SMTP send
+  failures, awaiting approvals, handoffs, source/inbox errors) now count
+  only the active workspace.
+
 ## v1.1.53 - Cloud guards are workspace-aware; upgrades fire from any profile
 
 ### Fixed

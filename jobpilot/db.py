@@ -107,16 +107,18 @@ def init_schema(c):
       dedupe_key TEXT UNIQUE, fingerprint TEXT DEFAULT '', enriched_at TEXT DEFAULT '',
       pipeline_state TEXT DEFAULT 'active', state_reason TEXT DEFAULT '', state_at TEXT DEFAULT '',
       next_check_at TEXT DEFAULT '', last_seen_at TEXT DEFAULT '');
-    CREATE TABLE IF NOT EXISTS matches(id TEXT PRIMARY KEY, job_id TEXT UNIQUE, score INTEGER,
+    CREATE TABLE IF NOT EXISTS matches(id TEXT PRIMARY KEY, job_id TEXT, score INTEGER,
       band TEXT, explanation TEXT DEFAULT '[]', missing TEXT DEFAULT '[]',
       recommendation TEXT, model_version TEXT DEFAULT 'local-rules-1', created_at TEXT,
-      scope TEXT DEFAULT 'unknown');
-    CREATE TABLE IF NOT EXISTS applications(id TEXT PRIMARY KEY, job_id TEXT UNIQUE,
+      scope TEXT DEFAULT 'unknown', profile_id TEXT DEFAULT '',
+      UNIQUE(job_id, profile_id));
+    CREATE TABLE IF NOT EXISTS applications(id TEXT PRIMARY KEY, job_id TEXT,
       status TEXT, method TEXT, recipient TEXT DEFAULT '', subject TEXT DEFAULT '',
       body TEXT DEFAULT '', cover_letter TEXT DEFAULT '', attachments TEXT DEFAULT '[]',
       provider_ref TEXT DEFAULT '', artifact_path TEXT DEFAULT '',
       prepared_at TEXT DEFAULT '', submitted_at TEXT DEFAULT '', followup_notified TEXT DEFAULT '',
-      origin TEXT DEFAULT '', created_at TEXT, updated_at TEXT);
+      origin TEXT DEFAULT '', created_at TEXT, updated_at TEXT, profile_id TEXT DEFAULT '',
+      UNIQUE(job_id, profile_id));
     CREATE TABLE IF NOT EXISTS app_events(id TEXT PRIMARY KEY, application_id TEXT,
       event TEXT, detail TEXT DEFAULT '', created_at TEXT);
     CREATE TABLE IF NOT EXISTS handoffs(id TEXT PRIMARY KEY, job_id TEXT, application_id TEXT,
@@ -175,6 +177,8 @@ def init_schema(c):
                    "ALTER TABLE jobs ADD COLUMN profile_id TEXT DEFAULT ''",
                    "ALTER TABLE applications ADD COLUMN profile_id TEXT DEFAULT ''",
                    "ALTER TABLE activity ADD COLUMN profile_id TEXT DEFAULT ''",
+                   "ALTER TABLE matches ADD COLUMN profile_id TEXT DEFAULT ''",
+                   "ALTER TABLE agent_runs ADD COLUMN profile_id TEXT DEFAULT ''",
                    "ALTER TABLE documents ADD COLUMN profile_ref TEXT DEFAULT 'main'",
                    "ALTER TABLE person_profiles ADD COLUMN settings TEXT DEFAULT ''",
                    # Standalone per-profile accounts (v1.1.38): each non-main
@@ -184,6 +188,15 @@ def init_schema(c):
                    "ALTER TABLE person_profiles ADD COLUMN password_salt TEXT DEFAULT ''"):
         try: c.execute(stmt)
         except sqlite3.OperationalError: pass
+    # Per-profile history backfill + one-row-per-(job, profile) rebuild:
+    # legacy unstamped rows belong to main; matches inherit their job's owner.
+    try:
+        for _t in ("jobs", "applications", "activity", "agent_runs"):
+            c.execute(f"UPDATE {_t} SET profile_id='main' WHERE profile_id='' OR profile_id IS NULL")
+        c.execute("UPDATE matches SET profile_id=COALESCE((SELECT profile_id FROM jobs WHERE jobs.id=matches.job_id),'main') WHERE profile_id='' OR profile_id IS NULL")
+        _rebuild_profile_unique(c)
+    except Exception:
+        pass
     _seed_person_profiles(c)
     _migrate_sources(c)
     _migrate_career_pages(c)
@@ -191,6 +204,42 @@ def init_schema(c):
     _migrate_freshness_state(c)
     _migrate_secrets(c)
     c.commit()
+
+
+def _rebuild_profile_unique(c):
+    """Replace legacy UNIQUE(job_id) on applications/matches with
+    UNIQUE(job_id, profile_id) so each workspace can hold its own
+    application/score for the same listing. No-op when already rebuilt."""
+    def _unique_on(tbl, cols):
+        for r in c.execute(f"PRAGMA index_list({tbl})"):
+            if r[2] and [x[2] for x in c.execute(f"PRAGMA index_info({r[1]})")] == cols:
+                return True
+        return False
+    for tbl in ("applications", "matches"):
+        if _unique_on(tbl, ["job_id", "profile_id"]):
+            continue
+        cols = [r[1] for r in c.execute(f"PRAGMA table_info({tbl})")]
+        if "job_id" not in cols:
+            continue
+        parts = []
+        for _cid, name, typ, _nn, dflt, pk in c.execute(f"PRAGMA table_info({tbl})"):
+            p = f"{name} {typ or 'TEXT'}"
+            if pk:
+                p += " PRIMARY KEY"
+            else:
+                if _nn:
+                    p += " NOT NULL"
+                if dflt is not None:
+                    p += f" DEFAULT {dflt}"
+            parts.append(p)
+        if "profile_id" not in cols:
+            parts.append("profile_id TEXT DEFAULT ''")
+            cols = cols + ["profile_id"]
+        collist = ", ".join(cols)
+        c.execute(f"CREATE TABLE {tbl}_new({', '.join(parts)}, UNIQUE(job_id, profile_id))")
+        c.execute(f"INSERT OR IGNORE INTO {tbl}_new({collist}) SELECT {collist} FROM {tbl}")
+        c.execute(f"DROP TABLE {tbl}")
+        c.execute(f"ALTER TABLE {tbl}_new RENAME TO {tbl}")
 
 
 def _seed_person_profiles(c):
@@ -950,6 +999,24 @@ def row_visible(r, col="profile_id"):
     """Python-side equivalent of profile_scope for single-row fetches."""
     if not r: return False
     return (r.get(col) or "main") == active_profile_id()
+
+def job_scope(alias="j"):
+    """Jobs visible in the active console: stamped for this profile (legacy
+    '' = main) OR carrying this profile's own application (a listing another
+    profile discovered first can still be this profile's application)."""
+    jf, ja = profile_scope("profile_id", alias)
+    af, aa = profile_scope("profile_id", "ja")
+    col = f"{alias}.id" if alias else "jobs.id"
+    return f"({jf} OR EXISTS (SELECT 1 FROM applications ja WHERE ja.job_id={col} AND ({af})))", list(ja) + list(aa)
+
+def job_visible(r):
+    """Whether a job row belongs in the active console: stamped for this
+    profile, or carrying this profile's own application."""
+    if not r: return False
+    if row_visible(r): return True
+    pid = active_profile_id()
+    return bool(row("SELECT id FROM applications WHERE job_id=? AND (profile_id=? OR ((profile_id='' OR profile_id IS NULL) AND ?='main'))",
+                    (r.get("id"), pid, pid)))
 
 def latest_cv_document(min_text=0):
     """Newest CV (then newest document) belonging to the ACTIVE profile."""

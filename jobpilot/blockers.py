@@ -29,6 +29,11 @@ def compute(settings=None, profile=None):
     out = []
     def n(q, a=()):
         r = db.row(q, a); return list(r.values())[0] if r else 0
+    _af, _aargs = db.profile_scope("profile_id", "a")
+    _a0f, _a0args = db.profile_scope("profile_id", "")
+    _actf, _actargs = db.profile_scope("profile_id", "")
+    _runf, _runargs = db.profile_scope("profile_id", "")
+    _handf = f"EXISTS (SELECT 1 FROM applications a WHERE a.id=h.application_id AND {_af})"
     missing_email = mailer.smtp_missing(settings)
     if missing_email:
         out.append({"id": "email-not-configured", "severity": "blocker",
@@ -46,42 +51,42 @@ def compute(settings=None, profile=None):
     # Only warn when the LATEST send outcome is a failure: a transient
     # disconnect (wifi drop) that later sends fine must not flag forever.
     # Mirrors the IMAP blocker below.
-    _last_fail = db.row("SELECT created_at, detail FROM app_events WHERE event='Send failed' "
-                        "ORDER BY created_at DESC LIMIT 1")
+    _last_fail = db.row(f"SELECT e.created_at, e.detail FROM app_events e JOIN applications a ON a.id=e.application_id "
+                        f"WHERE e.event='Send failed' AND ({_af}) ORDER BY e.created_at DESC LIMIT 1", _aargs)
     if _last_fail:
-        _ok_row = db.row("SELECT MAX(created_at) AS mx FROM app_events "
-                         "WHERE event IN ('Submitted by email', 'Corrected resend sent')") or {}
+        _ok_row = db.row(f"SELECT MAX(e.created_at) AS mx FROM app_events e JOIN applications a ON a.id=e.application_id "
+                         f"WHERE e.event IN ('Submitted by email', 'Corrected resend sent') AND ({_af})", _aargs) or {}
         _ok_at = _ok_row.get("mx") or ""
         if not _ok_at or (_last_fail.get("created_at") or "") > _ok_at:
-            _cnt_row = db.row("SELECT COUNT(*) AS c FROM app_events WHERE event='Send failed' "
-                              "AND created_at>?", (_ok_at,))
+            _cnt_row = db.row(f"SELECT COUNT(*) AS c FROM app_events e JOIN applications a ON a.id=e.application_id "
+                              f"WHERE e.event='Send failed' AND ({_af}) AND e.created_at>?", list(_aargs) + [_ok_at])
             failed_sends = int((_cnt_row or {}).get("c") or 0) or 1
             out.append({"id": "smtp-send-failing", "severity": "warning",
                         "title": f"SMTP send failing ({failed_sends} failed attempt{'s' if failed_sends>1 else ''} since last successful send)",
                         "detail": (_last_fail.get("detail") or "")[:220],
                         "view": "settings", "fix": "diagnose"})
-    last_run = db.row("SELECT detail FROM agent_runs ORDER BY started_at DESC LIMIT 1") or {}
+    last_run = db.row(f"SELECT detail FROM agent_runs WHERE ({_runf}) ORDER BY started_at DESC LIMIT 1", _runargs) or {}
     if last_run.get("detail") and "errors:" in (last_run.get("detail") or ""):
         out.append({"id": "source-errors", "severity": "warning",
                     "title": "A job source had errors on the last scan",
                     "detail": (last_run.get("detail") or "")[:260], "view": "jobs", "fix": "rescan"})
-    inbox_fail = db.row("SELECT detail, created_at FROM activity WHERE kind='inbox' AND title LIKE '%failed%' ORDER BY created_at DESC LIMIT 1")
+    inbox_fail = db.row(f"SELECT detail, created_at FROM activity WHERE kind='inbox' AND title LIKE '%failed%' AND ({_actf}) ORDER BY created_at DESC LIMIT 1", _actargs)
     if inbox_fail:
         # Only flag if no later scan completed its inbox check — a fixed/
         # transient failure from long ago must not warn forever.
-        later_ok = db.row("SELECT id FROM agent_runs WHERE started_at > ? AND detail NOT LIKE '%inbox failed%' ORDER BY started_at DESC LIMIT 1",
-                          (inbox_fail.get("created_at") or "",))
+        later_ok = db.row(f"SELECT id FROM agent_runs WHERE started_at > ? AND ({_runf}) AND detail NOT LIKE '%inbox failed%' ORDER BY started_at DESC LIMIT 1",
+                          [(inbox_fail.get("created_at") or "")] + list(_runargs))
         if not later_ok:
             out.append({"id": "imap-failing", "severity": "warning",
                         "title": "Inbox check failing (IMAP)",
                         "detail": (inbox_fail.get("detail") or "")[:220], "view": "settings", "fix": "diagnose"})
-    awaiting = n("SELECT COUNT(*) FROM applications WHERE status='Awaiting approval'")
+    awaiting = n(f"SELECT COUNT(*) FROM applications WHERE ({_a0f}) AND status='Awaiting approval'", _a0args)
     if awaiting:
         out.append({"id": "awaiting-approval", "severity": "info",
                     "title": f"{awaiting} application(s) awaiting your approval",
                     "detail": "Review and approve, or switch to Hybrid/Auto approval in Settings.",
                     "view": "applications", "fix": "none"})
-    handoffs = n("SELECT COUNT(*) FROM handoffs WHERE status='pending'")
+    handoffs = n(f"SELECT COUNT(*) FROM handoffs h WHERE h.status='pending' AND {_handf}", _aargs)
     if handoffs:
         out.append({"id": "handoffs-pending", "severity": "info",
                     "title": f"{handoffs} manual handoff(s) need you",

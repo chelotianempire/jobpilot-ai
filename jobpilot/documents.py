@@ -5,7 +5,7 @@ adds a free API key in Settings (no large downloads either way).
 Everything degrades gracefully — originals always kept. Profile-field
 suggestions come from the built-in section-aware parser below, enhanced by
 an AI model when one is configured (Settings → AI agents)."""
-import base64, io, json, math, os, re, shutil, urllib.parse, urllib.request
+import base64, io, json, math, os, re, shutil, time, urllib.parse, urllib.request
 
 CATEGORIES = ["CV / Resume","Certificate","Transcript","Professional licence","Testimonial",
               "Recommendation letter","Employment letter","Portfolio","Cover letter","Other"]
@@ -52,14 +52,23 @@ def ocr_online_available():
     """True when the user configured an OCR.space API key (online OCR)."""
     return bool((_settings().get("ocr_space_key") or "").strip())
 
+_OCR_CACHE = {"at": 0.0, "cmd": None, "val": False}
+
+
 def _local_ocr_available():
-    """True when pytesseract + a tesseract binary are usable locally."""
+    """True when pytesseract + a tesseract binary are usable locally (cached
+    60s per tesseract command: status payloads ask on every load)."""
+    cmd = _tesseract_cmd()
+    now = time.time()
+    if _OCR_CACHE["cmd"] == cmd and now - _OCR_CACHE["at"] < 60:
+        return _OCR_CACHE["val"]
     try:
         import pytesseract  # noqa: F401
+        val = bool(os.path.isfile(cmd) or shutil.which(cmd))
     except Exception:
-        return False
-    cmd = _tesseract_cmd()
-    return bool(os.path.isfile(cmd) or shutil.which(cmd))
+        val = False
+    _OCR_CACHE.update(at=now, cmd=cmd, val=val)
+    return val
 
 def ocr_available():
     """OCR via local Tesseract or the online OCR API (either is enough)."""

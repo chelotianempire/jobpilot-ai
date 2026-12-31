@@ -113,6 +113,18 @@ def _pub_settings(s):
     out["admin_token_set"] = bool(s.get("admin_token_hash"))
     return out
 
+def _profiles_for_view(authed):
+    """Profile directory as this console may see it: the main account sees
+    every workspace; another profile's signed-in console sees only ITSELF —
+    no other account's entry exists there. Unauthenticated (the sign-in
+    picker) still gets the label directory it needs to choose an account."""
+    profs = db.list_profiles()
+    if authed and db.active_profile_id() != "main":
+        pid = db.active_profile_id()
+        return [p for p in profs if p["id"] == pid]
+    return profs
+
+
 def _account_view():
     """Identity shown in a console: the MAIN account's public record for the
     main profile; for other profiles their OWN workspace identity (name/email
@@ -212,11 +224,12 @@ def _live_clause(since):
 def dashboard():
     prof = db.get_profile()
     _since = _live_since(); _lfrag, _largs = _live_clause(_since)
-    _jf, _jargs = db.profile_scope("profile_id", "j")
-    _j0f, _j0args = db.profile_scope("profile_id", "")
+    _jf, _jargs = db.job_scope("j")
+    _j0f, _j0args = db.job_scope("")
     _af, _aargs = db.profile_scope("profile_id", "a")
     _a0f, _a0args = db.profile_scope("profile_id", "")
     _actf, _actargs = db.profile_scope("profile_id", "")
+    _mf, _margs = db.profile_scope("profile_id", "m")
     _handf = f"EXISTS (SELECT 1 FROM applications a WHERE a.id=h.application_id AND {_af})"
     recent_order = ("COALESCE(m.score,-1) DESC, j.discovered_at DESC"
                     if (prof.get("skills") or prof.get("full_name")) else "j.discovered_at DESC")
@@ -232,10 +245,10 @@ def dashboard():
         "last_scan_at": AGENT.last_scan_at, "last_result": AGENT.last_result, "next_scan_at": AGENT.next_scan_at,
         "jobs_total": n(f"SELECT COUNT(*) FROM jobs WHERE {_j0f}", _j0args),
         "jobs_live": n(f"SELECT COUNT(*) FROM jobs j WHERE ({_jf}) AND ({_lfrag})", list(_jargs) + list(_largs)),
-        "matches_live": n(f"SELECT COUNT(*) FROM matches m JOIN jobs j ON j.id=m.job_id WHERE m.score>=55 AND ({_jf}) AND ({_lfrag})", list(_jargs) + list(_largs)),
+        "matches_live": n(f"SELECT COUNT(*) FROM matches m JOIN jobs j ON j.id=m.job_id WHERE m.score>=55 AND ({_jf}) AND ({_mf}) AND ({_lfrag})", list(_jargs) + list(_margs) + list(_largs)),
         "jobs_today": n(f"SELECT COUNT(*) FROM jobs WHERE ({_j0f}) AND date(discovered_at)=date('now')", _j0args),
-        "strong_matches": n(f"SELECT COUNT(*) FROM matches m JOIN jobs j ON j.id=m.job_id WHERE m.score>=85 AND ({_jf}) AND ({_lfrag})", list(_jargs) + list(_largs)),
-        "good_matches": n(f"SELECT COUNT(*) FROM matches m JOIN jobs j ON j.id=m.job_id WHERE m.score>=70 AND m.score<85 AND ({_jf}) AND ({_lfrag})", list(_jargs) + list(_largs)),
+        "strong_matches": n(f"SELECT COUNT(*) FROM matches m JOIN jobs j ON j.id=m.job_id WHERE m.score>=85 AND ({_jf}) AND ({_mf}) AND ({_lfrag})", list(_jargs) + list(_margs) + list(_largs)),
+        "good_matches": n(f"SELECT COUNT(*) FROM matches m JOIN jobs j ON j.id=m.job_id WHERE m.score>=70 AND m.score<85 AND ({_jf}) AND ({_mf}) AND ({_lfrag})", list(_jargs) + list(_margs) + list(_largs)),
         "apps_total": n(f"SELECT COUNT(*) FROM applications WHERE {_a0f}", _a0args),
         "apps_submitted": n(f"SELECT COUNT(*) FROM applications WHERE ({_a0f}) AND submitted_at<>''", _a0args),
         "awaiting_approval": n(f"SELECT COUNT(*) FROM applications WHERE ({_a0f}) AND status='Awaiting approval'", _a0args),
@@ -257,18 +270,19 @@ def analytics():
     def n(q, a=()):
         r = db.row(q, a); return list(r.values())[0] if r else 0
     _since = _live_since(); _lfrag, _largs = _live_clause(_since)
-    _jf, _jargs = db.profile_scope("profile_id", "j")
-    _j0f, _j0args = db.profile_scope("profile_id", "")
+    _jf, _jargs = db.job_scope("j")
+    _j0f, _j0args = db.job_scope("")
     _af, _aargs = db.profile_scope("profile_id", "a")
     _a0f, _a0args = db.profile_scope("profile_id", "")
     _actf, _actargs = db.profile_scope("profile_id", "")
+    _mf, _margs = db.profile_scope("profile_id", "m")
     _handf = f"EXISTS (SELECT 1 FROM applications a WHERE a.id=h.application_id AND {_af})"
     submitted = n(f"SELECT COUNT(*) FROM applications WHERE ({_a0f}) AND submitted_at<>''", _a0args)
     return {
         "jobs_discovered": n(f"SELECT COUNT(*) FROM jobs WHERE {_j0f}", _j0args),
         "jobs_live": n(f"SELECT COUNT(*) FROM jobs j WHERE ({_jf}) AND ({_lfrag})", list(_jargs) + list(_largs)),
-        "matches_live": n(f"SELECT COUNT(*) FROM matches m JOIN jobs j ON j.id=m.job_id WHERE m.score>=55 AND ({_jf}) AND ({_lfrag})", list(_jargs) + list(_largs)),
-        "strong_matches": n(f"SELECT COUNT(*) FROM matches m JOIN jobs j ON j.id=m.job_id WHERE m.score>=85 AND ({_jf})", _jargs),
+        "matches_live": n(f"SELECT COUNT(*) FROM matches m JOIN jobs j ON j.id=m.job_id WHERE m.score>=55 AND ({_jf}) AND ({_mf}) AND ({_lfrag})", list(_jargs) + list(_margs) + list(_largs)),
+        "strong_matches": n(f"SELECT COUNT(*) FROM matches m JOIN jobs j ON j.id=m.job_id WHERE m.score>=85 AND ({_jf}) AND ({_mf})", list(_jargs) + list(_margs)),
         "prepared": n(f"SELECT COUNT(*) FROM applications WHERE {_a0f}", _a0args),
         "submitted": submitted,
         "emails_sent": n(f"SELECT COUNT(*) FROM applications WHERE ({_a0f}) AND method='email' AND submitted_at<>''", _a0args),
@@ -467,15 +481,16 @@ def _jobs_query(q):
     _ms = (q.get("min_score", [""])[0] or "").strip()
     try: min_score = int(float(_ms)) if _ms else None
     except Exception: min_score = None
-    _jf, _jargs = db.profile_scope("profile_id", "j")
+    _jf, _jargs = db.job_scope("j")
     _af, _afargs = db.profile_scope("profile_id", "a")
+    _mf, _margs = db.profile_scope("profile_id", "m")
     # Per-profile console: only the active profile's jobs (legacy '' = main).
     sql = f"""SELECT j.id,j.title,j.company,j.location,j.arrangement,j.salary,j.url,j.apply_email,j.source,
       j.published_at,j.closing_at,j.discovered_at,j.status,substr(j.description,1,400) AS excerpt,
       m.score,m.band,m.recommendation,m.scope,
       (SELECT status FROM applications a WHERE a.job_id=j.id AND ({_af})) AS app_status
-      FROM jobs j LEFT JOIN matches m ON m.job_id=j.id WHERE 1=1 AND ({_jf})"""
-    args = list(_afargs) + list(_jargs)
+      FROM jobs j LEFT JOIN matches m ON m.job_id=j.id AND ({_mf}) WHERE 1=1 AND ({_jf})"""
+    args = list(_afargs) + list(_margs) + list(_jargs)
     if search:
         sql += " AND (lower(j.title) LIKE ? OR lower(j.company) LIKE ? OR lower(j.description) LIKE ?)"; args += [f"%{search}"]*3
     if band == "discarded":
@@ -649,7 +664,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 out["profiles"] = [{"id": p["id"], "label": p["label"], "active": bool(p["active"]),
                                     "has_password": bool(p.get("has_password"))}
-                                   for p in db.list_profiles()]
+                                   for p in _profiles_for_view(self._authed())]
                 out["active_profile_id"] = db.active_profile_id()
             except Exception:
                 out["profiles"] = []; out["active_profile_id"] = "main"
@@ -663,9 +678,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/dashboard": return self._ok(dashboard())
         if path == "/api/analytics": return self._ok(analytics())
         if path == "/api/profile": return self._ok(db.get_profile())
-        if path == "/api/admin/summary": return self._ok(_admin_summary())
+        if path == "/api/admin/summary":
+            if self._authed() and not self._linked_admin_ok() and db.active_profile_id() != "main":
+                return self._err("Admin summary is a main-account surface — switch to the main profile first", 403)
+            return self._ok(_admin_summary())
         if path == "/api/profiles":
-            return self._ok({"profiles": db.list_profiles(), "active_id": db.active_profile_id()})
+            return self._ok({"profiles": _profiles_for_view(self._authed()), "active_id": db.active_profile_id()})
         if path == "/api/linked":
             return self._ok({"accounts": linked_mod.list_accounts(),
                              "admin_token_set": linked_mod.has_admin_token()})
@@ -755,9 +773,11 @@ class Handler(BaseHTTPRequestHandler):
         m = re.match(r"^/api/jobs/([\w-]+)$", path)
         if m:
             job = db.row("SELECT * FROM jobs WHERE id=?", (m.group(1),))
-            if not job or not db.row_visible(job): return self._err("job not found", 404)
-            job["match"] = db.row("SELECT * FROM matches WHERE job_id=?", (job["id"],))
-            _japp = db.row("SELECT * FROM applications WHERE job_id=?", (job["id"],))
+            if not job or not db.job_visible(job): return self._err("job not found", 404)
+            _mf3, _ma3 = db.profile_scope("profile_id", "")
+            _jm = db.row(f"SELECT * FROM matches WHERE job_id=? AND ({_mf3})", [job["id"]] + list(_ma3))
+            job["match"] = _jm if (_jm and db.row_visible(_jm)) else None
+            _japp = db.row(f"SELECT * FROM applications WHERE job_id=? AND ({_mf3})", [job["id"]] + list(_ma3))
             job["application"] = _japp if (_japp and db.row_visible(_japp)) else None
             return self._ok(job)
         m = re.match(r"^/api/documents/([\w-]+)$", path)
@@ -864,7 +884,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err(str(e)[:300])
             _lbl = prof.get("label") if prof else "profile"
             db.log_activity("profile", f"Profile added: {_lbl}", "New standalone profile account added" + (" with its own sign-in password" if _new_pw else " (no own password yet — set one in its setup wizard)") + " (switch to it, then its setup wizard fills its fields + CV).")
-            return self._ok({"profiles": db.list_profiles(), "active_id": db.active_profile_id(),
+            return self._ok({"profiles": _profiles_for_view(self._authed()), "active_id": db.active_profile_id(),
                              "created": prof}, 201)
         m = re.match(r"^/api/profiles/([\w-]+)/switch$", path)
         if m:
@@ -902,7 +922,7 @@ class Handler(BaseHTTPRequestHandler):
             rescoring = False
             if (body or {}).get("rescore") is not False:
                 rescoring = _rescore_background()
-            return self._ok({"profiles": db.list_profiles(), "active_id": db.active_profile_id(),
+            return self._ok({"profiles": _profiles_for_view(self._authed()), "active_id": db.active_profile_id(),
                              "profile": db.get_profile(), "rescoring": rescoring})
         m = re.match(r"^/api/profiles/([\w-]+)$", path)
         if m and self.command == "POST":
@@ -1137,23 +1157,24 @@ class Handler(BaseHTTPRequestHandler):
         m = re.match(r"^/api/jobs/([\w-]+)/restore$", path)
         if m:
             _job = db.row("SELECT * FROM jobs WHERE id=?", (m.group(1),))
-            if not _job or not db.row_visible(_job): return self._err("job not found", 404)
+            if not _job or not db.job_visible(_job): return self._err("job not found", 404)
             db.execute("UPDATE jobs SET status='discovered' WHERE id=?", (m.group(1),))
             db.log_activity("agent", f"Job restored: {_job.get('title','')}", "Discarded tombstone cleared — the job can be prepared and rescanned again.")
             return self._ok(db.row("SELECT * FROM jobs WHERE id=?", (m.group(1),)))
         m = re.match(r"^/api/jobs/([\w-]+)/prepare$", path)
         if m:
             _pj = db.row("SELECT * FROM jobs WHERE id=?", (m.group(1),))
-            if not _pj or not db.row_visible(_pj): return self._err("could not prepare (job not found or duplicate)", 404)
+            if not _pj or not db.job_visible(_pj): return self._err("could not prepare (job not found or duplicate)", 404)
             app = prepare_application(m.group(1), db.get_profile())
             if not app: return self._err("could not prepare (job not found or duplicate)", 404)
             return self._ok(app, 201)
         m = re.match(r"^/api/jobs/([\w-]+)/match$", path)
         if m:
             _mj = db.row("SELECT * FROM jobs WHERE id=?", (m.group(1),))
-            if _mj and not db.row_visible(_mj): return self._err("job not found", 404)
+            if _mj and not db.job_visible(_mj): return self._err("job not found", 404)
             AGENT._score_and_maybe_apply(m.group(1), db.get_profile(), db.get_settings())
-            return self._ok(db.row("SELECT * FROM matches WHERE job_id=?", (m.group(1),)))
+            _mf4, _ma4 = db.profile_scope("profile_id", "")
+            return self._ok(db.row(f"SELECT * FROM matches WHERE job_id=? AND ({_mf4})", [m.group(1)] + list(_ma4)))
         if path == "/api/applications/discard-bulk":
             _ids = (body or {}).get("ids") or []
             _done = _skip = 0
@@ -1182,7 +1203,8 @@ class Handler(BaseHTTPRequestHandler):
             _done = _skip = 0
             for _jid in _ids[:300]:
                 _j = db.row("SELECT id, status, profile_id FROM jobs WHERE id=?", (str(_jid),))
-                if not _j or not db.row_visible(_j) or (_j.get("status") or "") == "discarded" or db.row("SELECT id FROM applications WHERE job_id=?", (str(_jid),)):
+                _af4, _aa4 = db.profile_scope("profile_id", "")
+                if not _j or not db.job_visible(_j) or (_j.get("status") or "") == "discarded" or db.row(f"SELECT id FROM applications WHERE job_id=? AND ({_af4})", [str(_jid)] + list(_aa4)):
                     _skip += 1; continue
                 db.execute("UPDATE jobs SET status='discarded' WHERE id=?", (str(_jid),)); _done += 1
             db.log_activity("agent", "Bulk discard (jobs)", f"Tombstoned {_done} job(s), skipped {_skip} (already discarded or has an application).")
@@ -1551,8 +1573,9 @@ class Handler(BaseHTTPRequestHandler):
             if not llm.configured_for(settings, "matching"):
                 return self._err("Matching Agent is on local rules — enable its AI in Settings (AI provider + agent toggle) for an AI summary")
             job = db.row("SELECT * FROM jobs WHERE id=?", (m.group(1),))
-            match = db.row("SELECT * FROM matches WHERE job_id=?", (m.group(1),))
-            if not job or not match: return self._err("job/match not found", 404)
+            _mf5, _ma5 = db.profile_scope("profile_id", "")
+            match = db.row(f"SELECT * FROM matches WHERE job_id=? AND ({_mf5})", [m.group(1)] + list(_ma5))
+            if not job or not db.job_visible(job) or not match: return self._err("job/match not found", 404)
             summary = llm.summarize_match(settings, db.get_profile(), job, match)
             if not summary: return self._err("AI summary failed — check provider settings/connection")
             db.log_activity("ai", "Matching Agent (AI) explained a match", f"{job.get('title','')} · score {match.get('score')}")
@@ -1792,7 +1815,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 return self._err(str(e)[:300], 409)
             db.log_activity("profile", f"Profile account deleted: {m.group(1)}", "The standalone account was deleted entirely with all its data (own password, fields, email setup, Vault documents/CV files, jobs/applications/activity history) — nothing merged into main.")
-            return self._ok({"profiles": db.list_profiles(), "active_id": db.active_profile_id()})
+            return self._ok({"profiles": _profiles_for_view(self._authed()), "active_id": db.active_profile_id()})
         m = re.match(r"^/api/linked/([\w-]+)$", path)
         if m:
             if db.active_profile_id() != "main": return self._err("Linked-machine admin actions are main-account only — switch to the main profile first", 403)
@@ -1834,6 +1857,14 @@ def serve(host="127.0.0.1", port=8765):
     db.connect()
     try: updater.note_version_change()  # "Upgrade successful ✓" run after an in-app/manual upgrade
     except Exception: pass
+    def _warm_status_caches():
+        # Pay lazy-import/detection costs (Playwright, pytesseract) now, in the
+        # background, so the first save/dashboard load isn't punished with them.
+        try: formfill.browser_status()
+        except Exception: pass
+        try: docs_mod.ocr_available()
+        except Exception: pass
+    threading.Thread(target=_warm_status_caches, daemon=True, name="jobpilot-warmup").start()
     # Mutual exclusion at startup (desktop runs): check the cloud FRESHLY
     # (schedule + queued/running workflow runs). If the cloud executor is
     # active, keep the local agent paused so the two can never send duplicates

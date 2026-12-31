@@ -1328,6 +1328,28 @@ function renderAiPool(pool){
 }
 
 /* ---------------- Settings ---------------- */
+function syncBeginnerModeLabel(){
+  const bm = $("#beginnerModeToggle"), st = $("#beginnerModeState");
+  if(st) st.textContent = "Internships & entry-level jobs only — " + (bm && bm.checked ? "ON" : "OFF");
+}
+async function onBeginnerModeChange(){
+  /* Beginner mode saves IMMEDIATELY for the active profile (per-profile pref):
+     flipping the switch must not wait for the Automation form's Save button,
+     or the hint's promise is a lie and a stray Save reverts it silently. */
+  const bm = $("#beginnerModeToggle"); if(!bm) return;
+  const on = bm.checked; syncBeginnerModeLabel();
+  bm.disabled = true;
+  try{
+    await api("/api/settings",{method:"POST",body:JSON.stringify({beginner_mode: on ? "true" : "false"})});
+    if(state.settings) state.settings.beginner_mode = on ? "true" : "false";
+    toast(on ? "Beginner mode ON — saved for this profile. New scans keep internships & entry-level jobs only; press Rediscover (Jobs view) for a clean beginner-only pool."
+             : "Beginner mode OFF — saved for this profile.");
+  }catch(e){
+    bm.checked = !on; syncBeginnerModeLabel();
+    toast("Beginner mode could not be saved: " + e.message, true);
+  }
+  bm.disabled = false;
+}
 async function loadSettings(){
   const s = await api("/api/settings"); state.settings = s;
   $$('#view-settings [name]').forEach(f=>{
@@ -1342,6 +1364,7 @@ async function loadSettings(){
   const acs = document.querySelector('[name="auto_cloud_sync"]'); if(acs) acs.checked = s.auto_cloud_sync !== "false";
   const fas = document.querySelector('[name="form_autosubmit_enabled"]'); if(fas) fas.checked = s.form_autosubmit_enabled === "true";
   const bm = document.querySelector('[name="beginner_mode"]'); if(bm) bm.checked = s.beginner_mode === "true";
+  syncBeginnerModeLabel();
   $$(".cf-tunnel-share").forEach(c=>{ c.checked = s.cloud_tunnel_share_profiles === "true"; c.disabled = !!(state.activeProfileId && state.activeProfileId !== "main"); });
   if(state.activeProfileId && state.activeProfileId !== "main"){
     /* Shared machine settings (AI models etc.) are main-managed: visible but
@@ -1947,6 +1970,13 @@ function showWizStep(){
       ${wizProfileMode ? "AI models and tunnel stay shared with the main account — nothing is duplicated. After finishing, this profile becomes the one running." : "After finishing, the agent starts scanning in the background."}</div>`;
   }
 }
+function wizHomeCountry(){
+  /* Home country drives the local/international search scope; fall back to
+     the country suffix of "city, country" when the picker is left blank. */
+  const loc = $("#wLocation") ? $("#wLocation").value.trim() : "";
+  const ctr = $("#wCountry") ? $("#wCountry").value.trim() : "";
+  return ctr || (loc.includes(",") ? loc.split(",").pop().trim() : "");
+}
 function wizValidate(){
   const v = id => $(id).value.trim();
   if(wizStep===1){
@@ -1963,6 +1993,11 @@ function wizValidate(){
   }
   if(wizStep===4){
     if(!v("#wLocation") || !v("#wSkills") || !v("#wTargets")){ toast("Mandatory: location, skills and target job titles are required.", true); return false; }
+    if(!wizHomeCountry()){
+      toast("Home country is required — it sets your local/international search scope. Pick your home country to continue.", true);
+      const wIn = $("#wCountry"); if(wIn) wIn.focus();
+      return false;
+    }
   }
   if(wizStep===5){
     const any = v("#wSmtpHost") || v("#wSmtpFrom") || v("#wSmtpUser");
@@ -2067,6 +2102,16 @@ async function saveWizardData(){
   const btn = $("#wizNext"); const old = btn ? btn.innerHTML : "";
   if(btn){ btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Saving…'; }
   try{
+    const loc0 = $("#wLocation") ? $("#wLocation").value.trim() : "";
+    const country0 = wizHomeCountry();
+    if(!country0){
+      /* Home country drives the local/international search scope — mandatory
+         during onboarding so a new account never scans scope-blind. */
+      toast("Home country is required — it sets your local/international search scope. Pick your home country to continue.", true);
+      const wIn = $("#wCountry"); if(wIn) wIn.focus();
+      if(btn){ btn.disabled = false; btn.innerHTML = old; }
+      return false;
+    }
     if(!wizProfileMode){
       /* Full first-run only: the shared account identity + its password.
          Profile mode NEVER touches the main account (name/email/password). */
@@ -2075,8 +2120,7 @@ async function saveWizardData(){
       if($("#wPass").value) acctBody.password = $("#wPass").value;
       await api("/api/account",{method:"POST",body:JSON.stringify(acctBody)});
     }
-    const loc = $("#wLocation").value.trim();
-    const country = $("#wCountry").value.trim() || (loc.includes(",") ? loc.rsplit(",",1).pop().trim() : "");
+    const loc = loc0; const country = country0;
     state.profile = await api("/api/profile",{method:"POST",body:JSON.stringify({
       full_name: $("#wName").value.trim(), email: $("#wEmail").value.trim(), location: loc,
       home_country: country, apply_scope: $("#wScope").value, skills: $("#wSkills").value.trim(),
@@ -2360,6 +2404,8 @@ async function bootApp(){
   wireCloudButtons();
   refreshCloudStatus();
   const ait = $("#aiTestBtn"); if(ait) ait.onclick = testAI;
+  const bmt = $("#beginnerModeToggle");
+  if(bmt && !bmt.dataset.bmBound){ bmt.dataset.bmBound = "1"; bmt.addEventListener("change", onBeginnerModeChange); }
   loadProfiles().catch(()=>{});
   const psel = $("#profileSelect"); if(psel) psel.onchange = ()=>{ const id = psel.value; psel.value = state.activeProfileId || "main"; switchProfile(id); };
   const apb = $("#addProfileBtn"); if(apb) apb.onclick = createProfile;

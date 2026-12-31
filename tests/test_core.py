@@ -3416,6 +3416,33 @@ assert db.row("SELECT id FROM jobs WHERE url=?", ("https://probe.example/beginne
 assert db.row("SELECT id FROM jobs WHERE url=?", ("https://probe.example/beginner-ambiguous",)) is None
 assert "2 non-beginner skipped (Beginner mode)" in (_beginner_scan.get("detail") or ""), _beginner_scan
 
+# Per-workspace scan isolation: a listing main already applied to is a FRESH
+# candidate for a second profile (own score + own application), while main's
+# own console still sees it as applied.
+_fresh_pj, _fresh_new = db.upsert_job({"title": "Accountant", "company": "FreshGateCo",
+    "url": "https://probe.example/fresh-gate-1", "description": "Accountant role with Excel, QuickBooks and accounting in Nairobi.",
+    "requirements": "", "location": "Nairobi, Kenya", "arrangement": "On-site", "salary": "$6,000",
+    "apply_email": "jobs@freshgate.example", "source": "ProbeFresh", "published_at": _today_iso})
+assert _fresh_new
+db.execute("""INSERT INTO applications(id,job_id,status,method,recipient,subject,body,cover_letter,attachments,prepared_at,origin,created_at,updated_at,profile_id)
+  VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+  ("fresh-app-main", _fresh_pj, "Prepared", "email", "jobs@freshgate.example", "s", "b", "", "[]",
+   db.now_iso(), "local", db.now_iso(), db.now_iso(), "main"))
+db.set_job_state(_fresh_pj, "applied", "application already exists")
+_fresh_dict = {"title": "Accountant", "company": "FreshGateCo", "url": "https://probe.example/fresh-gate-1",
+               "description": "Accountant role with Excel, QuickBooks and accounting in Nairobi.", "location": "Nairobi, Kenya"}
+assert _agent_mod._job_fresh_skip(dict(_fresh_dict))[0] == "applied"  # main: already handled
+_second = db.create_profile("Fresh Person", {"full_name": "Fresh Person", "email": "fresh@example.com",
+    "skills": "Excel, Accounting, QuickBooks", "target_titles": "Accountant"})
+db.switch_profile(_second["id"])
+assert _agent_mod._job_fresh_skip(dict(_fresh_dict))[0] == ""  # second workspace: fresh candidate
+_res_fresh = _agent_mod.AGENT._score_and_maybe_apply(_fresh_pj, db.get_profile(), db.get_settings())
+_app2 = db.row("SELECT * FROM applications WHERE job_id=? AND profile_id=?", (_fresh_pj, _second["id"]))
+_match2 = db.row("SELECT * FROM matches WHERE job_id=? AND profile_id=?", (_fresh_pj, _second["id"]))
+assert _app2 and _match2, (_res_fresh, _app2, _match2)
+db.switch_profile("main")
+db.delete_profile(_second["id"])
+
 db.set_settings({"sources": "remotive,myjobmag", "automation_mode": "approval"})
 db.update_profile({"apply_scope": "international", "restrict_city": "London", "restrict_country": "",
                    "home_country": "Kenya", "locations_pref": "Nairobi, Kenya"})
@@ -4111,5 +4138,58 @@ assert _agent_mod._detail_cache_get(_cache_url).get("description") == _cache_des
 # Retitle from the cache-hit text alone (no listing excerpt at all).
 assert _agent_mod._retitle_generic_job(
     {"title": "Open Roles", "company": "CacheCo", "description": ""}, _fin_prof, _cache_desc).get("title") == "Accounts Assistant"
+
+# --- v1.1.54 upgrade migration: a v1.1.53-shape database (UNIQUE(job_id) on
+# matches/applications, no matches.profile_id) rebuilds in place to
+# UNIQUE(job_id, profile_id) with every row preserved and legacy unstamped
+# rows stamped 'main' — the second workspace can then hold its own
+# application/score for the same listing.
+import sqlite3 as _mig_sq
+_mig_path = tmp / "old-shape.db"
+_mig = _mig_sq.connect(str(_mig_path))
+_mig.executescript("""
+CREATE TABLE jobs(id TEXT PRIMARY KEY, title TEXT, company TEXT, url TEXT, profile_id TEXT DEFAULT '');
+CREATE TABLE matches(id TEXT PRIMARY KEY, job_id TEXT UNIQUE, score INTEGER, band TEXT,
+  explanation TEXT DEFAULT '[]', missing TEXT DEFAULT '[]', recommendation TEXT,
+  model_version TEXT DEFAULT 'local-rules-1', created_at TEXT, scope TEXT DEFAULT 'unknown');
+CREATE TABLE applications(id TEXT PRIMARY KEY, job_id TEXT UNIQUE, status TEXT, method TEXT,
+  recipient TEXT DEFAULT '', subject TEXT DEFAULT '', body TEXT DEFAULT '', cover_letter TEXT DEFAULT '',
+  attachments TEXT DEFAULT '[]', provider_ref TEXT DEFAULT '', artifact_path TEXT DEFAULT '',
+  prepared_at TEXT DEFAULT '', submitted_at TEXT DEFAULT '', followup_notified TEXT DEFAULT '',
+  origin TEXT DEFAULT '', created_at TEXT, updated_at TEXT, profile_id TEXT DEFAULT '');
+INSERT INTO jobs(id,title,company,url,profile_id) VALUES('mig-job-1','Accountant','MigCo','https://example.com/mig-1','');
+INSERT INTO matches(id,job_id,score,band,recommendation,created_at) VALUES('mig-match-1','mig-job-1',80,'Good','eligible','2026-01-01T00:00:00Z');
+INSERT INTO applications(id,job_id,status,method,recipient,subject,body,created_at,updated_at,profile_id)
+  VALUES('mig-app-1','mig-job-1','Prepared','email','jobs@mig.example','s','b','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','');
+""")
+_mig.commit(); _mig.close()
+_mig_saved_conn, _mig_saved_path = db._conn, db.DB_PATH
+try:
+    db._conn = None; db.DB_PATH = _mig_path
+    db.connect()  # init_schema: ALTERs + backfill + UNIQUE(job_id, profile_id) rebuild
+    _mig_app = db.row("SELECT * FROM applications WHERE id='mig-app-1'")
+    assert _mig_app and _mig_app["job_id"] == "mig-job-1" and _mig_app["profile_id"] == "main", _mig_app
+    _mig_match = db.row("SELECT * FROM matches WHERE id='mig-match-1'")
+    assert _mig_match and _mig_match["score"] == 80 and _mig_match["profile_id"] == "main", _mig_match
+    assert (db.row("SELECT profile_id FROM jobs WHERE id='mig-job-1'") or {}).get("profile_id") == "main"
+    # one application per (job, profile); a second workspace may add its own:
+    db.execute("INSERT INTO applications(id,job_id,status,method,profile_id) VALUES('mig-app-2','mig-job-1','Prepared','email','other-profile')")
+    db.execute("INSERT INTO matches(id,job_id,score,profile_id) VALUES('mig-match-2','mig-job-1',70,'other-profile')")
+    _mig_dup_blocked = False
+    try:
+        db.execute("INSERT INTO applications(id,job_id,status,profile_id) VALUES('mig-app-3','mig-job-1','Prepared','other-profile')")
+    except Exception:
+        _mig_dup_blocked = True
+    assert _mig_dup_blocked, "duplicate (job, profile) application must be blocked"
+    db.init_schema(db.connect())  # rebuild is a no-op once migrated; rows survive
+    assert db.row("SELECT id FROM applications WHERE id='mig-app-1'") and db.row("SELECT id FROM applications WHERE id='mig-app-2'")
+    _mig2 = _mig_sq.connect(str(_mig_path))
+    _mig_uq = [[_x[2] for _x in _mig2.execute(f"PRAGMA index_info({_r[1]})")] for _r in _mig2.execute("PRAGMA index_list(applications)") if _r[2]]
+    assert ["job_id", "profile_id"] in _mig_uq, _mig_uq
+    _mig2.close()
+finally:
+    try: db._conn.close()
+    except Exception: pass
+    db._conn = _mig_saved_conn; db.DB_PATH = _mig_saved_path
 
 print("ALL CORE TESTS PASSED")

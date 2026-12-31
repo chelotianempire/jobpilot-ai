@@ -55,6 +55,13 @@ a{color:var(--accent2);text-decoration:none}a:hover{text-decoration:underline}
 .inp,select.inp,textarea.inp{background:#0a1120;border:1px solid var(--line);border-radius:11px;padding:10px 12px;outline:none;width:100%;font-size:14px}
 .inp:focus{border-color:var(--accent)}
 textarea.inp{resize:vertical;min-height:72px;line-height:1.5}
+.field label.switchrow{display:flex;align-items:center;gap:10px;text-transform:none;letter-spacing:0;font-size:13.5px;font-weight:600;color:var(--text);cursor:pointer;padding:9px 0}
+.switch{appearance:none;-webkit-appearance:none;width:44px;height:24px;border-radius:99px;background:#24365c;border:1px solid var(--line);position:relative;cursor:pointer;flex:none;transition:.15s;margin:0}
+.switch:checked{background:linear-gradient(135deg,var(--accent),#10b981);border-color:transparent}
+.switch::after{content:"";position:absolute;top:2px;left:2px;width:18px;height:18px;border-radius:50%;background:#cbd5e1;transition:.15s}
+.switch:checked::after{left:22px;background:#fff}
+.switch:focus-visible{outline:2px solid var(--accent2);outline-offset:2px}
+.switch:disabled{opacity:.5;cursor:wait}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
 .grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
 @media(max-width:900px){.grid2,.grid3{grid-template-columns:1fr}.layout{grid-template-columns:66px 1fr}.side .lbl,.brand div,.agentbox p,.agentbox .btn span{display:none}.navbtn{justify-content:center}}

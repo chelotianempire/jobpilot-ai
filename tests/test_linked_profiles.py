@@ -230,6 +230,8 @@ try:
     seen.clear(); h._get("/api/account", {})
     assert seen.get("obj", {}).get("is_main_profile") is False and seen["obj"]["name"] == "Gate Person" \
         and seen["obj"]["avatar_name"] == "", seen
+    seen.clear(); h._get("/api/profiles", {})
+    assert [p["id"] for p in seen["obj"]["profiles"]] == [_gate["id"]], seen  # her console lists only herself
     seen.clear()
     h._post("/api/account/password", {"new_password": "hackpass123", "current_password": "accountpass123"})
     assert seen.get("code") == 403, seen
@@ -254,6 +256,7 @@ try:
     assert seen.get("code") == 200 and db.active_profile_id() == "main", seen
     seen.clear(); h._get("/api/account", {})
     assert seen.get("obj", {}).get("is_main_profile") is True, seen
+    assert len(seen["obj"]["profiles"]) > 1, seen  # main (owner) still sees the whole directory
     db.delete_profile(_gate["id"])
     try: account._path().unlink(missing_ok=True)
     except Exception: pass
@@ -410,6 +413,68 @@ try:
     assert "latest_cv_document(min_text=201)" in _api_src, "custom template from CV must use the ACTIVE profile's CV"
     assert "wizProfileMode" in _js and "wizStepList" in _js, "new profiles must run the setup wizard in profile mode"
     assert "profile_id: chosenPre" in _js, "sign-in must verify against the picked profile"
+    assert "Home country is required" in _js, "onboarding must require home country (search scope depends on it)"
+    # Verify the wizard actually ENFORCES home country (static text alone can rot):
+    # run wizValidate() step 4 in Node with minimal DOM stubs.
+    import re as _re, subprocess as _sp, shutil as _sh
+    _wiz_fn = _re.search(r"function wizHomeCountry\(\)\{.*?\n\}\nfunction wizValidate\(\)\{.*?\n\}", _js, _re.S)
+    assert _wiz_fn, "wizard must expose wizHomeCountry + wizValidate"
+    if _sh.which("node"):
+        _wiz_js = """
+const fields = { '#wLocation': {value: 'Nairobi'}, '#wSkills': {value: 'Excel'},
+  '#wTargets': {value: 'Accountant'}, '#wCountry': {value: '', focus(){}} };
+const $ = id => fields[id] || {value: ''};
+let msg = ''; const toast = t => { msg = t; };
+let wizStep = 4, acctHasPass = true;
+""" + _wiz_fn.group(0) + """
+if (wizValidate() !== false || !msg.includes('Home country is required')) throw new Error('must reject missing country: ' + msg);
+fields['#wLocation'].value = 'Nairobi, Kenya'; msg = '';
+if (wizValidate() !== true) throw new Error('must accept country from location');
+fields['#wLocation'].value = 'Nairobi'; fields['#wCountry'].value = 'Kenya'; msg = '';
+if (wizValidate() !== true) throw new Error('must accept country from picker');
+"""
+        _wiz_path = Path(tempfile.mkdtemp()) / "wiz_check.js"
+        _wiz_path.write_text(_wiz_js, encoding="utf-8")
+        _wiz_run = _sp.run(["node", str(_wiz_path)], capture_output=True, text=True, timeout=30)
+        assert _wiz_run.returncode == 0, _wiz_run.stderr
+    # Beginner Mode is a real instant-save switch (not a plain checkbox):
+    # styled toggle + ON/OFF label + immediate POST on flip, revert on failure.
+    assert 'id="beginnerModeToggle"' in _html and 'id="beginnerModeState"' in _html
+    assert "syncBeginnerModeLabel" in _js and "onBeginnerModeChange" in _js
+    assert 'addEventListener("change", onBeginnerModeChange)' in _js
+    _css = (_root / "static" / "app.css").read_text(encoding="utf-8")
+    assert ".switchrow" in _css and ".switch:checked" in _css, "Beginner switch needs its toggle styling"
+    _bm_sync = _re.search(r"function syncBeginnerModeLabel\(\)\{.*?\n\}", _js, _re.S)
+    _bm_chg = _re.search(r"async function onBeginnerModeChange\(\)\{.*?\n\}", _js, _re.S)
+    assert _bm_sync and _bm_chg, "Beginner switch must expose sync + change handlers"
+    if _sh.which("node"):
+        _bm_js = """
+const bmEl = {checked: false, disabled: false, dataset: {}};
+const stEl = {textContent: ''};
+const fields = { '#beginnerModeToggle': bmEl, '#beginnerModeState': stEl };
+const $ = id => fields[id] || null;
+let posted = null, failNext = false;
+const api = async (url, opts) => { if (failNext) throw new Error('boom'); posted = JSON.parse(opts.body); return {}; };
+let toastMsg = ''; const toast = t => { toastMsg = t; };
+const state = {settings: {}};
+""" + _bm_sync.group(0) + "\n" + _bm_chg.group(0) + """
+(async () => {
+  bmEl.checked = true; syncBeginnerModeLabel();
+  if (!stEl.textContent.includes('ON')) throw new Error('label must show ON: ' + stEl.textContent);
+  await onBeginnerModeChange();
+  if (!posted || posted.beginner_mode !== 'true') throw new Error('must POST immediately: ' + JSON.stringify(posted));
+  if (bmEl.disabled) throw new Error('toggle must re-enable after save');
+  if (state.settings.beginner_mode !== 'true') throw new Error('cached settings must follow the toggle');
+  failNext = true; bmEl.checked = false;
+  await onBeginnerModeChange();
+  if (bmEl.checked !== true) throw new Error('failed save must revert the toggle');
+  if (!stEl.textContent.includes('ON')) throw new Error('label must revert with the toggle: ' + stEl.textContent);
+})();
+"""
+        _bm_path = Path(tempfile.mkdtemp()) / "bm_check.js"
+        _bm_path.write_text(_bm_js, encoding="utf-8")
+        _bm_run = _sp.run(["node", str(_bm_path)], capture_output=True, text=True, timeout=30)
+        assert _bm_run.returncode == 0, _bm_run.stderr
     db.delete_profile(solo["id"])
 
     # --- v1.1.41: switching accounts pauses + signs out, then unlock --------
@@ -535,7 +600,7 @@ try:
         _n = len(_ucalls["launch"])
         _r = updater.auto_check_once({})
         assert _r["update_available"] and len(_ucalls["launch"]) == _n + 1, (_r, _ucalls)
-        _ua = db.row("SELECT profile_id FROM activity WHERE kind='update' AND title LIKE 'Forced upgrade to v9.9.9%' ORDER BY created_at DESC LIMIT 1")
+        _ua = db.row("SELECT profile_id FROM activity WHERE kind='update' AND title LIKE 'Forced upgrade to v9.9.9%' ORDER BY created_at DESC, rowid DESC LIMIT 1")
         assert _ua and _ua["profile_id"] == _upg["id"], _ua
         db.switch_profile("main")
         db.delete_profile(_upg["id"])

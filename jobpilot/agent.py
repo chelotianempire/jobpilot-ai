@@ -459,9 +459,20 @@ def _job_fresh_skip(job):
     if stored_email and not incoming_email:
         job["apply_email"] = stored_email  # reuse, but this is NOT new information
     state = (found.get("pipeline_state") or "active").strip().lower()
-    if (state in ("applied", "closed", "expired", "discarded", "prepared", "manual")
-            or (found.get("status") or "") == "discarded"):
-        return state, found
+    if (found.get("status") or "") == "discarded" or state in ("closed", "expired", "discarded"):
+        return state, found  # listing-level outcomes are global (dead posting for everyone)
+    _pid_now = db.active_profile_id()
+    _mine = (found.get("profile_id") or "main") == _pid_now
+    if state in ("applied", "prepared", "manual"):
+        # Per-workspace outcomes: another profile having applied/prepared this
+        # listing must not skip it here — this profile has its own application.
+        if _mine:
+            return state, found
+        _myapp = db.row("SELECT id FROM applications WHERE job_id=? AND (profile_id=? OR ((profile_id='' OR profile_id IS NULL) AND ?='main'))",
+                        (found["id"], _pid_now, _pid_now))
+        if _myapp:
+            return state, found
+        return "", found
     # Only a freshly listed email, changed title/employer, or newer post date
     # reopens a handled listing. Reusing our own stored address must not make
     # every previous scan's job look new again.
@@ -472,7 +483,7 @@ def _job_fresh_skip(job):
     _posted, _state_at = _parse_utc(job.get("published_at")), _parse_utc(found.get("state_at"))
     if _posted and _state_at and _posted > _state_at:
         return "", found
-    if state in ("no_email", "seen", "reviewed"):
+    if _mine and state in ("no_email", "seen", "reviewed"):
         nxt = _parse_utc(found.get("next_check_at"))
         if nxt and nxt > datetime.now(timezone.utc):
             return state, found
@@ -504,14 +515,15 @@ def _close_manual_handoff(app_id, job, reason, state):
 def _append_match_note(job_id, note):
     if not note: return
     try:
-        m = db.row("SELECT explanation FROM matches WHERE job_id=?", (job_id,))
+        _mf2, _ma2 = db.profile_scope("profile_id", "")
+        m = db.row(f"SELECT explanation FROM matches WHERE job_id=? AND ({_mf2})", [job_id] + list(_ma2))
         if not m: return
         try: items = json.loads(m.get("explanation") or "[]")
         except Exception: items = []
         if note not in items:
             items.append(note)
-        db.execute("UPDATE matches SET explanation=? WHERE job_id=?",
-                   (json.dumps(items[:12]), job_id))
+        db.execute(f"UPDATE matches SET explanation=? WHERE job_id=? AND ({_mf2})",
+                   [json.dumps(items[:12]), job_id] + list(_ma2))
     except Exception:
         pass
 
@@ -814,8 +826,9 @@ def _generate_smart(settings, profile, job, attachments, style="standard"):
         try:
             _avoid = []
             try:
-                for _r in db.rows("SELECT body FROM applications WHERE job_id<>? AND body<>'' "
-                                  "ORDER BY created_at DESC LIMIT 3", (job.get("id") or "",)):
+                _vsf, _vsa = db.profile_scope("profile_id", "")
+                for _r in db.rows(f"SELECT body FROM applications WHERE job_id<>? AND body<>'' AND ({_vsf}) "
+                                  "ORDER BY created_at DESC LIMIT 3", [(job.get("id") or "")] + list(_vsa)):
                     _avoid.append(_r.get("body") or "")
             except Exception:
                 _avoid = []
@@ -976,6 +989,10 @@ class Agent:
         self.next_scan_at = ""
         self._scan_gen = 0             # bumped on pause: in-flight scans compare + stop
         self._cloud_pause_reason = ""   # last cloud-executor auto-pause, logged once
+        self._lease_lock = threading.Lock()
+        self._lease_pending = None      # latest requested lease publish state
+        self._lease_pending_seq = 0
+        self._lease_pub_running = False
 
     @staticmethod
     def _fresh_pipeline():
@@ -1073,6 +1090,33 @@ class Agent:
         self._stop.set()
 
     def _publish_local_executor(self, scanning=None):
+        # Lease writes are GitHub network calls (seconds when slow/flaky):
+        # never stall start/pause/scan transitions on them — publish in the
+        # background, serialized + coalesced to the LATEST request so a slow
+        # older publish can never land after (and overwrite) a newer one.
+        with self._lease_lock:
+            self._lease_pending = scanning
+            self._lease_pending_seq += 1
+            if self._lease_pub_running:
+                return
+            self._lease_pub_running = True
+        threading.Thread(target=self._lease_pub_loop, daemon=True, name="jobpilot-lease").start()
+
+    def _lease_pub_loop(self):
+        while True:
+            with self._lease_lock:
+                scanning = self._lease_pending
+                seq = self._lease_pending_seq
+            try:
+                self._publish_local_executor_now(scanning)
+            except Exception:
+                pass
+            with self._lease_lock:
+                if seq == self._lease_pending_seq:
+                    self._lease_pub_running = False
+                    return
+
+    def _publish_local_executor_now(self, scanning=None):
         """Publish/refresh the desktop lease the cloud workflow checks.
         Best-effort: offline/auth failures never break local scanning."""
         try:
@@ -1143,7 +1187,7 @@ class Agent:
             pass
         try:
             from . import cloudsync as _cs
-            st = _cs.workflow_run_state(timeout=12)
+            st = _cs.workflow_state_cached(timeout=12)
         except Exception:
             return
         if not st.get("reachable") or not st.get("active"):
@@ -2080,15 +2124,19 @@ class Agent:
         if self.scanning:
             return {"ok": False, "detail": "a scan is already running — wait for it to finish, then rediscover"}
         _keep = ("SELECT job_id FROM applications UNION SELECT job_id FROM handoffs")
-        _before_jobs = db.row("SELECT COUNT(*) c FROM jobs")["c"]
-        _before_matches = db.row("SELECT COUNT(*) c FROM matches")["c"]
-        _kept = db.row(f"SELECT COUNT(*) c FROM jobs WHERE id IN ({_keep})")["c"]
+        # Only THIS workspace's pool is wiped — another profile's discovered
+        # jobs/matches must survive this profile's rediscovery.
+        _jf2, _ja2 = db.profile_scope("profile_id", "")
+        _mf2, _ma2 = db.profile_scope("profile_id", "")
+        _before_jobs = db.row(f"SELECT COUNT(*) c FROM jobs WHERE ({_jf2})", _ja2)["c"]
+        _before_matches = db.row(f"SELECT COUNT(*) c FROM matches WHERE ({_mf2})", _ma2)["c"]
+        _kept = db.row(f"SELECT COUNT(*) c FROM jobs WHERE ({_jf2}) AND id IN ({_keep})", _ja2)["c"]
         # Discarded tombstones survive rediscovery too — otherwise the next
         # scan would resurrect listings the user explicitly threw away.
-        db.execute(f"DELETE FROM matches WHERE job_id NOT IN ({_keep}) AND job_id NOT IN (SELECT id FROM jobs WHERE status='discarded')")
-        db.execute(f"DELETE FROM jobs WHERE id NOT IN ({_keep}) AND COALESCE(status,'') <> 'discarded'")
-        _removed_jobs = _before_jobs - db.row("SELECT COUNT(*) c FROM jobs")["c"]
-        _removed_matches = _before_matches - db.row("SELECT COUNT(*) c FROM matches")["c"]
+        db.execute(f"DELETE FROM matches WHERE ({_mf2}) AND job_id NOT IN ({_keep}) AND job_id NOT IN (SELECT id FROM jobs WHERE status='discarded')", _ma2)
+        db.execute(f"DELETE FROM jobs WHERE ({_jf2}) AND id NOT IN ({_keep}) AND COALESCE(status,'') <> 'discarded'", _ja2)
+        _removed_jobs = _before_jobs - db.row(f"SELECT COUNT(*) c FROM jobs WHERE ({_jf2})", _ja2)["c"]
+        _removed_matches = _before_matches - db.row(f"SELECT COUNT(*) c FROM matches WHERE ({_mf2})", _ma2)["c"]
         db.log_activity("agent", "Rediscover: found pool wiped",
                         f"Removed {_removed_jobs} job(s) and {_removed_matches} match(es); kept {_kept} applied job(s) plus all applications, handoffs and documents. Fresh scan started.")
         return {"ok": True, "removed_jobs": _removed_jobs, "removed_matches": _removed_matches, "kept_jobs": _kept}
@@ -2142,8 +2190,8 @@ class Agent:
         with self._pipe_lock:
             self.pipeline = self._fresh_pipeline(); self.pipeline["active"] = True
         run_id = db.new_id(); started = db.now_iso()
-        db.execute("INSERT INTO agent_runs(id,started_at,status,mode) VALUES(?,?,?,?)",
-                   (run_id, started, "running", "cloud" if _cloud_mode() else "local"))
+        db.execute("INSERT INTO agent_runs(id,started_at,status,mode,profile_id) VALUES(?,?,?,?,?)",
+                   (run_id, started, "running", "cloud" if _cloud_mode() else "local", db.active_profile_id()))
         job_q = queue.Queue()
         try:
             if places.cache_stale(): places.refresh_async()
@@ -2191,8 +2239,10 @@ class Agent:
                         # Restricted) update stale matches instead of leaving
                         # abroad jobs showing as matches. _score_and_maybe_apply
                         # itself guards against re-preparing an existing app.
-                        if not count_new and db.row("SELECT id FROM applications WHERE job_id=?", (jid,)):
-                            self._pipe_inc("duplicates_skipped")
+                        if not count_new:
+                            _sf, _sa = db.profile_scope("profile_id", "")
+                            if db.row(f"SELECT id FROM applications WHERE job_id=? AND ({_sf})", [jid] + list(_sa)):
+                                self._pipe_inc("duplicates_skipped")
                         res = self._score_and_maybe_apply(jid, profile, settings)
                         self._pipe_inc("scored")
                         app = (res or {}).get("_app") if res else None
@@ -2459,7 +2509,8 @@ class Agent:
                             db.execute("UPDATE jobs SET closing_at=CASE WHEN ?<>'' THEN ? ELSE closing_at END WHERE id=?",
                                        (_closing, _closing, jid))
                         self._pipe_inc("fetched")
-                        if not is_new and db.row("SELECT id FROM applications WHERE job_id=?", (jid,)):
+                        _sf2, _sa2 = db.profile_scope("profile_id", "")
+                        if not is_new and db.row(f"SELECT id FROM applications WHERE job_id=? AND ({_sf2})", [jid] + list(_sa2)):
                             # fetched listing already applied to (cross-site dup) — still score-check below
                             pass
                         with self._pipe_lock: self.pipeline["in_bucket"] += 1
@@ -2655,12 +2706,12 @@ class Agent:
                         _new.get("description") or "", _txt2, job.get("title") or "")}
             job = _new
         res = score_job(profile, job)
-        db.execute("""INSERT INTO matches(id,job_id,score,band,explanation,missing,recommendation,created_at,scope)
-          VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(job_id) DO UPDATE SET score=excluded.score,band=excluded.band,
+        db.execute("""INSERT INTO matches(id,job_id,score,band,explanation,missing,recommendation,created_at,scope,profile_id)
+          VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(job_id, profile_id) DO UPDATE SET score=excluded.score,band=excluded.band,
           explanation=excluded.explanation,missing=excluded.missing,recommendation=excluded.recommendation,
           created_at=excluded.created_at,scope=excluded.scope""",
           (db.new_id(), job_id, res["score"], res["band"], json.dumps(res["explanation"]),
-           json.dumps(res["missing"]), res["recommendation"], db.now_iso(), res.get("scope", "unknown")))
+           json.dumps(res["missing"]), res["recommendation"], db.now_iso(), res.get("scope", "unknown"), db.active_profile_id()))
         mode = settings.get("automation_mode") or profile.get("automation_mode") or "hybrid"
         threshold = int(settings.get("match_threshold") or profile.get("match_threshold") or 55)
         cloud = _cloud_mode()
@@ -2670,7 +2721,8 @@ class Agent:
         # user's threshold (55) are always auto-prepared.
         if mode not in ("hybrid", "auto"):
             mode = "hybrid"
-        existing = db.row("SELECT id FROM applications WHERE job_id=?", (job_id,))
+        _esf, _esa = db.profile_scope("profile_id", "")
+        existing = db.row(f"SELECT id FROM applications WHERE job_id=? AND ({_esf})", [job_id] + list(_esa))
         if existing:
             _mark_fresh_state(job_id, "applied", "application already exists")
             return res
@@ -3076,7 +3128,7 @@ def _find_sent_duplicate(recipient, title, location="", exclude_app_id="", exclu
     rec = (recipient or "").strip().lower()
     key = _position_key(title)
     if not rec or not key: return None
-    rows = db.rows("""SELECT a.id, a.job_id, a.recipient, a.status, a.submitted_at, a.subject,
+    rows = db.rows("""SELECT a.id, a.profile_id, a.job_id, a.recipient, a.status, a.submitted_at, a.subject,
                              j.title, j.company, j.location AS job_location
                       FROM applications a JOIN jobs j ON j.id=a.job_id
                       WHERE lower(trim(a.recipient))=?
@@ -3090,6 +3142,7 @@ def _find_sent_duplicate(recipient, title, location="", exclude_app_id="", exclu
     for r in rows:
         if exclude_app_id and r.get("id") == exclude_app_id: continue
         if exclude_job_id and r.get("job_id") == exclude_job_id: continue
+        if not db.row_visible(r): continue  # another workspace's sent application never suppresses this profile's
         if _position_key(r.get("title") or "") == key and _same_place(location, r.get("job_location") or ""):
             return r
     return None
@@ -3101,12 +3154,13 @@ def _find_sent_duplicate_by_company(company, title, location="", exclude_app_id=
     ck = _company_key(company)
     key = _position_key(title)
     if not ck or not key: return None
-    rows = db.rows("""SELECT a.id, a.job_id, a.status, a.submitted_at, a.method,
+    rows = db.rows("""SELECT a.id, a.profile_id, a.job_id, a.status, a.submitted_at, a.method,
                              j.title, j.company, j.location AS job_location
                       FROM applications a JOIN jobs j ON j.id=a.job_id
                       WHERE a.status='Submitted' OR COALESCE(a.submitted_at,'')<>''""")
     for r in rows:
         if exclude_app_id and r.get("id") == exclude_app_id: continue
+        if not db.row_visible(r): continue  # another workspace's sent application never suppresses this profile's
         if _company_key(r.get("company") or "") != ck:
             continue
         if _position_key(r.get("title") or "") == key and _same_place(location, r.get("job_location") or ""):
@@ -3120,13 +3174,14 @@ def _find_corrected_resend(recipient, title, location="", exclude_app_id=""):
     rec = (recipient or "").strip().lower()
     key = _position_key(title)
     if not rec or not key: return None
-    rows = db.rows("""SELECT a.id, a.job_id, a.recipient, j.title, j.company, j.location AS job_location, e.created_at
+    rows = db.rows("""SELECT a.id, a.profile_id, a.job_id, a.recipient, j.title, j.company, j.location AS job_location, e.created_at
                       FROM applications a
                       JOIN app_events e ON e.application_id=a.id AND e.event='Corrected resend sent'
                       JOIN jobs j ON j.id=a.job_id
                       WHERE lower(trim(a.recipient))=? ORDER BY e.created_at""", (rec,))
     for r in rows:
         if exclude_app_id and r.get("id") == exclude_app_id: continue
+        if not db.row_visible(r): continue  # another workspace's resend never counts here
         if _position_key(r.get("title") or "") == key and _same_place(location, r.get("job_location") or ""):
             return r
     return None
@@ -3893,8 +3948,9 @@ def _prepare_application_impl(job_id, profile, auto_approve=False):
     job = db.row("SELECT * FROM jobs WHERE id=?", (job_id,))
     if not job: return None
     if (job.get("status") or "") == "discarded": return None  # user threw this listing away — stays thrown away
-    existing = db.row("SELECT * FROM applications WHERE job_id=?", (job_id,))
-    if existing: return existing  # idempotent: no duplicate drafts/handoffs/events
+    _psf, _psa = db.profile_scope("profile_id", "")
+    existing = db.row(f"SELECT * FROM applications WHERE job_id=? AND ({_psf})", [job_id] + list(_psa))
+    if existing: return existing  # idempotent per workspace: no duplicate drafts/handoffs/events
     # Retitle aggregator-category listings from their own detail text before
     # drafting, so the draft names the evidenced role — never "Ongoing
     # Recruitment". Still generic afterwards: the checklist fails it (never
@@ -3967,7 +4023,7 @@ def _prepare_application_impl(job_id, profile, auto_approve=False):
           cover_letter,attachments,prepared_at,origin,created_at,updated_at,profile_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
           (aid, job_id, status, "email", email, gen["subject"], gen["body"],
            gen["cover_letter"], json.dumps(att_names), ts, _origin, ts, ts, db.active_profile_id()))
-        app = db.row("SELECT * FROM applications WHERE job_id=?", (job_id,))
+        app = db.row("SELECT * FROM applications WHERE id=?", (aid,))
         if not app:
             return None  # INSERT OR IGNORE lost a race — never crash the worker
         db.add_event(app["id"], "Prepared",
@@ -4004,7 +4060,7 @@ def _prepare_application_impl(job_id, profile, auto_approve=False):
       cover_letter,attachments,prepared_at,origin,created_at,updated_at,profile_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
       (aid, job_id, "Manual action required", "manual", "", gen["subject"], gen["body"],
        gen["cover_letter"], json.dumps(att_names), ts, _origin, ts, ts, db.active_profile_id()))
-    app = db.row("SELECT * FROM applications WHERE job_id=?", (job_id,))
+    app = db.row("SELECT * FROM applications WHERE id=?", (aid,))
     if not app: return None
     if db.row("SELECT id FROM handoffs WHERE job_id=? LIMIT 1", (job_id,)):
         return app  # handoff already exists (e.g. concurrent scans raced) — never duplicate it

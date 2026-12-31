@@ -17,7 +17,7 @@ explicit Settings path → Playwright's Chromium (when already installed) →
 auto-detected system Chrome/Edge/Chromium (Edge ships with Windows, Chrome
 is on most desktops). Nothing is downloaded or bundled for this.
 """
-import os, re, shutil, threading
+import os, re, shutil, threading, time
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -142,8 +142,15 @@ def _launch_kwargs(settings, bundled=None):
     return kw
 
 
+_STATUS_CACHE = {"at": 0.0, "key": None, "val": None}
+
+
 def browser_status(settings=None):
-    """Auto-configuration state for Settings display + readiness checks."""
+    """Auto-configuration state for Settings display + readiness checks (cached 60s)."""
+    _ckey = (((settings or {}).get("form_browser_path") or "").strip(), remote_headless())
+    _now = time.time()
+    if _STATUS_CACHE["val"] is not None and _STATUS_CACHE["key"] == _ckey and _now - _STATUS_CACHE["at"] < 60:
+        return dict(_STATUS_CACHE["val"])
     bundled = _playwright_browser_present()
     system = detect_system_browser() or ""
     override = ((settings or {}).get("form_browser_path") or "").strip()
@@ -159,9 +166,11 @@ def browser_status(settings=None):
     remote = remote_headless()
     if remote:
         effective = "desktop-only — unavailable on this server (complete handoffs manually)"
-    return {"playwright": pw, "bundled": bundled, "system_browser": system,
+    _val = {"playwright": pw, "bundled": bundled, "system_browser": system,
             "override": override, "effective": effective, "remote_headless": remote,
             "ready": (not remote) and pw and (bool(override) or bundled or bool(system))}
+    _STATUS_CACHE.update(at=_now, key=_ckey, val=_val)
+    return dict(_val)
 
 
 def detect_blockers(text):

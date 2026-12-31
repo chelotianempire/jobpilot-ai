@@ -310,6 +310,7 @@ try:
         _gh_state["runs"] = [{"run_number": 7, "status": "in_progress", "conclusion": None, "html_url": "x"}]
         _wf = cloudsync.workflow_run_state()
         assert _wf["running"] and _wf["active"] and "run #7" in _wf.get("reason", ""), _wf
+        cloudsync._wf_state_cache.update(at=0.0, state=None)
         assert "run #7" in cloudsync.local_scan_block_reason()
         # scan_once refuses while cloud is active (fresh read, not stale cache)
         _before = db.row("SELECT COUNT(*) c FROM agent_runs")["c"]
@@ -323,6 +324,7 @@ try:
 
         # starting the local agent refuses while a cloud run is queued/running
         _gh_state["runs"] = [{"run_number": 8, "status": "queued", "conclusion": None, "html_url": "x"}]
+        cloudsync._wf_state_cache.update(at=0.0, state=None)
         try:
             _AG.set_enabled(True); raise AssertionError("must refuse while a cloud run is queued")
         except RuntimeError as e:
@@ -331,6 +333,7 @@ try:
         # ...but pauses an idle active schedule, verifies it off, then starts
         _gh_state["runs"] = []
         _gh_state["schedule"] = "active"
+        cloudsync._wf_state_cache.update(at=0.0, state=None)
         _AG.scan_async = lambda why="manual": None
         try:
             _AG.set_enabled(True)
@@ -350,6 +353,7 @@ try:
             assert "local scan is currently running" in str(e), e
         finally:
             _AG.scanning = False
+        cloudsync._wf_state_cache.update(at=0.0, state=None)
         _AG.scan_async = lambda why="manual": None
         try:
             _AG.set_enabled(True)  # schedule is disabled, no runs -> allowed
@@ -372,6 +376,7 @@ try:
         db.switch_profile(_other["id"])
         _gh_state["schedule"] = "active"
         _gh_state["runs"] = [{"run_number": 9, "status": "queued", "conclusion": None, "html_url": "x"}]
+        cloudsync._wf_state_cache.update(at=0.0, state=None)
         assert cloudsync.local_scan_block_reason() == "", "other profile must not be blocked by main's cloud run"
         _AG.scan_async = lambda why="manual": None
         try:
@@ -390,6 +395,7 @@ try:
             _AG.scan_async = _AG_scan_async_orig
             _AG.set_enabled(False)
         db.switch_profile("main")
+        cloudsync._wf_state_cache.update(at=0.0, state=None)
         assert cloudsync.local_scan_block_reason(), "main is still excluded while its cloud run is queued"
         db.delete_profile(_other["id"])
         _gh_state["runs"] = []; _gh_state["schedule"] = "disabled"

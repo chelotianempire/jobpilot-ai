@@ -216,6 +216,22 @@ def _run_summary(r):
             "created_at": r.get("created_at") or "", "html_url": r.get("html_url") or ""}
 
 
+_wf_state_cache = {"at": 0.0, "state": None}
+
+
+def workflow_state_cached(timeout=15, ttl=20):
+    """workflow_run_state memoized for 20s: start/pause/save-rescore pre-checks
+    and the runtime cloud-sync tick reuse it instead of fresh GitHub reads
+    (seconds each when GitHub/gh is slow) on every action. Direct
+    workflow_run_state() calls stay fresh for verify-after-pause paths."""
+    now = time.time()
+    if _wf_state_cache["state"] is not None and now - _wf_state_cache["at"] < ttl:
+        return dict(_wf_state_cache["state"])
+    st = workflow_run_state(timeout=timeout)
+    _wf_state_cache.update(at=now, state=st)
+    return dict(st)
+
+
 def workflow_run_state(timeout=15):
     """Fresh GitHub view of the cloud executor. Never raises.
 
@@ -274,7 +290,7 @@ def local_scan_block_reason(timeout=12):
             return ""  # another profile's local run is unrelated to main's cloud schedule
     except Exception:
         pass
-    st = workflow_run_state(timeout=timeout)
+    st = workflow_state_cached(timeout=timeout)
     return st.get("reason") or "" if st.get("reachable") and st.get("active") else ""
 
 
@@ -332,7 +348,11 @@ def prepare_local_agent_start(timeout=20):
             return {"ok": True, "guarded": False, "paused_cloud": False}
     except Exception:
         pass
+    # Fresh read here (agent start is a one-off user action, not a poll): a
+    # run queued seconds ago must block the start, not hide behind the 20s
+    # poll cache. The fresh result also reseeds that cache.
     st = workflow_run_state(timeout=timeout)
+    _wf_state_cache.update(at=time.time(), state=dict(st))
     if st.get("running"):
         raise RuntimeError(st.get("reason") or
                            "A cloud workflow run is queued/running on GitHub - local agent not started.")

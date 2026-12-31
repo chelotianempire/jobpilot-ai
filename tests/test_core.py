@@ -1149,6 +1149,27 @@ try:
 finally:
     _upd.urllib.request.urlopen = _orig_upopen
     _upd.time, _upd._DOWNLOAD_MAX_ATTEMPTS = _dl_orig_time, _dl_orig_attempts
+# cleanup_old_installers: only the current version's installer is kept in
+# data/updates — superseded Setup.exe/.download files are deleted, a newer
+# in-flight (resumable) download and unrelated/unrecognised files are kept.
+_cur = _upd.current_version()
+_cl_dir = db.DATA_DIR / "updates"
+_cl_dir.mkdir(parents=True, exist_ok=True)
+for _cl_name in ("JobPilotAI-v0.0.1-Setup.exe", "JobPilotAI-v0.0.1-Setup.exe.download",
+                 f"JobPilotAI-v{_cur}-Setup.exe", f"JobPilotAI-v{_cur}-Setup.exe.download",
+                 "JobPilotAI-v9.9.9-Setup.exe.download", "keep.txt", "JobPilotAI-Setup.exe"):
+    (_cl_dir / _cl_name).write_bytes(b"x")
+_deleted = _upd.cleanup_old_installers(_cur)
+assert set(_deleted) == {"JobPilotAI-v0.0.1-Setup.exe", "JobPilotAI-v0.0.1-Setup.exe.download"}, _deleted
+assert (_cl_dir / f"JobPilotAI-v{_cur}-Setup.exe").exists()  # current version kept
+assert (_cl_dir / "JobPilotAI-v9.9.9-Setup.exe.download").exists()  # newer in-flight download kept for resume
+assert (_cl_dir / "keep.txt").exists() and (_cl_dir / "JobPilotAI-Setup.exe").exists()
+(_cl_dir / "JobPilotAI-v0.0.2-Setup.exe").write_bytes(b"x")
+assert _upd.cleanup_old_installers() == ["JobPilotAI-v0.0.2-Setup.exe"]  # default keep = running version
+(_cl_dir / "JobPilotAI-v0.0.3-Setup.exe").write_bytes(b"x")
+db.set_settings({"app_version_seen": _cur})
+assert _upd.note_version_change() is None  # startup hook purges too
+assert not (_cl_dir / "JobPilotAI-v0.0.3-Setup.exe").exists()
 _orig_git, _orig_srcroot = _upd._git, _upd.source_checkout_root
 _git_script = {"dirty": "", "head": "a" * 40, "remote": "b" * 40, "ver": "9.9.9"}
 _git_log = []
@@ -3213,6 +3234,25 @@ assert _disc.job_matches_search(_p_disc_intl_nocity, _nairobi_job) is False
 assert _disc.job_matches_search({"apply_scope": "restricted", "locations_pref": "Nairobi"}, _london_job) is True
 assert _disc.job_matches_search({"apply_scope": "all"}, _london_job) is True
 assert _disc.job_matches_search(_p_disc_local, None) is False
+# Beginner mode classification: clear internship/entry-level signals pass;
+# senior-titled or 4+yr postings and signal-free postings do not.
+assert _disc.classify_experience({"title": "Accountant Intern", "description": ""}) == "beginner"
+assert _disc.classify_experience({"title": "Graduate Trainee - Finance", "description": ""}) == "beginner"
+assert _disc.classify_experience({"title": "Junior Accountant", "description": "Great first role."}) == "beginner"
+assert _disc.classify_experience({"title": "Assistant Accountant", "description": ""}) == "beginner"
+assert _disc.classify_experience({"title": "Accountant", "description": "Entry-level role, 0-1 years of experience."}) == "beginner"
+assert _disc.classify_experience({"title": "Accountant", "description": "No prior experience required; training provided."}) == "beginner"
+assert _disc.classify_experience({"title": "Senior Accountant", "description": "Join our junior team."}) == "experienced"
+assert _disc.classify_experience({"title": "Finance Manager", "description": ""}) == "experienced"
+assert _disc.classify_experience({"title": "Accountant", "description": "Requires 5+ years of experience."}) == "experienced"
+assert _disc.classify_experience({"title": "Accountant", "description": "3-5 years of experience required."}) == "experienced"
+assert _disc.classify_experience({"title": "Accountant", "description": "Accounting role with Excel."}) == "unknown"
+assert _disc.is_beginner_job({"title": "Banking Intern", "description": ""}) is True
+assert _disc.is_beginner_job({"title": "Accountant", "description": "Accounting role."}) is False
+assert _disc.classify_experience(None) == "unknown"
+db.set_settings({"beginner_mode": "true"})
+assert db.get_settings()["beginner_mode"] == "true"
+db.set_settings({"beginner_mode": "false"})
 
 db.update_profile({"apply_scope": "local", "home_country": "Kenya", "restrict_city": "Kericho",
                    "restrict_country": "Kenya", "locations_pref": "Nairobi, Kenya"})
@@ -3342,6 +3382,39 @@ finally:
 assert _city_scan.get("ok") is True and (_city_scan.get("pipeline") or {}).get("search_skipped") == 1, _city_scan
 assert db.row("SELECT id FROM jobs WHERE url=?", ("https://probe.example/city-filter-kericho",)) is not None
 assert db.row("SELECT id FROM jobs WHERE url=?", ("https://probe.example/city-filter-nairobi",)) is None
+
+# Beginner mode: with the setting on, producers keep only clear
+# internship/entry-level listings (senior/ambiguous ones never reach scoring).
+_beginner_scan_jobs = [
+    {"title": "Accountant Intern", "company": "BeginnerInternCo",
+     "url": "https://probe.example/beginner-intern",
+     "description": "Internship for accounting students, Excel and QuickBooks.",
+     "requirements": "", "location": "Nairobi, Kenya", "arrangement": "On-site",
+     "salary": "$500", "apply_email": "", "source": "ProbeBeginner", "published_at": _today_iso},
+    {"title": "Senior Accountant", "company": "BeginnerSeniorCo",
+     "url": "https://probe.example/beginner-senior",
+     "description": "Senior accountant with 6+ years of experience to lead the team.",
+     "requirements": "", "location": "Nairobi, Kenya", "arrangement": "On-site",
+     "salary": "$6,000", "apply_email": "", "source": "ProbeBeginner", "published_at": _today_iso},
+    {"title": "Accountant", "company": "BeginnerAmbiguousCo",
+     "url": "https://probe.example/beginner-ambiguous",
+     "description": "Accountant role with Excel and QuickBooks.",
+     "requirements": "", "location": "Nairobi, Kenya", "arrangement": "On-site",
+     "salary": "$6,000", "apply_email": "", "source": "ProbeBeginner", "published_at": _today_iso},
+]
+_agent_mod.discovery.FETCHERS["myjobmag"] = lambda: list(_beginner_scan_jobs)
+db.set_settings({"sources": "myjobmag", "automation_mode": "approval", "match_threshold": "90", "beginner_mode": "true"})
+db.update_profile({"apply_scope": "all", "home_country": "Kenya", "restrict_city": "", "restrict_country": "", "locations_pref": "Nairobi, Kenya"})
+try:
+    _beginner_scan = _agent_mod.AGENT.scan_once("test-beginner-mode")
+finally:
+    _agent_mod.discovery.FETCHERS["myjobmag"] = _orig_mj_scan
+    db.set_settings({"beginner_mode": "false"})
+assert _beginner_scan.get("ok") is True and (_beginner_scan.get("pipeline") or {}).get("beginner_skipped") == 2, _beginner_scan
+assert db.row("SELECT id FROM jobs WHERE url=?", ("https://probe.example/beginner-intern",)) is not None
+assert db.row("SELECT id FROM jobs WHERE url=?", ("https://probe.example/beginner-senior",)) is None
+assert db.row("SELECT id FROM jobs WHERE url=?", ("https://probe.example/beginner-ambiguous",)) is None
+assert "2 non-beginner skipped (Beginner mode)" in (_beginner_scan.get("detail") or ""), _beginner_scan
 
 db.set_settings({"sources": "remotive,myjobmag", "automation_mode": "approval"})
 db.update_profile({"apply_scope": "international", "restrict_city": "London", "restrict_country": "",

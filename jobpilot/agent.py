@@ -983,7 +983,7 @@ class Agent:
                 "applications_created": 0, "auto_approved": 0, "sent": 0, "send_failed": 0,
                 "handoffs": 0, "duplicates_skipped": 0, "in_bucket": 0, "sending_now": 0,
                 "cloud_skipped_no_email": 0, "cloud_skipped_below": 0, "cloud_skipped_expired": 0,
-                "cloud_skipped_requirements": 0, "cloud_skipped_internship": 0, "local_gate_skipped": 0, "stale_skipped": 0, "search_skipped": 0,
+                "cloud_skipped_requirements": 0, "cloud_skipped_internship": 0, "local_gate_skipped": 0, "stale_skipped": 0, "search_skipped": 0, "beginner_skipped": 0,
                 "fresh_24h": 0, "fresh_7d": 0, "fresh_30d": 0, "fresh_undated": 0,
                 "career_page_failures": 0,
                  "fresh_skipped_seen": 0, "fresh_skipped_no_email": 0, "fresh_skipped_applied": 0,
@@ -2158,6 +2158,7 @@ class Agent:
             # and the city selector narrows local/international batches below.
             _skip_note = ""
             _scope_mode = (profile.get("apply_scope") or "all").strip().lower()
+            _beginner_on = str(settings.get("beginner_mode") or "").strip().lower() in ("true", "1", "yes", "on")
             _GLOBAL = {"remotive", "remoteok", "arbeitnow", "jobicy", "himalayas", "wwr"}
             if _scope_mode in ("restricted", "local"):
                 _kept = [s for s in names if s.strip().lower() not in _GLOBAL]
@@ -2241,6 +2242,8 @@ class Agent:
                             self._pipe_inc("stale_skipped")
                         elif not discovery.job_matches_search(profile, j, source=_key):
                             self._pipe_inc("search_skipped")
+                        elif _beginner_on and not discovery.is_beginner_job(j):
+                            self._pipe_inc("beginner_skipped")
                         else:
                             _fresh.append(j)
                             # Recency buckets (24h / 7d / 30d) for reporting;
@@ -2559,6 +2562,7 @@ class Agent:
                       + (f"; errors: {'; '.join(snap['errors'][:3])}" if snap["errors"] else "") + _skip_note
                       + (f"; {snap.get('stale_skipped', 0)} stale skipped" if snap.get("stale_skipped") else "")
                       + (f"; {snap.get('search_skipped', 0)} off-mode/city skipped" if snap.get("search_skipped") else "")
+                       + (f"; {snap.get('beginner_skipped', 0)} non-beginner skipped (Beginner mode)" if snap.get("beginner_skipped") else "")
                        + (f"; fresh-state skipped: {snap.get('fresh_skipped_seen',0)} seen, "
                           f"{snap.get('fresh_skipped_no_email',0)} no-email, "
                           f"{snap.get('fresh_skipped_applied',0)} applied/drafted, "

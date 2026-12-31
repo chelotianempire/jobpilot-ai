@@ -500,6 +500,9 @@ def execute(sql, args=()):
 DEFAULT_SETTINGS = {
     "agent_enabled": "false", "agent_interval": "300", "automation_mode": "hybrid",
     "match_threshold": "55",
+    # Beginner mode (Settings -> Automation): keep only clear internship /
+    # entry-level / junior / graduate roles in scans (see discovery.classify_experience).
+    "beginner_mode": "false",
     # Seeded percentage defaults (fresh installs start sane, no blank zeros):
     # strict-gate skills coverage an unattended/local auto-send must meet.
     # Score bands themselves live in matching.band_for (Strong 85 / Good 70

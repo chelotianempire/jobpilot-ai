@@ -1,5 +1,28 @@
 # Changelog
 
+## v1.1.51 - Automatic installer cleanup + Beginner mode (internship/entry-level search)
+
+### Fixed
+- **Only the current version's installer is kept.** Every downloaded
+  Setup.exe and partial `.download` in `data\updates\` accumulated forever
+  (five versions, ~700 MB, on the dev PC — the same on every client).
+  `cleanup_old_installers()` now runs at startup and on every background
+  auto-check pass, deleting superseded versions while keeping the running
+  version's installer and any newer in-flight (resumable) download;
+  locked files are skipped and retried next pass. Covered by new
+  `test_core` cases (explicit/default keep, newer-download preservation,
+  startup hook).
+- **Beginner mode for students and new graduates:** a new Settings →
+  Automation switch ("Beginner mode — internships & entry-level jobs only").
+  When on, scans (local and cloud — the setting syncs in the cloud DB
+  snapshot) keep only clear internship/entry-level/junior/graduate-trainee/
+  assistant postings or 0–2 years' requirements, via
+  `discovery.classify_experience`; senior-titled, 4+ years, and signal-free
+  ambiguous postings are skipped before scoring and counted in the scan
+  detail ("N non-beginner skipped"). The Discovery Agent status shows the
+  mode while it is on. Covered by new `test_core` classification cases and
+  a full pipeline scan test.
+
 ## v1.1.50 - Installer downloads resume after network drops instead of restarting
 
 ### Fixed

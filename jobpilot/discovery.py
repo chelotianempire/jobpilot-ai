@@ -976,6 +976,44 @@ def job_matches_search(profile, job, source=""):
     return True
 
 
+def classify_experience(job):
+    """Coarse seniority classification for Beginner mode: 'beginner'
+    (internship/entry-level/junior/graduate/trainee/assistant roles or 0-2yr
+    requirements), 'experienced' (senior-titled or 4+yr requirements), or
+    'unknown' (no clear signal). Title signals outweigh description mentions."""
+    if not isinstance(job, dict):
+        return "unknown"
+    title = (job.get("title") or "").lower()
+    desc = " ".join([(job.get("description") or "").lower(),
+                     (job.get("requirements") or "").lower(),
+                     (job.get("category") or "").lower()])
+    # Internship/apprenticeship titles are beginner by definition.
+    if re.search(r"\b(intern|internship|internships|apprentice|apprenticeship|attachee|industrial attachment)\b", title):
+        return "beginner"
+    if re.search(r"\b(senior|sr\.?|lead|principal|chief|director|executive|manager|supervisor|architect)\b", title) \
+            or re.search(r"\bhead of\b", title) or re.search(r"\b(vp|vice president)\b", title):
+        return "experienced"
+    ranges = [(int(a), int(b)) for a, b in
+              re.findall(r"(\d+)\s*(?:-|–|—|to)\s*(\d+)\s*years?", desc)]
+    if any(lo >= 4 for lo, _hi in ranges) \
+            or any(int(n) >= 4 for n in re.findall(r"(\d+)\s*(?:\+\s*years?|years?\s+(?:of\s+)?experience)", desc)):
+        return "experienced"
+    if re.search(r"\b(entry[-\s]level|junior|graduate|trainee|student|early career|new grad)\b", title) \
+            or re.search(r"\b(assistant|associate)\b", title):
+        return "beginner"
+    if any(hi <= 2 for _lo, hi in ranges) \
+            or re.search(r"entry[-\s]level|fresh graduate|recent graduate|new grad|"
+                         r"no (?:prior |previous )?experience (?:required|necessary|needed)|"
+                         r"out of college|early[- ]career|trainee(ship)?|apprenticeship", desc):
+        return "beginner"
+    return "unknown"
+
+
+def is_beginner_job(job):
+    """Beginner-mode keep test: only clear internship/entry-level signals pass."""
+    return classify_experience(job) == "beginner"
+
+
 def local_search_paths(profile=None):
     """Location-specific listing paths for local boards from the selected
     city (MyJobMag serves public /jobs-location/<town> pages)."""

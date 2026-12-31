@@ -1335,6 +1335,7 @@ async function loadSettings(){
   const nc = document.querySelector('[name="notifications"]'); if(nc) nc.checked = s.notifications !== "false";
   const acs = document.querySelector('[name="auto_cloud_sync"]'); if(acs) acs.checked = s.auto_cloud_sync !== "false";
   const fas = document.querySelector('[name="form_autosubmit_enabled"]'); if(fas) fas.checked = s.form_autosubmit_enabled === "true";
+  const bm = document.querySelector('[name="beginner_mode"]'); if(bm) bm.checked = s.beginner_mode === "true";
   const cs = $("#cloudStatus");
   if(cs){ const d = state.dash||{}; if(d.cloud_ready){ cs.className="pill green"; cs.textContent="Cloud-ready (Docker)"; }
     else { cs.className="pill grey"; cs.textContent="Local only — Dockerfile included"; } }
@@ -1544,6 +1545,7 @@ async function saveSettingsForm(form){
   const nc = form.querySelector('[name="notifications"]'); if(nc) body.notifications = nc.checked ? "true" : "false";
   const acs = form.querySelector('[name="auto_cloud_sync"]'); if(acs) body.auto_cloud_sync = acs.checked ? "true" : "false";
   const fas = form.querySelector('[name="form_autosubmit_enabled"]'); if(fas) body.form_autosubmit_enabled = fas.checked ? "true" : "false";
+  const bm = form.querySelector('[name="beginner_mode"]'); if(bm) body.beginner_mode = bm.checked ? "true" : "false";
   const btn = form.querySelector('button[type="submit"]');
   const old = btn ? btn.innerHTML : "";
   if(btn){ btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Saving…'; }

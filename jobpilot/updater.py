@@ -502,6 +502,46 @@ def download_installer(url, version):
     raise last_exc or RuntimeError(f"download of v{version} failed")
 
 
+def cleanup_old_installers(keep_version=None):
+    """Delete superseded installer files from data/updates/ so only the
+    current version's installer is kept. Versions newer than the running app
+    are also kept (an in-flight, resumable upgrade download), as are
+    unrecognised filenames. Runs at startup (note_version_change) and on
+    every background auto-check pass. Returns the deleted filenames; never
+    raises — locked files (e.g. an installer running from one) are skipped
+    and retried on the next pass."""
+    try:
+        if not installer_supported():
+            return []
+        from . import db
+        keep = parse_version(keep_version or current_version())
+        if keep == (0, 0, 0):
+            return []
+        upd_dir = db.DATA_DIR / "updates"
+        if not upd_dir.is_dir():
+            return []
+        deleted = []
+        for p in sorted(upd_dir.glob("JobPilotAI-*-Setup.exe*")):
+            ver = parse_version(_version_from_name(p.name))
+            if ver == (0, 0, 0) or ver >= keep:
+                continue
+            try:
+                p.unlink()
+                deleted.append(p.name)
+            except OSError:
+                pass
+        if deleted:
+            try:
+                db.log_activity("update", "Cleaned up old installers",
+                                f"Removed {len(deleted)} superseded installer file(s) from updates, "
+                                f"keeping v{_ver_str(keep)} and newer: {', '.join(deleted)[:300]}")
+            except Exception:
+                pass
+        return deleted
+    except Exception:
+        return []
+
+
 def launch_installer(installer_path, silent=False):
     """Launch the Inno installer detached. The app shuts itself down right
     after (see API/auto-install) so files are unlocked; the installer's
@@ -599,6 +639,7 @@ def auto_check_once(settings=None, shutdown_fn=None):
     settings = settings if settings is not None else db.get_settings()
     if not installer_supported():
         return None  # servers update by redeploy — never download/launch installers
+    cleanup_old_installers()  # keep only the current version's installer in data/updates
     res = check(settings)
     if not res.get("update_available"):
         return res
@@ -726,6 +767,7 @@ def note_version_change():
     cur = current_version()
     seen = ((db.get_settings().get("app_version_seen") or "").strip())
     db.set_settings({"app_version_seen": cur})
+    cleanup_old_installers(cur)  # startup purge of superseded installer downloads
     if not seen:
         # No tracking row yet: either a fresh install (empty DB -> silent) or
         # a manual upgrade from a pre-updater version (existing data -> tell

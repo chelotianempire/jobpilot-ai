@@ -1,4 +1,4 @@
-JobPilot AI v1.1.50 - quick start
+JobPilot AI v1.1.51 - quick start
 ================================
 
 1. Double-click JobPilotAI.exe
@@ -20,6 +20,11 @@ JobPilot AI v1.1.50 - quick start
    and scoring real jobs immediately, and keeps working when you close
    the browser. Use the Start/Pause button (top bar) and the pulse icon
    (status + what's running now) anytime.
+
+v1.1.51 adds automatic cleanup: superseded installer downloads are deleted
+after each upgrade, so only the current version's installer is ever kept.
+Beginner mode (Settings -> Automation) limits the search to internships and
+entry-level jobs only — handy for students and new graduates.
 
 v1.1.50 fixes automatic upgrades stalling or restarting from zero when the
 network changes mid-download: the installer download now resumes from where

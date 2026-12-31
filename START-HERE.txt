@@ -1,4 +1,4 @@
-JobPilot AI v1.1.48 - quick start
+JobPilot AI v1.1.49 - quick start
 ================================
 
 1. Double-click JobPilotAI.exe
@@ -20,6 +20,11 @@ JobPilot AI v1.1.48 - quick start
    and scoring real jobs immediately, and keeps working when you close
    the browser. Use the Start/Pause button (top bar) and the pulse icon
    (status + what's running now) anytime.
+
+v1.1.49 fixes automatic upgrades going blind when GitHub's API rate limit
+(60 requests/hour per IP) is exhausted: update checks now fall back to the
+GitHub releases web page, which has no API quota, to find the newest
+release and its Setup.exe installer.
 
 v1.1.47 fixes the upgrade relaunch error ("Failed to load Python DLL ...
 _MEI...\python313.dll"): the detached upgrade runner now strips PyInstaller's

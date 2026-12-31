@@ -969,6 +969,59 @@ try:
     assert _res2["latest"] == "8.8.8" and _res2["installer_url"].endswith("s.exe") and _res2["update_available"], _res2
 finally:
     _upd.urllib.request.urlopen = _orig_upopen
+# GitHub API rate-limit (403): check() must fall back to the releases web page
+# (no API quota) instead of going blind to new releases.
+class _FakeWebHTTP:
+    def __init__(self, body=b'<a href="/x/y/releases/download/v9.0.0/JobPilotAI-v9.0.0-Setup.exe">get</a>',
+                 url="https://github.com/x/y/releases/tag/v9.0.0"):
+        self._body, self._url = body, url
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def geturl(self): return self._url
+    def read(self): return self._body
+def _rate_limited_opener(req, timeout=0):
+    if "api.github.com" in (getattr(req, "full_url", "") or ""):
+        raise _upd.urllib.error.HTTPError(req.full_url, 403, "rate limit exceeded", {}, None)
+    return _FakeWebHTTP()
+_upd.urllib.request.urlopen = _rate_limited_opener
+try:
+    _res3 = _upd.check({"update_local_installer": "", "update_manifest_url": "https://api.github.com/repos/x/y/releases/latest"})
+    assert _res3["update_available"] and _res3["latest"] == "9.0.0" and _res3["installer_url"].endswith("JobPilotAI-v9.0.0-Setup.exe"), _res3
+finally:
+    _upd.urllib.request.urlopen = _orig_upopen
+# Real GitHub shape: the main release page has NO asset links (lazy-loaded via
+# the expanded_assets fragment) — the fallback must fetch that fragment.
+def _web_no_exe_opener(req, timeout=0):
+    _u = getattr(req, "full_url", "") or ""
+    if "api.github.com" in _u:
+        raise _upd.urllib.error.HTTPError(_u, 403, "rate limit exceeded", {}, None)
+    if "expanded_assets" in _u:
+        return _FakeWebHTTP(b'<a href="/x/y/releases/download/v9.1.0/Special-Setup.exe">get</a>', _u)
+    return _FakeWebHTTP(b'<include-fragment src="https://github.com/x/y/releases/expanded_assets/v9.1.0"></include-fragment>',
+                        "https://github.com/x/y/releases/tag/v9.1.0")
+_upd.urllib.request.urlopen = _web_no_exe_opener
+try:
+    _res3b = _upd.check({"update_local_installer": "", "update_manifest_url": "https://api.github.com/repos/x/y/releases/latest"})
+    assert _res3b["update_available"] and _res3b["latest"] == "9.1.0" \
+        and _res3b["installer_url"] == "https://github.com/x/y/releases/download/v9.1.0/Special-Setup.exe", _res3b
+finally:
+    _upd.urllib.request.urlopen = _orig_upopen
+# Neither page nor fragment names an asset: derive the deterministic
+# release.yml asset name from the tag.
+def _web_bare_opener(req, timeout=0):
+    _u = getattr(req, "full_url", "") or ""
+    if "api.github.com" in _u:
+        raise _upd.urllib.error.HTTPError(_u, 403, "rate limit exceeded", {}, None)
+    if "expanded_assets" in _u:
+        return _FakeWebHTTP(b"no assets here", _u)
+    return _FakeWebHTTP(b"<html>no links</html>", "https://github.com/x/y/releases/tag/v9.2.0")
+_upd.urllib.request.urlopen = _web_bare_opener
+try:
+    _res3c = _upd.check({"update_local_installer": "", "update_manifest_url": "https://api.github.com/repos/x/y/releases/latest"})
+    assert _res3c["update_available"] and _res3c["latest"] == "9.2.0" \
+        and _res3c["installer_url"].endswith("JobPilotAI-v9.2.0-Setup.exe"), _res3c
+finally:
+    _upd.urllib.request.urlopen = _orig_upopen
 _before = len(db.rows("SELECT id FROM activity WHERE kind='update'"))
 db.set_settings({"app_version_seen": "1.0.0"})
 _info = _upd.note_version_change()

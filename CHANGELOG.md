@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.1.49 - Automatic upgrades survive GitHub API rate limits
+
+### Fixed
+- **Update checks no longer go blind when `api.github.com` is rate-limited.**
+  Clients poll the releases API every 5 minutes, and the anonymous quota is
+  only 60 requests/hour per IP — several clients behind one IP (or one busy
+  client) exhaust it, get HTTP 403, and then see no new releases at all
+  until the quota resets, stalling the whole forced-upgrade chain. When the
+  API check fails, `check()` now falls back to the GitHub releases web page
+  (`github.com/<repo>/releases/latest`, no API quota): the latest tag comes
+  from the redirect, and the Setup.exe link from the page's lazy-loaded
+  `expanded_assets` fragment (the deterministic
+  `JobPilotAI-v<version>-Setup.exe` name is the last resort). A configured
+  GitHub token still avoids the quota on the API path; the web fallback
+  covers everyone else. Covered by new `test_core` cases for all three
+  shapes (asset in page, asset only in the fragment, neither).
+
 ## v1.1.48 - Verification release for the forced-upgrade chain
 
 Release published to verify that a v1.1.47+ client automatically detects a

@@ -7,8 +7,10 @@ Sources (checked in order):
      ``release\\`` folder (source runs).
   2. Online, by default — the project's GitHub ``releases/latest`` API
      (``DEFAULT_MANIFEST_URL``; a custom manifest URL from Settings
-     overrides it, a blank one falls back to the default). Also accepts a
-     simple JSON document
+     overrides it, a blank one falls back to the default). If the API is
+     unreachable (e.g. its 60 req/hour anonymous quota is exhausted), the
+     GitHub releases web page is used as a quota-free fallback. Also
+     accepts a simple JSON document
      ``{"version": "1.2.0", "installer_url": "https://…/Setup.exe", "notes": "…"}``.
 
 FORCED updates: when a newer release exists, desktop clients automatically
@@ -124,6 +126,75 @@ def _best_local(settings):
         if best_key is None or key > best_key:
             best, best_key = p, key
     return best, (_version_from_name(best.name) if best else "")
+
+
+def _github_web_feed(url):
+    """Rate-limit-free fallback to the GitHub releases web page.
+
+    api.github.com allows only 60 anonymous requests/hour per IP, so several
+    clients polling every few minutes can hit HTTP 403 and stop seeing new
+    releases entirely. github.com/<owner>/<repo>/releases/latest 302-redirects
+    to the latest tag with no API quota; we read the tag from the redirect
+    and the Setup.exe asset link from the page (GitHub lazy-loads assets via
+    the tag's expanded_assets fragment, which we fetch when the main page
+    has no download links; the deterministic release.yml asset name is the
+    last resort)."""
+    m = re.search(r"api\.github\.com/repos/([^/]+)/([^/]+)/releases/latest", url or "") \
+        or re.search(r"github\.com/([^/]+)/([^/]+)/releases/latest", url or "")
+    if not m:
+        return None
+    owner, repo = m.groups()
+    req = urllib.request.Request(
+        f"https://github.com/{owner}/{repo}/releases/latest",
+        headers={"User-Agent": "JobPilotAI"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        final = getattr(r, "geturl", lambda: url)() or url
+        html = r.read().decode("utf-8", "ignore")
+
+    def _pick_asset(page):
+        found = ""
+        for href in re.findall(r'href="([^"]*?/releases/download/[^"]+?\.exe)"', page, re.I):
+            if href.lower().endswith("setup.exe"):
+                return href
+            found = found or href
+        return found
+
+    _parsed = parse_version(final.rstrip("/").rsplit("/", 1)[-1])
+    tag = _ver_str(_parsed) if _parsed != (0, 0, 0) else ""
+    asset = _pick_asset(html)
+    if not asset and tag:
+        # GitHub lazy-loads release assets: the main page HTML carries no
+        # download links, they live in the tag's expanded_assets fragment.
+        try:
+            frag = re.search(r'src="([^"]*expanded_assets/[^"]+)"', html)
+            frag_url = frag.group(1) if frag else \
+                f"https://github.com/{owner}/{repo}/releases/expanded_assets/v{tag}"
+            if frag_url.startswith("/"):
+                frag_url = "https://github.com" + frag_url
+            freq = urllib.request.Request(frag_url, headers={"User-Agent": "JobPilotAI"})
+            with urllib.request.urlopen(freq, timeout=20) as fr:
+                asset = _pick_asset(fr.read().decode("utf-8", "ignore"))
+        except Exception:
+            pass
+    if asset and asset.startswith("/"):
+        asset = "https://github.com" + asset
+    if not asset and tag:
+        # Last resort: the deterministic release.yml/Inno asset name.
+        asset = (f"https://github.com/{owner}/{repo}/releases/download/"
+                 f"v{tag}/JobPilotAI-v{tag}-Setup.exe")
+    if not tag or not asset:
+        return None
+    return {"version": tag, "installer_url": asset, "notes": ""}
+
+
+def _apply_online_manifest(res, man, cur):
+    if man and man.get("version") and (not res["latest"] or is_newer(man["version"], res["latest"])):
+        res["latest"] = man["version"]
+        res["installer_url"] = man.get("installer_url") or ""
+        res["notes"] = man.get("notes") or ""
+        res["update_available"] = is_newer(man["version"], cur)
+        if res["update_available"]:
+            res["update_source"] = "online"
 
 
 def _fetch_manifest(url, token=""):
@@ -279,18 +350,27 @@ def check(settings=None):
     except Exception:
         pass
     url = res["manifest_url"]
+    _online_failed = False
     try:
         _tok = ((settings or {}).get("github_token") or "") if "api.github.com" in url else ""
         man = _fetch_manifest(url, token=_tok)
-        if man["version"] and (not res["latest"] or is_newer(man["version"], res["latest"])):
-            res["latest"] = man["version"]
-            res["installer_url"] = man["installer_url"]
-            res["notes"] = man["notes"]
-            res["update_available"] = is_newer(man["version"], cur)
-            if res["update_available"]:
-                res["update_source"] = "online"
+        _apply_online_manifest(res, man, cur)
+        if not man or not man.get("version"):
+            _online_failed = True
     except Exception as e:
+        _online_failed = True
         res["error"] = f"online update check failed: {type(e).__name__}: {e}"[:300]
+    if _online_failed and "github.com" in url:
+        # api.github.com anonymous quota (60/hour/IP) -> HTTP 403 would
+        # otherwise blind every client on that IP to new releases forever.
+        # The releases web page has no such quota; use it as the fallback.
+        try:
+            man = _github_web_feed(url)
+            if man and man.get("version"):
+                _apply_online_manifest(res, man, cur)
+                res["error"] = ""
+        except Exception:
+            pass
     # Source-checkout self-update: detect a newer commit/version on origin/main
     # so the recommended python launcher gets real self-updates (not a
     # repeated installer prompt).

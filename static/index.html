@@ -287,7 +287,7 @@
           <div style="display:flex;gap:8px;flex-wrap:wrap">
             <button class="btn sm" id="cloudScanBtn" type="button">Run scan now (this PC)</button>
             <button class="btn sm" id="cloudReportBtn" type="button">Send report now</button>
-            <button class="btn ghost sm" id="cloudPauseBtn" type="button">Pause agent (this PC)</button>
+            <span class="pill grey" id="cloudLocalState" title="The one local agent start/pause control is in the top bar (Start agent / Pause agent). Starting the local agent pauses the GitHub cloud schedule; resuming the cloud schedule pauses the local agent — they never run together.">Local agent: …</span>
             <button class="btn ghost sm" id="cloudOnlineBtn" type="button">Check internet</button>
           </div>
           <div id="cloudCmdOut" class="hint mt">These run on the server currently serving this page. The scheduled cloud runs on GitHub live in the card below.</div>

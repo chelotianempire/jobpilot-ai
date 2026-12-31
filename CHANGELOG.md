@@ -1,5 +1,26 @@
 # Changelog
 
+## v1.1.43 - One local agent control; pausing really stops in-flight work
+
+### Fixed
+- **Pause is real, not just "no future scans":** pausing the local agent now
+  cancels any in-flight scan/rescore cooperatively (generation token checked
+  by workers between items and by producers between fetches; the run is
+  recorded as `cancelled`) and drops queued auto-sends — previously a scan
+  already running kept scoring, creating applications and sending to
+  completion while the UI said "paused". Applies to manual pause, the
+  cloud-executor takeover, and sign-out/account switching. A one-off
+  "Scan now" started while paused still runs to completion (explicit user
+  action), and cloud-mode runs are unaffected.
+- **Exactly one local Start/Pause control:** the duplicate toggles on the
+  Overview setup card, in the agent status panel, and in Cloud Hub are gone
+  (Cloud Hub now shows a read-only local-agent state pill). The single
+  top-bar toggle always reads fresh state from `GET /api/agent` before
+  deciding (never a cached dashboard snapshot), ignores re-clicks while a
+  toggle is in flight, asks before starting locally while the cloud
+  schedule is ACTIVE (starting local pauses the cloud schedule), and
+  refreshes every surface afterwards. No more contradictory buttons.
+
 ## v1.1.42 - New releases are detected online and forced-upgraded on every client
 
 ### Fixed

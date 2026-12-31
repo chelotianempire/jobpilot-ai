@@ -419,6 +419,53 @@ try:
         updater._forced_launched.clear(); updater._forced_warned.clear()
         AGENT.scanning = False
 
+    # --- pause really stops in-flight work; ONE local start/pause control ---
+    # rescore_all stops at the next job once a pause bumps the generation
+    if db.row("SELECT COUNT(*) c FROM jobs")["c"] < 3:
+        for _t, _c in [("Accountant", "AlphaOne Ltd"), ("Nurse", "BetaTwo Ltd"),
+                       ("Teacher", "GammaThree Ltd"), ("Driver", "DeltaFour Ltd"),
+                       ("Designer", "EpsilonFive Ltd")]:
+            db.upsert_job({"title": _t, "company": _c,
+                           "url": f"https://probe.example/pause-{_c.split()[0].lower()}",
+                           "description": f"{_t} role at {_c} with a distinct posting body for probe {id(_t)}"})
+    _total_jobs = db.row("SELECT COUNT(*) c FROM jobs")["c"]
+    _scored = {"n": 0}
+    def _stub_score(job_id, profile, settings):
+        _scored["n"] += 1
+        if _scored["n"] >= 2:
+            AGENT.request_scan_stop()
+        return None
+    AGENT._score_and_maybe_apply = _stub_score
+    try:
+        AGENT.rescore_all()
+        assert 0 < _scored["n"] < _total_jobs, (_scored, _total_jobs)
+    finally:
+        del AGENT.__dict__["_score_and_maybe_apply"]
+
+    # scan_once cancelled mid-scan: run marked cancelled, no sweeps/sends, lock freed
+    _orig_sources = db.get_settings().get("sources")
+    db.set_settings({"sources": ""})
+    AGENT._publish_local_executor = lambda scanning=None: AGENT.request_scan_stop()
+    try:
+        _res = AGENT.scan_once("pause-probe")
+        assert _res.get("cancelled") is True and _res.get("ok") is False, _res
+        _run = db.row("SELECT status FROM agent_runs ORDER BY rowid DESC LIMIT 1")
+        assert _run and _run["status"] == "cancelled", _run
+        assert AGENT.scanning is False
+        assert AGENT._scan_lock.acquire(blocking=False); AGENT._scan_lock.release()
+    finally:
+        del AGENT.__dict__["_publish_local_executor"]
+        db.set_settings({"sources": _orig_sources})
+
+    # exactly one local toggle (top bar); no duplicate start buttons anywhere
+    _html = (_root / "static" / "index.html").read_text(encoding="utf-8")
+    _js = (_root / "static" / "app.js").read_text(encoding="utf-8")
+    assert 'id="ovStart"' not in _js and "cloudPauseBtn" not in _html and "cloudPauseBtn" not in _js
+    assert 'onclick="toggleAgent()"' not in _js, "duplicate agent toggles must not remain in panels/cards"
+    assert _js.count("att.onclick = toggleAgent") == 1, "top bar is the one local start/pause control"
+    assert "_agentToggleBusy" in _js and 'await api("/api/agent")' in _js.split("async function toggleAgent", 1)[1][:1500], \
+        "toggle must decide from a fresh /api/agent read, not cached dashboard state"
+
     linked.revoke_admin_token()
     assert not linked.has_admin_token() and not linked.verify_admin_token(tok)
     linked.remove_account(entry["id"])

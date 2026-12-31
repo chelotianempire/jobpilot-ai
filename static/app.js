@@ -136,7 +136,6 @@ async function fetchAgentPanel(){
       <p class="hint mt">Live SQLite: ${d.jobs_total??"—"} jobs · ${d.apps_total??"—"} applications · ${d.documents??"—"} documents · ${d.responses??"—"} responses · ${d.handoffs_pending??"—"} handoffs pending.
       Places: mledoze/countries open places dataset (cached locally).</p>
       <div class="mt" style="display:flex;gap:8px;flex-wrap:wrap">
-        <button class="btn ghost sm" onclick="toggleAgent()">${a.enabled?"Pause agents":"Start agents"}</button>
         <button class="btn ghost sm" onclick="scanNow()">Scan jobs now</button>
         <button class="btn danger sm" onclick="quitApp()">Quit app</button>
         <button class="btn ghost sm" onclick="document.querySelector('#agentPanel').style.display='none'">Close</button>
@@ -193,14 +192,13 @@ async function loadOverview(){
   const p = d.profile, pct = profileCompleteness(p);
   const ready = pct>=60;
   $("#setupCard").innerHTML = ready && d.documents>0 ?
-    `<div class="row-between"><div><h3 style="color:var(--accent)">You’re set up</h3><p class="hint">Profile ${pct}% complete · ${d.documents} document(s) in your vault · ${d.email_configured ? "Email sending configured ✓" : '<b style="color:var(--amber)">Email setup still required before sending</b>'} · ${d.ai_configured ? "AI agents connected ✓" : "Local agents active"}</p></div>${d.agent_enabled?"":'<button class="btn" id="ovStart">Start background agent</button>'}</div>` :
+    `<div class="row-between"><div><h3 style="color:var(--accent)">You’re set up</h3><p class="hint">Profile ${pct}% complete · ${d.documents} document(s) in your vault · ${d.email_configured ? "Email sending configured ✓" : '<b style="color:var(--amber)">Email setup still required before sending</b>'} · ${d.ai_configured ? "AI agents connected ✓" : "Local agents active"}</p></div>${d.agent_enabled?"":'<span class="hint">Background agent is paused — use <b>Start agent</b> in the top bar.</span>'}</div>` :
     `<div class="row-between"><div><h3>Finish setup in about 2 minutes</h3><div class="progress mt mb" style="width:280px"><i style="width:${pct}%"></i></div><div class="mt">
       <div class="checkitem"><span class="${p.full_name&&p.email?"ok":""}">${p.full_name&&p.email?"✓":"○"}</span><span><b>1.</b> Add your name &amp; email <button class="btn ghost sm" data-go="profile">My Profile</button></span></div>
       <div class="checkitem"><span class="${d.documents>0?"ok":""}">${d.documents>0?"✓":"○"}</span><span><b>2.</b> Upload your CV <button class="btn ghost sm" data-go="vault">Career Vault</button></span></div>
       <div class="checkitem"><span class="${ready?"ok":""}">${ready?"✓":"○"}</span><span><b>3.</b> Add skills &amp; target titles so matching is accurate <button class="btn ghost sm" data-go="profile">Continue</button></span></div>
       <div class="checkitem"><span class="${d.email_configured?"ok":""}">${d.email_configured?"✓":"○"}</span><span><b>4.</b> Set up email — <b>required before sending</b> applications <button class="btn ghost sm" data-go="settings">Email setup</button></span></div>
       <div class="checkitem"><span class="${d.jobs_total>0?"ok":""}">${d.jobs_total>0?"✓":"○"}</span><span><b>5.</b> ${d.jobs_total>0?"Jobs are being discovered":"Find your first live jobs"} <button class="btn ghost sm" id="ovScan">Scan now</button></span></div></div></div></div>`;
-  const sb = $("#ovStart"); if(sb) sb.onclick = toggleAgent;
   const os = $("#ovScan"); if(os) os.onclick = scanNow;
 
   const stats = [
@@ -236,12 +234,29 @@ async function loadOverview(){
 }
 
 /* ---------------- Agent ---------------- */
+/* The ONLY local start/pause control is the top-bar button. It always reads
+   fresh state from /api/agent first (never a cached dashboard snapshot, which
+   the cloud supervisor or another tab may have changed), ignores re-clicks
+   while a toggle is in flight, and refreshes every surface afterwards. */
+let _agentToggleBusy = false;
 async function toggleAgent(){
-  const on = state.dash ? !state.dash.agent_enabled : true;
-  try{ await api(on?"/api/agent/start":"/api/agent/pause",{method:"POST",body:"{}"});
-    toast(on?"Background agent started — it keeps working after you close this page":"Agent paused");
-    refreshDashMeta(); if(state.view==="overview") loadOverview();
-  }catch(e){ toast(e.message,true); }
+  if(_agentToggleBusy) return;
+  _agentToggleBusy = true;
+  const at = $("#agentToggleTop"); if(at) at.disabled = true;
+  try{
+    const st = await api("/api/agent");
+    const on = !st.enabled;
+    if(on && state.dash && state.dash.cloud_schedule_state === "active" &&
+       !confirm("Start the local agent on this PC?\n\nThis PAUSES the GitHub cloud schedule — local and cloud never run together. Resume the cloud schedule in Cloud Hub to hand execution back to GitHub.")){
+      return;
+    }
+    await api(on?"/api/agent/start":"/api/agent/pause",{method:"POST",body:"{}"});
+    toast(on?"Background agent started — it keeps working after you close this page":"Agent paused — background work stopped");
+    await refreshDashMeta();
+    if(state.view==="overview") loadOverview();
+    if(state.view==="cloud") loadCloudHub();
+  }catch(e){ toast(e.message,true); refreshDashMeta().catch(()=>{}); }
+  finally{ _agentToggleBusy = false; if(at) at.disabled = false; }
 }
 async function scanNow(){
   setScanUI(true);
@@ -1072,15 +1087,16 @@ async function loadCloudHub(){
   if(wk) wk.innerHTML = (a.workers && a.workers.length) ? a.workers.map(w=>`<div class="checkitem"><span class="${w.status==="blocked"||String(w.status||"").startsWith("blocked") ? "" : "ok"}">●</span><span><b>${esc(w.name)}</b> — ${esc(w.task)}<br><span class="hint">${esc(w.engine)} · ${esc(w.status)}</span></span></div>`).join("") : '<p class="hint">No agent status available.</p>';
   const rd = $("#cloudReady");
   if(rd) rd.innerHTML = `<span class="hint">AI configured: <b>${h.ai_configured ? "yes" : "no (local rules agents run instead)"}</b> · App version: ${esc(h.version || "-")} · Updates: <b>forced auto-install</b>${h.manifest_url ? ` · manifest ${esc(h.manifest_url)}` : ""}</span>`;
-  const pb = $("#cloudPauseBtn");
-  if(pb) pb.textContent = a.enabled ? "Pause agent (this PC)" : "Resume agent (this PC)";
+  const pb = $("#cloudLocalState");
+  if(pb){ const _active = h.cloud_run && h.cloud_run.schedule_state === "active";
+    pb.className = "pill " + (a.enabled ? "green" : "grey");
+    pb.textContent = a.scanning ? "Local agent: scanning…" : a.enabled ? "Local agent: ON (this PC is the executor)" : (_active ? "Local agent: paused (cloud is the executor)" : "Local agent: paused"); }
   const rb = $("#cloudReportBtn");
   if(rb) rb.textContent = h.cloud_mode ? "Send cloud-run report now" : "Send local report now";
   const out = msg => { const el = $("#cloudCmdOut"); if(el) el.textContent = msg; };
   const bind = (id, fn) => { const b = $(id); if(b && !b.dataset.bound){ b.dataset.bound = "1"; b.onclick = fn; } };
   bind("#cloudScanBtn", async () => { try{ await api("/api/agent/scan-now",{method:"POST",body:"{}"}); toast("Scanning live job sources and matching against your CV…"); out("Scan started on this server — results appear in Job Discovery and here when it finishes."); setTimeout(loadCloudHub, 4000); }catch(e){ toast(e.message, true); } });
   bind("#cloudReportBtn", async () => { try{ const r = await api("/api/cloud/report-now",{method:"POST",body:"{}"}); out(`Report generated — emailed: ${r.sent ? "yes" : "no"} · ${r.detail || ""} ${r.path ? "· saved to " + r.path : ""}`); toast(r.sent ? "Daily report sent ✓" : "Report saved (email not sent — check Settings)"); loadCloudHub(); }catch(e){ toast(e.message, true); } });
-  bind("#cloudPauseBtn", async () => { try{ const st = await api("/api/agent",{}); await api(st.enabled ? "/api/agent/pause" : "/api/agent/start",{method:"POST",body:"{}"}); toast(st.enabled ? "Agent paused" : "Agent resumed"); loadCloudHub(); }catch(e){ toast(e.message, true); } });
   bind("#cloudOnlineBtn", async () => { try{ const r = await api("/api/online"); out(r.online ? `Internet OK — reached ${r.via}` : `Internet check failed (${r.detail || "unknown"}) — live sources need internet.`); }catch(e){ toast(e.message, true); } });
   /* --- GitHub Actions controls --- */
   const gr = h.cloud_run || {};

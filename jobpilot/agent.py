@@ -974,6 +974,7 @@ class Agent:
         self.last_result = ""
         self.scanning = False
         self.next_scan_at = ""
+        self._scan_gen = 0             # bumped on pause: in-flight scans compare + stop
         self._cloud_pause_reason = ""   # last cloud-executor auto-pause, logged once
 
     @staticmethod
@@ -1016,6 +1017,12 @@ class Agent:
                 self._send_q.task_done()
             except queue.Empty:
                 return
+
+    def request_scan_stop(self):
+        """Invalidate any in-flight scan/rescore: workers and producers
+        captured the previous generation and stop cooperatively at the next
+        item instead of running to completion after a pause."""
+        self._scan_gen += 1
 
     def _send_loop(self):
         """Email Agent worker: drains approved applications while discovery
@@ -1116,6 +1123,9 @@ class Agent:
                 db.log_activity("agent", "Agent armed — first scan after setup",
                                 "Finish the setup wizard; scanning starts automatically when your profile is saved.")
         else:
+            # Pause is real, not just "no future scans": cancel any in-flight
+            # scan/rescore and drop queued auto-sends immediately.
+            self.request_scan_stop()
             self.clear_pending_sends()
             self._publish_local_executor()
 
@@ -2085,6 +2095,12 @@ class Agent:
     def scan_once(self, why="manual"):
         if not self._scan_lock.acquire(blocking=False):
             return {"ok": False, "detail": "scan already running"}
+        # Generation captured now: a pause bumped after this point cancels this
+        # scan cooperatively; a one-off manual scan started while paused
+        # captures the post-pause generation and still runs to completion.
+        _gen = self._scan_gen
+        def _cancelled():
+            return self._scan_gen != _gen
         # Mutual exclusion: on a desktop (non-server) run, never scan locally
         # while the GitHub cloud executor is active. Uses a FRESH GitHub read
         # (schedule + recent workflow runs), not the short cache, so a run that
@@ -2161,6 +2177,7 @@ class Agent:
                     item = job_q.get()
                     try:
                         if item is None: return
+                        if _cancelled(): continue  # drain the bucket without scoring/sending
                         jid, count_new = item
                         if count_new: self._pipe_inc("new_jobs")
                         # Always (re)score, even when an application already
@@ -2388,6 +2405,7 @@ class Agent:
                                 pass
                     _form_on = formsubmit.enabled(settings)
                     for _bidx, j in enumerate(batch):
+                        if _cancelled(): break  # paused mid-scan: stop fetching into the bucket
                         # Generic aggregator titles ("Vacancies", "Careers",
                         # "Submit CVs ...") get the specific role their
                         # enriched detail text evidences, before persist/scoring.
@@ -2449,6 +2467,17 @@ class Agent:
             for _ in workers: job_q.put(None)
             for w in workers: w.join()
             job_q.join()
+            if _cancelled():
+                # Paused mid-scan (manual pause, cloud-executor takeover, or
+                # sign-out): stop here — no sweeps, no send drain, no inbox poll.
+                snap = self.pipeline_snapshot()
+                detail = (f"{why}: stopped — local agent paused (scan cancelled; "
+                          f"{snap['fetched']} fetched, {snap['scored']} scored before the pause)")
+                self.last_result = detail; self.last_scan_at = db.now_iso()
+                db.execute("UPDATE agent_runs SET finished_at=?,status=?,detail=? WHERE id=?",
+                           (db.now_iso(), "cancelled", detail, run_id))
+                db.log_activity("agent", "Local scan stopped (agent paused)", detail)
+                return {"ok": False, "detail": detail, "cancelled": True}
             # Cloud runs also clear the manual-handoff backlog: a handoff whose
             # posting now lists an employer email is converted, gate-checked and
             # queued to send in this same run. Without this, jobs that already
@@ -2517,8 +2546,11 @@ class Agent:
                 except Exception as _e:
                     with self._pipe_lock:
                         self.pipeline["errors"].append(f"corrected-resend: {type(_e).__name__}: {_e}")
-            inbox_note = self._poll_inbox(settings)
-            self._followup_nudges()
+            if _cancelled():
+                inbox_note = "inbox check skipped (agent paused)"
+            else:
+                inbox_note = self._poll_inbox(settings)
+                self._followup_nudges()
             snap = self.pipeline_snapshot()
             detail = (f"{why}: {snap['fetched']} fetched into bucket, {snap['scored']} scored, "
                       f"{snap['applications_created']} converted to applications "
@@ -2861,8 +2893,15 @@ class Agent:
 
     def rescore_all(self):
         profile = db.get_profile(); settings = db.get_settings()
+        _gen = self._scan_gen
+        _done = 0
         for j in db.rows("SELECT id FROM jobs"):
+            if self._scan_gen != _gen:
+                db.log_activity("match", "Matching Agent: rescore stopped (agent paused)",
+                                f"Rescore cancelled after {_done} job(s) — scores already written stay written.")
+                return
             self._score_and_maybe_apply(j["id"], profile, settings)
+            _done += 1
         db.log_activity("match", "Matching Agent: jobs rescored", "Match scores refreshed from your current profile (SQLite matches table)")
 
     # -- inbox / follow-ups -------------------------------------------------------

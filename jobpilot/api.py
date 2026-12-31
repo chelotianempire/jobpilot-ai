@@ -337,6 +337,7 @@ def _pause_for_signout():
             AGENT.set_enabled(False)
         else:
             AGENT.next_scan_at = ""
+            AGENT.request_scan_stop()   # stop an in-flight one-off scan/rescore too
             AGENT.clear_pending_sends()
     except Exception:
         pass

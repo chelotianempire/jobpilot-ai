@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.1.48 - Verification release for the forced-upgrade chain
+
+Release published to verify that a v1.1.47+ client automatically detects a
+new GitHub release, closes first, installs silently, and relaunches cleanly
+(no PyInstaller DLL error), restoring the last view. No functional changes
+beyond v1.1.47.
+
 ## v1.1.47 - Fix "Failed to load Python DLL" on upgrade relaunch
 
 ### Fixed

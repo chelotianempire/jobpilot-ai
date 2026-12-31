@@ -3495,6 +3495,23 @@ assert _agent_mod._profile_relevant(db.get_profile(), {"title": "Vacancies", "de
 assert _agent_mod.discovery.profession_relevant(db.get_profile(), {"title": "Human Resources Assistant", "description": "HR administration role supporting staff"}) is False
 assert _agent_mod.discovery.profession_relevant(db.get_profile(), {"title": "Junior Finance Officer", "description": "Finance role in Nairobi"}) is True
 assert _agent_mod.discovery.profession_relevant(db.get_profile(), {"title": "Associate I Accounts", "description": "Accounts role"}) is True  # accountant cluster: significant words
+# Non-cluster (human-services) profiles: one level word (intern/development)
+# alone must not pass as profession-relevant — HR/finance internships did.
+_sw_prof = {"target_titles": "Social Work Intern, Community Development Intern, Rehabilitation Support Attache, Field Support Assistant, Child Care Assistant, Community Outreach Assistant, Social Work Volunteer, Program Assistant - Community Development, Support Worker",
+            "skills": "Social work practice: Counseling, case support and community development",
+            "education": "Certificate in Social Work", "experience": "Attache at rehabilitation centre",
+            "summary": "", "home_country": "Kenya", "apply_scope": "local", "locations_pref": "Nairobi"}
+assert _agent_mod.discovery.profession_relevant(_sw_prof, {"title": "Accounts Intern", "description": "Accounts role"}) is False
+assert _agent_mod.discovery.profession_relevant(_sw_prof, {"title": "Internship-Human Resource Management & Development", "description": "HR internship"}) is False
+assert _agent_mod.discovery.profession_relevant(_sw_prof, {"title": "Community Health Worker", "description": "Ward role"}) is True
+assert _agent_mod.discovery.profession_relevant(_sw_prof, {"title": "Program Assistant (WASH)", "description": "Programme support"}) is True
+assert _agent_mod.discovery.classify_experience({"title": "Rehabilitation Support Attache"}) == "beginner"
+assert _agent_mod.discovery.classify_experience({"title": "Social Work Volunteer"}) == "beginner"
+_sk_res = score_job(_sw_prof, {"title": "Social Work Intern",
+    "description": "Counseling and case support for community development clients in Nairobi. Diploma required.",
+    "requirements": "counseling case support", "location": "Nairobi, Kenya"})
+assert _sk_res["components"]["skills"] > 4 and _sk_res["components"]["role"] == 15, _sk_res
+assert score_job(_sw_prof, {"title": "Program Assistant (WASH and Infrastructure)", "description": "Programme support role", "location": "Nairobi, Kenya"})["components"]["role"] == 12
 # Unrelated own-bucket jobs auto-discard from discovery; applied rows and
 # other accounts' rows are never touched.
 assert _agent_mod._auto_discard_unrelated(_gate_own, "auto-discarded from discovery: outside target roles") is True
@@ -3538,6 +3555,22 @@ _fu_app = db.row("SELECT status, followup_notified FROM applications WHERE id='f
 assert _fu_app["status"] == "Follow-up due" and _fu_app["followup_notified"], _fu_app
 assert db.row("SELECT id FROM activity WHERE profile_id='main' AND title LIKE '%Follow-up due: Clinic Nurse%'")
 db.delete_profile(_second["id"])
+
+# Future profiles are never blind: targets auto-derive from skills at
+# creation, hunt terms derive from skills when targets are blank, and an
+# identified but blank profile yields NO finance-default search terms.
+_bare = db.create_profile("Bare Person", {"full_name": "Bare Person", "skills": "Counseling, case support and community development"})
+db.switch_profile(_bare["id"])
+_bare_prof = db.get_profile()
+assert "counseling" in (_bare_prof.get("target_titles") or "").lower(), _bare_prof.get("target_titles")
+assert _agent_mod.discovery.hunt_terms(_bare_prof)[:1] == ["counseling"]
+assert _agent_mod.discovery.profession_relevant(_bare_prof, {"title": "Junior Accountant", "description": "Accounts role"}) is False
+assert _agent_mod.discovery.profession_relevant(_bare_prof, {"title": "Counseling Assistant", "description": "Helping role"}) is True
+_bare2 = db.create_profile("Blank Person", {"full_name": "Blank Person"})
+db.switch_profile(_bare2["id"])
+assert _agent_mod.discovery.hunt_terms(db.get_profile()) == []
+db.switch_profile("main")
+db.delete_profile(_bare["id"]); db.delete_profile(_bare2["id"])
 
 db.set_settings({"sources": "remotive,myjobmag", "automation_mode": "approval"})
 db.update_profile({"apply_scope": "international", "restrict_city": "London", "restrict_country": "",

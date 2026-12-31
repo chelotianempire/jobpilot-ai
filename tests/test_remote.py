@@ -378,6 +378,7 @@ try:
         _gh_state["runs"] = [{"run_number": 9, "status": "queued", "conclusion": None, "html_url": "x"}]
         cloudsync._wf_state_cache.update(at=0.0, state=None)
         assert cloudsync.local_scan_block_reason() == "", "other profile must not be blocked by main's cloud run"
+        assert cloudsync.cloud_startup_applies() is False, "startup cloud auto-pause must not apply to another profile"
         _AG.scan_async = lambda why="manual": None
         try:
             _AG.set_enabled(True)
@@ -397,6 +398,7 @@ try:
         db.switch_profile("main")
         cloudsync._wf_state_cache.update(at=0.0, state=None)
         assert cloudsync.local_scan_block_reason(), "main is still excluded while its cloud run is queued"
+        assert cloudsync.cloud_startup_applies() is True
         db.delete_profile(_other["id"])
         _gh_state["runs"] = []; _gh_state["schedule"] = "disabled"
         cloudsync._sched_cache.update(at=0.0, state="unknown")

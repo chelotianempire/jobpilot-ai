@@ -889,6 +889,26 @@ def create_profile(label="", patch=None):
     # from shipped defaults and then diverge independently.
     blank_settings = json.dumps({k: (str(DEFAULT_SETTINGS.get(k, "")) if k in _PROFILE_PREF_KEYS else "")
                                  for k in PROFILE_SETTING_KEYS})
+    if not (data.get("target_titles") or "").strip() and (data.get("skills") or "").strip():
+        # Auto-derive huntable target roles from the new profile's own skills
+        # so a scan is never blind (finance-default hunting) for profiles
+        # created without explicit targets. The wizard still lets the user
+        # replace these with proper titles before/after creation.
+        import re as _re2
+        _derived = []
+        for _s in _re2.split(r"[,;]", data.get("skills", "")):
+            _s = _s.strip()
+            if not _s:
+                continue
+            _cands = ([_s.split(":", 1)[1].strip()] if ":" in _s else []) + [p.strip() for p in _s.split(" and ") if p.strip()]
+            for _c in _cands:
+                _c = _re2.sub(r"\s+", " ", _c).strip()
+                if _c and len(_c.split()) <= 4 and not any(ch.isdigit() for ch in _c) and _c.lower() not in [x.lower() for x in _derived]:
+                    _derived.append(_c)
+            if len(_derived) >= 8:
+                break
+        if _derived:
+            data["target_titles"] = ", ".join(_derived[:8])
     execute("INSERT INTO person_profiles(id,label,data,settings,created_at,updated_at) VALUES(?,?,?,?,?,?)",
             (pid, label, json.dumps(data), blank_settings, ts, ts))
     return get_person_profile(pid)

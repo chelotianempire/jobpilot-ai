@@ -1,5 +1,41 @@
 # Changelog
 
+## v1.1.57 - Profession-first scoring that works for every profession; new profiles are never blind
+
+### Fixed
+- **Startup no longer pauses other profiles.** The startup cloud check in
+  `serve()` auto-paused the local agent profile-blind: every restart while
+  Faith was active (cloud schedule on) silently flipped `agent_enabled`
+  off (reproduced live). It is now main-workspace-only
+  (`cloud_startup_applies`), matching the runtime workspace-aware guards.
+- **Profession gate tightened.** A single level word ("intern",
+  "development") no longer makes a posting profession-relevant for
+  non-cluster profiles, and stem matching no longer lets "Associate" pass
+  as social work: relevance needs an exact target phrase, a target-phrase
+  prefix, or two significant profession words in the title (the expanded
+  finance cluster keeps its one-word variant rule). Top Matches/Jobs for a
+  social-work profile no longer headline HR/finance postings.
+- **Beginner classifier covers attache/volunteer titles** — Faith's own
+  target roles ("Rehabilitation Support Attache", "Social Work
+  Volunteer") were being beginner-skipped as "unknown".
+- **Scoring works beyond finance.** The known-skills universe now includes
+  social-work/human-services skills (counseling, case management,
+  community development, child care, rehabilitation, advocacy, …) with
+  synonyms; CV-dump skill phrases are normalized (colon tails and
+  "X and Y" splits become matchable skills, instead of whole sentences
+  that never appear verbatim in a posting); covered known skills are no
+  longer floored back to 4 points by a verbatim-phrase miss; and
+  title-prefix variants of a target phrase ("Program Assistant (WASH)"
+  vs "Program Assistant - Community Development") earn partial role
+  credit. Her relevant live jobs rose from a 52 plateau to 56–66.
+- **New profiles are never blind.** Hunt terms derive from the profile's
+  own skills when target titles are blank; `create_profile` auto-derives
+  target roles from skills at creation; searched feeders
+  (Fuzu/LinkedIn/ReliefWeb/Himalayas/CareerJet/Indeed KE) skip instead of
+  defaulting to an "accountant" search; an identified profile with no
+  targets/skills yields no finance-default terms. (Completely blank
+  legacy profiles keep the historical defaults.)
+
 ## v1.1.56 - Every account has its own job pool (bucket)
 
 ### Fixed

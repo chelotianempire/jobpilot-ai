@@ -988,7 +988,7 @@ def classify_experience(job):
                      (job.get("requirements") or "").lower(),
                      (job.get("category") or "").lower()])
     # Internship/apprenticeship titles are beginner by definition.
-    if re.search(r"\b(intern|internship|internships|apprentice|apprenticeship|attachee|industrial attachment)\b", title):
+    if re.search(r"\b(intern|internship|internships|apprentice|apprenticeship|attachee|attache|volunteer|industrial attachment)\b", title):
         return "beginner"
     if re.search(r"\b(senior|sr\.?|lead|principal|chief|director|executive|manager|supervisor|architect)\b", title) \
             or re.search(r"\bhead of\b", title) or re.search(r"\b(vp|vice president)\b", title):
@@ -1024,26 +1024,43 @@ def local_search_paths(profile=None):
 
 
 def hunt_terms(profile=None):
-    """Profile-driven query terms: the candidate's own target titles first,
-    expanded with accounting/finance/credit title clusters when the profile
-    is finance-focused. Callers rotate through them across runs."""
-    if isinstance(profile, dict):
-        raw = profile.get("target_titles", "") or ""
-    else:
-        raw = _profile_hunt_raw()
+    """Profile-driven query terms: the candidate's own target titles first;
+    when targets are blank, keywords derived from their own skills (a new
+    profile must never hunt blind finance defaults); expanded with the
+    accounting/finance title cluster only when finance-focused. A
+    completely blank legacy profile keeps the historical finance defaults;
+    an identified profile with neither targets nor usable skills yields no
+    search terms (searched feeds skip instead of querying "accountant")."""
+    prof = profile if isinstance(profile, dict) else current_profile()
+    raw = (prof.get("target_titles", "") or "") if isinstance(prof, dict) else ""
     terms = []
     for s in re.split(r"[,;\n]", raw):
         sl = _slug_term(s)
         if sl and sl not in terms:
             terms.append(sl)
+    if not terms and isinstance(prof, dict):
+        for s in re.split(r"[,;\n]", prof.get("skills", "") or ""):
+            s = s.strip()
+            if not s:
+                continue
+            _cands = ([s.split(":", 1)[1].strip()] if ":" in s else []) + [p.strip() for p in s.split(" and ")]
+            for _c in _cands:
+                sl = _slug_term(_c)
+                if sl and sl not in terms and len(sl.split("-")) <= 4 and not any(ch.isdigit() for ch in sl):
+                    terms.append(sl)
+            if len(terms) >= 12:
+                break
+        terms = terms[:12]
     low = " ".join(terms)
-    finance_focus = (not terms) or any(h in low for h in _HUNT_FINANCE_HINTS)
+    finance_focus = any(h in low for h in _HUNT_FINANCE_HINTS)
     if finance_focus:
         for extra in _HUNT_CLUSTER_TITLES:
             if extra not in terms:
                 terms.append(extra)
     if not terms:
-        terms = ["accountant", "finance-officer"]
+        _identified = isinstance(prof, dict) and bool((prof.get("full_name") or "").strip() or (prof.get("skills") or "").strip())
+        if not _identified:
+            terms = ["accountant", "finance-officer"]
     return terms
 
 
@@ -1107,7 +1124,7 @@ def profession_relevant(profile, job):
     if not isinstance(job, dict):
         return False
     raw = (profile or {}).get("target_titles", "") if isinstance(profile, dict) else ""
-    if not (raw or "").strip():
+    if not (raw or "").strip() and not ((profile or {}).get("skills") or "").strip():
         return True
     def _norm(s):
         return re.sub(r"\s+", " ", (s or "").strip().lower().replace("-", " ").replace("&", " and "))
@@ -1126,12 +1143,21 @@ def profession_relevant(profile, job):
     for ph in phrases:
         if ph and (ph in title_l or ph in text_l):
             return True
-    sig = set()
+    for ph in phrases:
+        _pw = ph.split()
+        if len(_pw) >= 2 and re.match(re.escape(" ".join(_pw[:2])) + r"(?![a-z])", title_l):
+            return True
+    _LEVEL_WORDS = {"intern", "internship", "internships", "attache", "attachee", "trainee",
+                    "volunteer", "graduate", "student", "apprentice", "apprenticeship"}
+    _prof_words = set()
     for ph in phrases:
         for w in ph.split():
-            if len(w) >= 3 and w not in _HUNT_GENERIC_WORDS and w not in ("and", "of", "the", "for"):
-                sig.add(w)
-    return bool(sig & set(re.findall(r"[a-z]+", title_l)))
+            if len(w) >= 3 and w not in _HUNT_GENERIC_WORDS and w not in _LEVEL_WORDS and w not in ("and", "of", "the", "for"):
+                _prof_words.add(w)
+    _hits = _prof_words & set(re.findall(r"[a-z]+", title_l))
+    if len(phrases) > 60:  # finance-cluster-expanded profile: variant titles carry one profession word
+        return bool(_hits)
+    return len(_hits) >= 2
 
 
 def hunt_relevance(profile, job):
@@ -2503,7 +2529,7 @@ def fetch_fuzu():
     """Persistent cursor over profile terms; the public listing is re-read
     every scan (fresh cards always win) and rotated terms vary the query."""
     terms = hunt_terms(current_profile())
-    queries = _rotate_persistent(terms, "fuzu", 2) or ["accountant"]
+    queries = _rotate_persistent(terms, "fuzu", 2) or []
     seen, last_err = {}, None
     for term in queries:
         url = FUZU_JOBS_URL + "?" + urllib.parse.urlencode({"keywords": term.replace("-", " ")})
@@ -2559,7 +2585,7 @@ def fetch_linkedin():
     p = current_profile()
     target = search_target(p)
     location = target.get("city") or target.get("country") or "Kenya"
-    terms = _rotate_persistent(hunt_terms(p), "linkedin", 1) or ["accountant"]
+    terms = _rotate_persistent(hunt_terms(p), "linkedin", 1) or []
     seen, last_err = {}, None
     for term in terms:
         url = LINKEDIN_GUEST_JOBS + "?" + urllib.parse.urlencode(
@@ -2659,7 +2685,7 @@ def fetch_reliefweb():
     appname = _reliefweb_appname()
     if _reliefweb_blocked(appname):
         return []
-    terms = _rotate_persistent(hunt_terms(current_profile()), "reliefweb", 2) or ["accountant"]
+    terms = _rotate_persistent(hunt_terms(current_profile()), "reliefweb", 2) or []
     seen, last_err = {}, None
     for term in terms:
         qs = urllib.parse.urlencode({
@@ -2790,7 +2816,7 @@ def fetch_himalayas():
     _prof = current_profile()
     _tgt = search_target(_prof)
     seen, last_err = {}, None
-    for term in (_rotate_persistent(hunt_terms(_prof), "himalayas", 2) or ["accountant"]):
+    for term in (_rotate_persistent(hunt_terms(_prof), "himalayas", 2) or []):
         qs = {"q": term.replace("-", " "), "limit": 20}
         if _tgt.get("mode") in ("local", "restricted") and _tgt.get("country"):
             qs["country"] = _tgt["country"]
@@ -3013,8 +3039,10 @@ def fetch_jobooro():
 
 
 def fetch_careerjet():
-    term = (_rotate_persistent(hunt_terms(current_profile()), "careerjet", 1)
-            or ["accountant"])[0]
+    _terms = _rotate_persistent(hunt_terms(current_profile()), "careerjet", 1)
+    if not _terms:
+        return []
+    term = _terms[0]
     u = ("https://www.careerjet.co.ke/jobs?q="
          + urllib.parse.quote(term.replace("-", " ")) + "&l=Kenya")
     return parse_generic_board_page(_fetch_html_browser(u, timeout=20),
@@ -3022,8 +3050,10 @@ def fetch_careerjet():
 
 
 def fetch_indeedke():
-    term = (_rotate_persistent(hunt_terms(current_profile()), "indeedke", 1)
-            or ["accountant"])[0]
+    _terms = _rotate_persistent(hunt_terms(current_profile()), "indeedke", 1)
+    if not _terms:
+        return []
+    term = _terms[0]
     u = ("https://ke.indeed.com/jobs?q="
          + urllib.parse.quote(term.replace("-", " ")) + "&l=Kenya")
     return parse_generic_board_page(_fetch_html_browser(u, timeout=20),

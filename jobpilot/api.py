@@ -1912,7 +1912,7 @@ def serve(host="127.0.0.1", port=8765):
     # Scanning is setup-gated anyway, so nothing races the auto-pause.
     def _cloud_startup():
         try:
-            if not account_mod.server_exposed() and cloudsync_mod.guard_enabled():
+            if not account_mod.server_exposed() and cloudsync_mod.guard_enabled() and cloudsync_mod.cloud_startup_applies():
                 _local_on = db.get_settings().get("agent_enabled") == "true"
                 _wf = cloudsync_mod.workflow_run_state(timeout=15)
                 if _wf.get("reachable"):

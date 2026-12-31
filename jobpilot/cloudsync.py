@@ -183,6 +183,18 @@ def guard_enabled():
     return os.environ.get("JOBPILOT_NO_CLOUD_GUARD", "").strip().lower() not in ("1", "true", "yes")
 
 
+def cloud_startup_applies():
+    """Startup cloud mutual-exclusion (auto-pause the local agent + publish
+    the executor lease) applies to the MAIN workspace only: other profiles
+    run locally regardless of main's cloud schedule (workspace-aware
+    guards). Without this, every app restart while Faith is active and the
+    cloud schedule is on silently flipped agent_enabled off at startup."""
+    try:
+        return db.active_profile_id() == "main"
+    except Exception:
+        return True
+
+
 def note_schedule_state(state):
     _sched_cache.update(at=time.time(), state=state)
 

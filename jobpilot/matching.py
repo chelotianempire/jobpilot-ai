@@ -27,7 +27,13 @@ KNOWN_SKILLS = ["python","javascript","typescript","react","node","sql","postgre
     "microsoft excel","erp","gaap","debt management","receivables management","credit control",
     "financial instruments","fund accounting","commercial lending","financial services",
     "banking operations","payroll processing","invoice processing","supplier payments",
-    "cash management","petty cash","financial data analysis","credit scoring"]
+    "cash management","petty cash","financial data analysis","credit scoring",
+    # Human-services / social-work universe (previously finance/tech only —
+    # a social-work profile's actual skills were invisible to scoring):
+    "social work","counseling","counselling","case management","case support",
+    "community development","community mobilization","community outreach",
+    "child care","child protection","rehabilitation","needs assessment",
+    "advocacy","capacity building","client engagement","youth work"]
 
 # Every finance-cluster skill recognised above (new + pre-existing finance
 # ones). User policy (2026-12-27, Investment Analyst case): for a
@@ -216,6 +222,13 @@ SKILL_SYNONYMS = {
     "supplier payments": ("accounts payable", "payables", "invoice verification"),
     "cash management": ("treasury", "petty cash", "cash balances", "liquidity"),
     "petty cash": ("cash management", "treasury", "payments"),
+    "case management": ("case support", "case work", "client engagement"),
+    "counseling": ("counselling",),
+    "counselling": ("counseling",),
+    "social work": ("social services", "community development"),
+    "community development": ("community mobilization", "community outreach", "community based"),
+    "child care": ("childcare",),
+    "rehabilitation": ("rehab",),
 }
 
 def profile_covers_skill(skill, profile):
@@ -656,7 +669,24 @@ def score_job(profile, job):
     hard_fail = []
 
     # Skills (25)
-    prof_skills = [s.strip() for s in re.split(r"[,;]", profile.get("skills","")) if s.strip()]
+    # Expand CV-dump segments into matchable skill phrases: a segment like
+    # "Social work practice: Counseling" or "case support and community
+    # development" must contribute its short phrases too, or verbatim
+    # whole-phrase matching finds almost nothing for non-finance profiles.
+    prof_skills = []
+    _seen_skills = set()
+    for _seg in re.split(r"[,;]", profile.get("skills", "")):
+        _seg = _seg.strip()
+        if not _seg:
+            continue
+        _parts = [_seg]
+        if ":" in _seg:
+            _parts.append(_seg.split(":", 1)[1].strip())
+        _parts += [p.strip() for p in _seg.split(" and ") if p.strip()]
+        for _p in _parts:
+            _k = _p.lower()
+            if _p and _k not in _seen_skills:
+                _seen_skills.add(_k); prof_skills.append(_p)
     skill_hits = [s for s in prof_skills if _skill_present(s, desc_l)]
     job_skills = [s for s in KNOWN_SKILLS if _skill_present(s, desc_l)]
     missing_skills = [s for s in job_skills if not profile_covers_skill(s, profile)]
@@ -665,13 +695,14 @@ def score_job(profile, job):
         # skills — a long profile list alone shouldn't dilute a role whose
         # every required skill the candidate demonstrably has.
         _ratio = len(skill_hits) / max(1, len(prof_skills))
+        _job_hits = []
         if job_skills:
             _job_hits = [s for s in job_skills if profile_covers_skill(s, profile)]
             skills_pts = 25 * (0.35 * _ratio + 0.65 * (len(_job_hits) / max(1, len(job_skills))))
         else:
             skills_pts = 25 * _ratio
         # If the job mentions none of your skills, that's a signal, not neutral-perfect:
-        if not skill_hits and job_skills: skills_pts = 4
+        if not skill_hits and job_skills and not _job_hits: skills_pts = 4
         elif skill_hits: evidence.append(f"Skills overlap: {', '.join(skill_hits[:6])}")
     else:
         skills_pts = 8; missing.append("Add skills to your profile to score skills properly")
@@ -749,6 +780,8 @@ def score_job(profile, job):
         role_pts = 7; missing.append("Add target job titles to score role alignment")
     elif any(re.search(r"(?<![a-z])" + re.escape(_ph) + r"(?![a-z])", _title_l) for _ph in _phrases):
         role_pts = 15; evidence.append("Role title aligns with your target titles")
+    elif any(len(_ph.split()) >= 2 and re.match(re.escape(" ".join(_ph.split()[:2])) + r"(?![a-z])", _title_l) for _ph in _phrases):
+        role_pts = 12; evidence.append("Role title aligns with your target titles")
     elif _sig_targets & _title_words:
         role_pts = 9; evidence.append("Role title shares your target keywords")
     elif _sig_targets & {_role_stem(w) for w in _words(job_text)}:

@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.1.46 - Close-first upgrade runner verifies the old process exited
+
+### Fixed
+- The detached upgrade runner now explicitly checks that the old JobPilot PID
+  is gone after `Wait-Process` before starting the installer (and aborts if
+  it is still alive), so files can never be replaced under a running app.
+  Installer args are passed as a proper list; download log wording matches
+  the close-first sequence.
+
 ## v1.1.45 - Relaunch returns to your last view (sign-in page fallback)
 
 ### Fixed

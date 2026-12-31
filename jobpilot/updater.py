@@ -332,7 +332,8 @@ def download_installer(url, version):
     with urllib.request.urlopen(req, timeout=600) as r, open(tmp, "wb") as f:
         shutil.copyfileobj(r, f, length=1024 * 256)
     tmp.replace(dest)
-    db.log_activity("update", f"Upgrade v{version} downloaded", f"Saved to {dest} — launching installer next.")
+    db.log_activity("update", f"Upgrade v{version} downloaded",
+                    f"Saved to {dest} — closing the app first, then running the installer.")
     return str(dest)
 
 
@@ -372,12 +373,14 @@ def _spawn_upgrade_runner(installer_path, silent=True):
     p = Path(installer_path)
     if not p.is_file():
         return False
-    args = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" if silent else ""
+    arg_list = ("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") if silent else ()
     exe = str(p).replace("'", "''")
     ps = ("$ErrorActionPreference='SilentlyContinue'; "
           f"Wait-Process -Id {os.getpid()} -Timeout 90; "
           "Start-Sleep -Seconds 2; "
-          f"Start-Process '{exe}'" + (f" -ArgumentList '{args}'" if args else ""))
+          f"if (Get-Process -Id {os.getpid()} -ErrorAction SilentlyContinue) {{ exit 1 }}; "
+          f"Start-Process -FilePath '{exe}'" +
+          (" -ArgumentList " + ",".join("'" + a + "'" for a in arg_list) if arg_list else ""))
     try:
         subprocess.Popen(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",

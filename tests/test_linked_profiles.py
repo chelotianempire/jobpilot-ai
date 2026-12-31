@@ -485,6 +485,7 @@ try:
         assert updater._spawn_upgrade_runner(str(_fake_exe), silent=True) is True
         _cmd = " ".join(str(x) for x in _pop["args"])
         assert "Wait-Process" in _cmd and str(os.getpid()) in _cmd and "VERYSILENT" in _cmd and str(_fake_exe) in _cmd, _cmd
+        assert "Get-Process" in _cmd and "exit 1" in _cmd, "runner must abort if app PID is still alive"
         assert updater._spawn_upgrade_runner(str(_fake_exe), silent=False) is True
         assert "VERYSILENT" not in " ".join(str(x) for x in _pop["args"])
         assert updater._spawn_upgrade_runner(str(tmp / "nope.exe")) is False

@@ -1,4 +1,4 @@
-JobPilot AI v1.1.45 - quick start
+JobPilot AI v1.1.46 - quick start
 ================================
 
 1. Double-click JobPilotAI.exe
@@ -20,6 +20,10 @@ JobPilot AI v1.1.45 - quick start
    and scoring real jobs immediately, and keeps working when you close
    the browser. Use the Start/Pause button (top bar) and the pulse icon
    (status + what's running now) anytime.
+
+v1.1.46 adds: the close-first upgrade runner now confirms the old app process
+has fully exited before launching the installer, so files are never replaced
+under a running app.
 
 v1.1.45 adds: after an upgrade/restart relaunch you come back to the view you
 were last on (falling back to the sign-in page when your session ended, then

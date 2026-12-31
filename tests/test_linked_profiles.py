@@ -339,7 +339,7 @@ try:
 
     # --- v1.1.42: new releases are detected online and FORCED-upgraded -----
     from jobpilot import updater
-    _u_orig = (updater.check, updater.download_installer, updater.launch_installer,
+    _u_orig = (updater.check, updater.download_installer, updater._spawn_upgrade_runner,
                updater._is_windows, updater._remote_source_version, updater._best_local,
                account.server_exposed)
     _ucalls = {"download": 0, "launch": []}
@@ -352,7 +352,7 @@ try:
                                     "manifest_url": updater.DEFAULT_MANIFEST_URL,
                                     "update_source": "online"}
     updater.download_installer = lambda url, version: _ucalls.__setitem__("download", _ucalls["download"] + 1) or "C:/tmp/JobPilotAI-v9.9.9-Setup.exe"
-    updater.launch_installer = lambda path, silent=False: _ucalls["launch"].append(silent) or (True, "launched")
+    updater._spawn_upgrade_runner = lambda path, silent=True: _ucalls["launch"].append(silent) or True
     try:
         # Legacy opt-out modes can no longer stay behind: every mode forces
         # download + silent install of the newest release.
@@ -413,7 +413,7 @@ try:
         _s = db.get_settings()
         assert _s["auto_update_mode"] == "install" and _s["update_manifest_url"] == updater.DEFAULT_MANIFEST_URL, _s
     finally:
-        updater.check, updater.download_installer, updater.launch_installer, \
+        updater.check, updater.download_installer, updater._spawn_upgrade_runner, \
             updater._is_windows, updater._remote_source_version, updater._best_local, \
             account.server_exposed = _u_orig
         updater._forced_launched.clear(); updater._forced_warned.clear()
@@ -465,6 +465,30 @@ try:
     assert _js.count("att.onclick = toggleAgent") == 1, "top bar is the one local start/pause control"
     assert "_agentToggleBusy" in _js and 'await api("/api/agent")' in _js.split("async function toggleAgent", 1)[1][:1500], \
         "toggle must decide from a fresh /api/agent read, not cached dashboard state"
+
+    # close-first upgrade runner: waits for this PID to exit, then launches installer
+    _pop = {}
+    _orig_popen = updater.subprocess.Popen
+    _orig_iswin = updater._is_windows
+    _orig_supp = account.server_exposed
+    updater._is_windows = lambda: True
+    account.server_exposed = lambda: False
+    _fake_exe = tmp / "JobPilotAI-v9.9.9-Setup.exe"; _fake_exe.write_bytes(b"MZ")
+    def _fake_popen(args, **kw):
+        _pop["args"] = args; _pop["kw"] = kw
+        return object()
+    updater.subprocess.Popen = _fake_popen
+    try:
+        assert updater._spawn_upgrade_runner(str(_fake_exe), silent=True) is True
+        _cmd = " ".join(str(x) for x in _pop["args"])
+        assert "Wait-Process" in _cmd and str(os.getpid()) in _cmd and "VERYSILENT" in _cmd and str(_fake_exe) in _cmd, _cmd
+        assert updater._spawn_upgrade_runner(str(_fake_exe), silent=False) is True
+        assert "VERYSILENT" not in " ".join(str(x) for x in _pop["args"])
+        assert updater._spawn_upgrade_runner(str(tmp / "nope.exe")) is False
+    finally:
+        updater.subprocess.Popen = _orig_popen
+        updater._is_windows = _orig_iswin
+        account.server_exposed = _orig_supp
 
     linked.revoke_admin_token()
     assert not linked.has_admin_token() and not linked.verify_admin_token(tok)

@@ -1,4 +1,4 @@
-JobPilot AI v1.1.43 - quick start
+JobPilot AI v1.1.44 - quick start
 ================================
 
 1. Double-click JobPilotAI.exe
@@ -20,6 +20,12 @@ JobPilot AI v1.1.43 - quick start
    and scoring real jobs immediately, and keeps working when you close
    the browser. Use the Start/Pause button (top bar) and the pulse icon
    (status + what's running now) anytime.
+
+v1.1.44 adds: upgrades now close the app FIRST (files unlocked), then run the
+installer, which relaunches the upgraded app — for forced, manual, and
+remote-admin upgrades alike. Also pins the release toolchain to the proven
+PyInstaller 6.17.0 / Python 3.13.7 (v1.1.43's CI build failed at launch with a
+bootloader security-validation error and was pulled as a prerelease).
 
 v1.1.43 adds: exactly one local Start/Pause agent control (top bar — the
 duplicate Overview/panel/Cloud Hub toggles are gone), and pausing now really

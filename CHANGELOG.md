@@ -1,5 +1,21 @@
 # Changelog
 
+## v1.1.44 - Close the app before upgrading; pinned release toolchain
+
+### Fixed
+- **Upgrades close the app first, then install, then relaunch:** forced
+  auto-upgrades, manual "Upgrade now", and remote-admin installs now detach a
+  small runner that waits for the JobPilot process to fully exit (files
+  unlocked — nothing is replaced under a running exe) before launching the
+  installer; Inno's postinstall step relaunches the upgraded app. Previously
+  the installer was launched first and the app closed seconds later, racing
+  file replacement.
+- **Release toolchain pinned to the proven combo** (PyInstaller 6.17.0 +
+  Python 3.13.7 in `release.yml`): v1.1.43's CI build (PyInstaller 6.22.3)
+  died at launch with "Security validation failure: unexpected name of
+  application's home directory!" and was pulled from `releases/latest`
+  (marked prerelease). Clients on v1.1.42 go straight to v1.1.44.
+
 ## v1.1.43 - One local agent control; pausing really stops in-flight work
 
 ### Fixed

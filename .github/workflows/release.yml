@@ -40,9 +40,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # Pinned to the locally proven toolchain: PyInstaller 6.22.x builds a
+      # bootloader that dies at launch with "Security validation failure:
+      # unexpected name of application's home directory!" (hit by v1.1.43,
+      # pulled as a prerelease). 6.17.0 + Python 3.13.7 is the known-good combo.
       - uses: actions/setup-python@v7
         with:
-          python-version: "3.13"
+          python-version: "3.13.7"
 
       - name: Resolve + verify version
         id: ver
@@ -61,7 +65,7 @@ jobs:
           Write-Host "Release version: $ver"
 
       - name: Install build dependencies
-        run: python -m pip install --upgrade pip pyinstaller pymupdf python-docx cryptography Pillow playwright pytesseract
+        run: python -m pip install --upgrade pip "pyinstaller==6.17.0" pymupdf python-docx cryptography Pillow playwright pytesseract
 
       - name: Build app executable (PyInstaller)
         run: pyinstaller JobPilotAI.spec --noconfirm

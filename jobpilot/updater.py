@@ -359,6 +359,36 @@ def launch_installer(installer_path, silent=False):
                   "and the upgraded app reopens automatically with a success message.")
 
 
+def _spawn_upgrade_runner(installer_path, silent=True):
+    """Detach a waiter that launches the installer only AFTER this app
+    process has fully exited — files are never replaced under a running exe.
+    The waiter (hidden PowerShell) outlives the app, waits for this PID to
+    exit, then starts the installer; Inno's postinstall [Run] step relaunches
+    the upgraded app. Returns True when spawned — the caller should then shut
+    the app down promptly. Returns False without side effects when the
+    runner cannot be detached (caller leaves the app running and retries)."""
+    if not _is_windows() or not installer_supported():
+        return False
+    p = Path(installer_path)
+    if not p.is_file():
+        return False
+    args = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" if silent else ""
+    exe = str(p).replace("'", "''")
+    ps = ("$ErrorActionPreference='SilentlyContinue'; "
+          f"Wait-Process -Id {os.getpid()} -Timeout 90; "
+          "Start-Sleep -Seconds 2; "
+          f"Start-Process '{exe}'" + (f" -ArgumentList '{args}'" if args else ""))
+    try:
+        subprocess.Popen(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+             "-WindowStyle", "Hidden", "-Command", ps],
+            close_fds=True,
+            creationflags=_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP)
+        return True
+    except Exception:
+        return False
+
+
 # -- automatic checks ---------------------------------------------------------
 # FORCED updates: every background pass checks the release feed and, when a
 # newer version exists, downloads + silently installs it and restarts (data
@@ -452,16 +482,23 @@ def auto_check_once(settings=None, shutdown_fn=None):
                         f"{type(e).__name__}: {e}")
         return res
     if installer:
-        started, detail = launch_installer(installer, silent=True)
-        db.log_activity("update", f"Forced upgrade to v{latest}", detail)
-        if started:
+        # Close FIRST, install SECOND: the detached runner waits for this
+        # process to exit before launching the installer (files unlocked),
+        # and Inno's postinstall step relaunches the upgraded app.
+        if _spawn_upgrade_runner(installer, silent=True):
             _forced_launched.add(latest)
+            db.log_activity("update", f"Forced upgrade to v{latest}",
+                            "App is closing first so files are unlocked; the installer then runs silently "
+                            "and relaunches the upgraded app (your data is kept).")
             if shutdown_fn:
-                def _later():
-                    time.sleep(4)
+                def _close_now():
+                    time.sleep(1)
                     try: shutdown_fn()
                     except Exception: pass
-                threading.Thread(target=_later, daemon=True, name="jobpilot-auto-update-shutdown").start()
+                threading.Thread(target=_close_now, daemon=True, name="jobpilot-auto-update-close").start()
+        else:
+            db.log_activity("update", f"Forced upgrade to v{latest} could not start",
+                            "The close-first upgrade runner could not be detached — nothing was closed; the next background check retries.")
     else:
         _warn_once("no-installer", f"Forced upgrade to v{latest} has no installer",
                    "The release feed named no Setup.exe asset — publish the installer with the GitHub Release.")

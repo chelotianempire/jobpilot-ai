@@ -412,11 +412,15 @@ def _admin_install_update(body, server):
             latest = res.get("latest", "")
     except Exception as e:
         return False, f"update download failed: {type(e).__name__}: {e}"[:400], res
-    started, detail = updater.launch_installer(installer, silent=True)
-    if not started: return False, detail, res
+    if not updater._spawn_upgrade_runner(installer, silent=True):
+        return False, "could not detach the close-first upgrade runner — installer not launched, app left running", res
+    detail = (f"Remote upgrade to v{latest}: app closing first so files are unlocked, "
+              "then silent install + relaunch (data kept).")
     db.log_activity("update", f"Admin remote upgrade to v{latest}", detail)
     def _shutdown():
-        time.sleep(4)
+        time.sleep(1)
+        try: AGENT.request_scan_stop()
+        except Exception: pass
         try: AGENT.request_stop()
         except Exception: pass
         try: server.shutdown()
@@ -1200,14 +1204,21 @@ class Handler(BaseHTTPRequestHandler):
                     installer = updater.download_installer(res["installer_url"], res["latest"])
             except Exception as e:
                 return self._err(f"update download failed: {type(e).__name__}: {e}"[:400])
-            started, detail = updater.launch_installer(installer)
-            if not started: return self._err(detail)
+            # Close first, install second: the detached runner waits for this
+            # process to exit, then opens the installer (files unlocked);
+            # Inno's postinstall step relaunches the upgraded app.
+            if not updater._spawn_upgrade_runner(installer, silent=False):
+                return self._err("could not schedule the close-first upgrade runner — installer not launched, app left running")
+            detail = (f"JobPilot is closing now; the v{res['latest']} installer opens next — "
+                      "follow its steps, your data is kept, and the upgraded app reopens automatically.")
             db.log_activity("update", f"Upgrading to v{res['latest']}", detail)
             notify.push("update", f"Upgrading to v{res['latest']}…",
-                        "The installer is open — follow its steps. JobPilot closes now and reopens upgraded with a success message.", "settings")
+                        "JobPilot is closing first (files unlocked), then the installer opens. Follow its steps — the upgraded app reopens with a success message.", "settings")
             srv = self.server
             def _shutdown():
-                time.sleep(4)
+                time.sleep(1)
+                try: AGENT.request_scan_stop()
+                except Exception: pass
                 try: AGENT.request_stop()
                 except Exception: pass
                 try: srv.shutdown()

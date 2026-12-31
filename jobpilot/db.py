@@ -104,9 +104,10 @@ def init_schema(c):
       apply_url TEXT DEFAULT '',
       source TEXT DEFAULT '', published_at TEXT DEFAULT '', closing_at TEXT DEFAULT '',
       discovered_at TEXT, last_verified TEXT DEFAULT '', status TEXT DEFAULT 'discovered',
-      dedupe_key TEXT UNIQUE, fingerprint TEXT DEFAULT '', enriched_at TEXT DEFAULT '',
+      dedupe_key TEXT DEFAULT '', fingerprint TEXT DEFAULT '', enriched_at TEXT DEFAULT '',
       pipeline_state TEXT DEFAULT 'active', state_reason TEXT DEFAULT '', state_at TEXT DEFAULT '',
-      next_check_at TEXT DEFAULT '', last_seen_at TEXT DEFAULT '');
+      next_check_at TEXT DEFAULT '', last_seen_at TEXT DEFAULT '', profile_id TEXT DEFAULT '',
+      UNIQUE(dedupe_key, profile_id));
     CREATE TABLE IF NOT EXISTS matches(id TEXT PRIMARY KEY, job_id TEXT, score INTEGER,
       band TEXT, explanation TEXT DEFAULT '[]', missing TEXT DEFAULT '[]',
       recommendation TEXT, model_version TEXT DEFAULT 'local-rules-1', created_at TEXT,
@@ -127,7 +128,7 @@ def init_schema(c):
     CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY, application_id TEXT DEFAULT '',
       external_id TEXT UNIQUE, sender TEXT DEFAULT '', subject TEXT DEFAULT '',
       excerpt TEXT DEFAULT '', category TEXT DEFAULT 'Other', received_at TEXT DEFAULT '',
-      deadline TEXT DEFAULT '', origin TEXT DEFAULT '', created_at TEXT);
+      deadline TEXT DEFAULT '', origin TEXT DEFAULT '', created_at TEXT, profile_id TEXT DEFAULT '');
     CREATE TABLE IF NOT EXISTS activity(id TEXT PRIMARY KEY, kind TEXT, title TEXT,
       detail TEXT DEFAULT '', is_read INTEGER DEFAULT 0, created_at TEXT);
     CREATE TABLE IF NOT EXISTS agent_runs(id TEXT PRIMARY KEY, started_at TEXT, finished_at TEXT DEFAULT '',
@@ -179,6 +180,7 @@ def init_schema(c):
                    "ALTER TABLE activity ADD COLUMN profile_id TEXT DEFAULT ''",
                    "ALTER TABLE matches ADD COLUMN profile_id TEXT DEFAULT ''",
                    "ALTER TABLE agent_runs ADD COLUMN profile_id TEXT DEFAULT ''",
+                   "ALTER TABLE messages ADD COLUMN profile_id TEXT DEFAULT ''",
                    "ALTER TABLE documents ADD COLUMN profile_ref TEXT DEFAULT 'main'",
                    "ALTER TABLE person_profiles ADD COLUMN settings TEXT DEFAULT ''",
                    # Standalone per-profile accounts (v1.1.38): each non-main
@@ -194,6 +196,12 @@ def init_schema(c):
         for _t in ("jobs", "applications", "activity", "agent_runs"):
             c.execute(f"UPDATE {_t} SET profile_id='main' WHERE profile_id='' OR profile_id IS NULL")
         c.execute("UPDATE matches SET profile_id=COALESCE((SELECT profile_id FROM jobs WHERE jobs.id=matches.job_id),'main') WHERE profile_id='' OR profile_id IS NULL")
+        try:
+            for _r in c.execute("SELECT id,title,company,url FROM jobs WHERE dedupe_key='' OR dedupe_key IS NULL"):
+                _d = dict(_r)
+                c.execute("UPDATE jobs SET dedupe_key=? WHERE id=?", (dedupe_key(_d), _d["id"]))
+        except Exception:
+            pass
         _rebuild_profile_unique(c)
     except Exception:
         pass
@@ -207,19 +215,23 @@ def init_schema(c):
 
 
 def _rebuild_profile_unique(c):
-    """Replace legacy UNIQUE(job_id) on applications/matches with
-    UNIQUE(job_id, profile_id) so each workspace can hold its own
-    application/score for the same listing. No-op when already rebuilt."""
+    """Replace legacy UNIQUE(job_id) on applications/matches and
+    UNIQUE(dedupe_key) on jobs with per-workspace uniqueness
+    (UNIQUE(job_id, profile_id) / UNIQUE(dedupe_key, profile_id)) so each
+    account has its OWN job pool (bucket), scores and applications for the
+    same listing. No-op when already rebuilt."""
     def _unique_on(tbl, cols):
         for r in c.execute(f"PRAGMA index_list({tbl})"):
             if r[2] and [x[2] for x in c.execute(f"PRAGMA index_info({r[1]})")] == cols:
                 return True
         return False
-    for tbl in ("applications", "matches"):
-        if _unique_on(tbl, ["job_id", "profile_id"]):
+    for tbl, ucols in (("applications", ["job_id", "profile_id"]),
+                       ("matches", ["job_id", "profile_id"]),
+                       ("jobs", ["dedupe_key", "profile_id"])):
+        if _unique_on(tbl, ucols):
             continue
         cols = [r[1] for r in c.execute(f"PRAGMA table_info({tbl})")]
-        if "job_id" not in cols:
+        if ucols[0] not in cols:
             continue
         parts = []
         for _cid, name, typ, _nn, dflt, pk in c.execute(f"PRAGMA table_info({tbl})"):
@@ -236,7 +248,7 @@ def _rebuild_profile_unique(c):
             parts.append("profile_id TEXT DEFAULT ''")
             cols = cols + ["profile_id"]
         collist = ", ".join(cols)
-        c.execute(f"CREATE TABLE {tbl}_new({', '.join(parts)}, UNIQUE(job_id, profile_id))")
+        c.execute(f"CREATE TABLE {tbl}_new({', '.join(parts)}, UNIQUE({', '.join(ucols)}))")
         c.execute(f"INSERT OR IGNORE INTO {tbl}_new({collist}) SELECT {collist} FROM {tbl}")
         c.execute(f"DROP TABLE {tbl}")
         c.execute(f"ALTER TABLE {tbl}_new RENAME TO {tbl}")
@@ -632,7 +644,7 @@ DEFAULT_SETTINGS = {
 # configures their own email, exactly as a fresh install behaves. Everything
 # else (account, tunnel, AI models, sources, automation) stays account-wide.
 PROFILE_SETTING_KEYS = ["smtp_host", "smtp_port", "smtp_from", "smtp_user", "smtp_pass", "smtp_tls",
-                        "email_signature", "imap_host", "imap_port", "imap_user", "imap_pass",
+                        "email_signature", "imap_host", "imap_port", "imap_user", "imap_pass", "imap_watermark",
                         "gmail_client_id", "gmail_client_secret", "gmail_refresh_token", "report_email",
                         # Cloud tunnel is per-profile too (v1.1.52): other profiles
                         # don't auto-share the main account's tunnel unless main
@@ -649,7 +661,7 @@ PROFILE_SETTING_KEYS = ["smtp_host", "smtp_port", "smtp_from", "smtp_user", "smt
 
 # Preference keys seeded from DEFAULT_SETTINGS for a new profile (then the
 # profile's own independent values); identity keys start blank instead.
-_PROFILE_PREF_KEYS = {"beginner_mode", "agent_interval", "run_limit_minutes", "notifications",
+_PROFILE_PREF_KEYS = {"beginner_mode", "agent_interval", "run_limit_minutes", "notifications", "imap_watermark",
                       "skills_coverage_pct", "form_autosubmit_enabled", "form_daily_cap",
                       "daily_report_time", "cloud_report_enabled",
                       "sources", "custom_sources", "career_pages"}
@@ -1196,7 +1208,9 @@ def _upsert_job_impl(job):
     """Returns (job_id, is_new). Cross-site duplicates resolve to the
     existing job row, so one listing can never become two applications."""
     key = dedupe_key(job)
-    ex = row("SELECT id, description FROM jobs WHERE dedupe_key=?", (key,))
+    _pid = _active_pid_fast()
+    ex = row("SELECT id, description FROM jobs WHERE dedupe_key=? AND (profile_id=? OR ((profile_id='' OR profile_id IS NULL) AND ?='main'))",
+             (key, _pid, _pid))
     ts = now_iso()
     if ex:
         # Prefer the longer description (detail enrichment), but let a clean
@@ -1222,7 +1236,7 @@ def _upsert_job_impl(job):
     # Cross-site duplicate check (same listing, different board/URL).
     # Light first pass (no descriptions); fetch text only for real candidates.
     nt = _title_tokens(job.get("title",""))
-    for old in rows("SELECT id,title,company,location,apply_email,apply_url FROM jobs"):
+    for old in rows("SELECT id,title,company,location,apply_email,apply_url FROM jobs WHERE (profile_id=? OR ((profile_id='' OR profile_id IS NULL) AND ?='main'))", (_pid, _pid)):
         if not _company_compat(old.get("company",""), job.get("company","")): continue
         ot = _title_tokens(old.get("title",""))
         if ot != nt and _jaccard(ot, nt) < 0.85: continue

@@ -3416,9 +3416,10 @@ assert db.row("SELECT id FROM jobs WHERE url=?", ("https://probe.example/beginne
 assert db.row("SELECT id FROM jobs WHERE url=?", ("https://probe.example/beginner-ambiguous",)) is None
 assert "2 non-beginner skipped (Beginner mode)" in (_beginner_scan.get("detail") or ""), _beginner_scan
 
-# Per-workspace scan isolation: a listing main already applied to is a FRESH
-# candidate for a second profile (own score + own application), while main's
-# own console still sees it as applied.
+# Per-account job pools: a listing main already applied to is a FRESH
+# candidate for a second profile — upserted into HER OWN job row (own
+# bucket), scored and applied there — while main's row/console are untouched
+# and still see it as applied.
 _fresh_pj, _fresh_new = db.upsert_job({"title": "Accountant", "company": "FreshGateCo",
     "url": "https://probe.example/fresh-gate-1", "description": "Accountant role with Excel, QuickBooks and accounting in Nairobi.",
     "requirements": "", "location": "Nairobi, Kenya", "arrangement": "On-site", "salary": "$6,000",
@@ -3459,29 +3460,69 @@ _second = db.create_profile("Fresh Person", {"full_name": "Fresh Person", "email
     "skills": "Excel, Accounting, QuickBooks", "target_titles": "Accountant"})
 db.switch_profile(_second["id"])
 assert _agent_mod._job_fresh_skip(dict(_fresh_dict))[0] == ""  # second workspace: fresh candidate
-_res_fresh = _agent_mod.AGENT._score_and_maybe_apply(_fresh_pj, db.get_profile(), db.get_settings())
-_app2 = db.row("SELECT * FROM applications WHERE job_id=? AND profile_id=?", (_fresh_pj, _second["id"]))
-_match2 = db.row("SELECT * FROM matches WHERE job_id=? AND profile_id=?", (_fresh_pj, _second["id"]))
+# Own bucket: the same listing upserts to HER OWN job row, never main's row.
+_fresh_own, _fresh_own_new = db.upsert_job({"title": "Accountant", "company": "FreshGateCo",
+    "url": "https://probe.example/fresh-gate-1", "description": "Accountant role with Excel, QuickBooks and accounting in Nairobi.",
+    "requirements": "", "location": "Nairobi, Kenya", "arrangement": "On-site", "salary": "$6,000",
+    "apply_email": "jobs@freshgate.example", "source": "ProbeFresh", "published_at": _today_iso})
+assert _fresh_own_new and _fresh_own != _fresh_pj
+assert (db.row("SELECT profile_id FROM jobs WHERE id=?", (_fresh_own,)) or {}).get("profile_id") == _second["id"]
+assert db.upsert_job({"title": "Accountant", "company": "FreshGateCo",
+                      "url": "https://probe.example/fresh-gate-1"}) == (_fresh_own, False)  # same bucket: same row
+_res_fresh = _agent_mod.AGENT._score_and_maybe_apply(_fresh_own, db.get_profile(), db.get_settings())
+_app2 = db.row("SELECT * FROM applications WHERE job_id=? AND profile_id=?", (_fresh_own, _second["id"]))
+_match2 = db.row("SELECT * FROM matches WHERE job_id=? AND profile_id=?", (_fresh_own, _second["id"]))
 assert _app2 and _match2, (_res_fresh, _app2, _match2)
+assert not db.row("SELECT * FROM matches WHERE job_id=? AND profile_id=?", (_fresh_pj, _second["id"]))  # main's row untouched
 # Scored-once-but-gate-rejected listing: quietly "seen" next scan (no
 # re-score / re-logged rejection every scan), until a new employer email.
 assert _agent_mod._job_fresh_skip(dict(_gate_dict))[0] == ""
-_agent_mod.AGENT._score_and_maybe_apply(_gate_pj, db.get_profile(), db.get_settings())
-assert db.row("SELECT * FROM matches WHERE job_id=? AND profile_id=?", (_gate_pj, _second["id"]))
-assert not db.row("SELECT * FROM applications WHERE job_id=? AND profile_id=?", (_gate_pj, _second["id"]))
-assert _agent_mod._job_fresh_skip(dict(_gate_dict))[0] == "seen"
+_gate_own, _gate_own_new = db.upsert_job({"title": "Registered Nurse", "company": "GateCo",
+    "url": "https://probe.example/fresh-gate-2", "description": "Registered Nurse needed for ward duties, patient care and nursing care plans in Nairobi. Nursing diploma required.",
+    "requirements": "", "location": "Nairobi, Kenya", "arrangement": "On-site", "salary": "$6,000",
+    "apply_email": "jobs@gateco.example", "source": "ProbeFresh", "published_at": _today_iso})
+assert _gate_own_new and _gate_own != _gate_pj
+_agent_mod.AGENT._score_and_maybe_apply(_gate_own, db.get_profile(), db.get_settings())
+assert db.row("SELECT * FROM matches WHERE job_id=? AND profile_id=?", (_gate_own, _second["id"]))
+assert not db.row("SELECT * FROM applications WHERE job_id=? AND profile_id=?", (_gate_own, _second["id"]))
+assert _agent_mod._job_fresh_skip(dict(_gate_dict))[0] == "reviewed"  # her OWN row: owner cooldown next scan
 _gate_reopen = dict(_gate_dict); _gate_reopen["apply_email"] = "newjobs@gateco.co.ke"
 assert _agent_mod._job_fresh_skip(_gate_reopen)[0] == ""
 # Producer relevance gate: only her target roles enter scoring at all.
 assert _agent_mod._profile_relevant(db.get_profile(), dict(_fresh_dict)) is True
 assert _agent_mod._profile_relevant(db.get_profile(), dict(_gate_dict)) is False
 assert _agent_mod._profile_relevant(db.get_profile(), {"title": "Vacancies", "description": ""}) is True  # generic: enrichment decides
+assert _agent_mod.discovery.profession_relevant(db.get_profile(), {"title": "Human Resources Assistant", "description": "HR administration role supporting staff"}) is False
+assert _agent_mod.discovery.profession_relevant(db.get_profile(), {"title": "Junior Finance Officer", "description": "Finance role in Nairobi"}) is True
+assert _agent_mod.discovery.profession_relevant(db.get_profile(), {"title": "Associate I Accounts", "description": "Accounts role"}) is True  # accountant cluster: significant words
+# Unrelated own-bucket jobs auto-discard from discovery; applied rows and
+# other accounts' rows are never touched.
+assert _agent_mod._auto_discard_unrelated(_gate_own, "auto-discarded from discovery: outside target roles") is True
+assert (db.row("SELECT status,pipeline_state FROM jobs WHERE id=?", (_gate_own,)) or {}).get("status") == "discarded"
+assert _agent_mod._auto_discard_unrelated(_fresh_own, "x") is False  # carries her application
+assert _agent_mod._auto_discard_unrelated(_gate_pj, "x") is False  # main's row, not her bucket
+assert (db.row("SELECT status FROM jobs WHERE id=?", (_gate_pj,)) or {}).get("status") != "discarded"
+# Inbox matching is workspace-scoped: replies never link to another
+# account's application.
+assert _agent_mod.AGENT._match_message({"subject": "Re: Clinic Nurse", "sender": "hr@fuco.example"}) == ""
+assert _agent_mod.AGENT._match_message({"subject": "Re: Accountant application", "sender": "jobs@freshgate.example"}) == _app2["id"]
 # Follow-up nudges are the ACTIVE workspace's only: main's submitted app must
 # not be flagged (or logged to her activity) while she is active.
 _agent_mod.AGENT._followup_nudges()
 _fu_app = db.row("SELECT status, followup_notified FROM applications WHERE id='fu-app-main'")
 assert _fu_app["status"] == "Submitted" and not _fu_app["followup_notified"], _fu_app
 assert not db.row("SELECT id FROM activity WHERE profile_id=? AND title LIKE '%Follow-up due: Clinic Nurse%'", (_second["id"],))
+# Switch-refresh polls the ACTIVE profile only (stubbed — no network).
+from jobpilot import api as _api_mod
+_seen_poll = {}
+_agent_mod.AGENT._poll_inbox = lambda s=None: _seen_poll.setdefault("pid", db.active_profile_id())
+try:
+    _api_mod._refresh_active_profile_now()
+finally:
+    del _agent_mod.AGENT.__dict__["_poll_inbox"]
+assert _seen_poll.get("pid") == _second["id"]
+_fu_app = db.row("SELECT status FROM applications WHERE id='fu-app-main'")
+assert _fu_app["status"] == "Submitted", _fu_app  # refresh follow-ups are scoped too
 # Rescore touches only her visible jobs: the one she applied to, not main's pool.
 _rescore_ids = []
 _agent_mod.AGENT._score_and_maybe_apply = lambda jid, p, s: _rescore_ids.append(jid)
@@ -3489,9 +3530,9 @@ try:
     _agent_mod.AGENT.rescore_all()
 finally:
     del _agent_mod.AGENT.__dict__["_score_and_maybe_apply"]
-assert _fresh_pj in _rescore_ids and _gate_pj not in _rescore_ids and _fu_pj not in _rescore_ids, _rescore_ids
+assert _fresh_own in _rescore_ids and _fresh_pj not in _rescore_ids and _gate_pj not in _rescore_ids and _fu_pj not in _rescore_ids, _rescore_ids
 db.switch_profile("main")
-assert _agent_mod._job_fresh_skip(dict(_gate_dict))[0] == "reviewed"  # main: owner cooldown semantics unchanged
+assert _agent_mod._job_fresh_skip(dict(_gate_dict))[0] == "applied"  # main's OWN row: her score never touched it
 _agent_mod.AGENT._followup_nudges()
 _fu_app = db.row("SELECT status, followup_notified FROM applications WHERE id='fu-app-main'")
 assert _fu_app["status"] == "Follow-up due" and _fu_app["followup_notified"], _fu_app
@@ -4203,7 +4244,7 @@ import sqlite3 as _mig_sq
 _mig_path = tmp / "old-shape.db"
 _mig = _mig_sq.connect(str(_mig_path))
 _mig.executescript("""
-CREATE TABLE jobs(id TEXT PRIMARY KEY, title TEXT, company TEXT, url TEXT, profile_id TEXT DEFAULT '');
+CREATE TABLE jobs(id TEXT PRIMARY KEY, title TEXT, company TEXT, url TEXT, dedupe_key TEXT UNIQUE, profile_id TEXT DEFAULT '');
 CREATE TABLE matches(id TEXT PRIMARY KEY, job_id TEXT UNIQUE, score INTEGER, band TEXT,
   explanation TEXT DEFAULT '[]', missing TEXT DEFAULT '[]', recommendation TEXT,
   model_version TEXT DEFAULT 'local-rules-1', created_at TEXT, scope TEXT DEFAULT 'unknown');
@@ -4212,7 +4253,7 @@ CREATE TABLE applications(id TEXT PRIMARY KEY, job_id TEXT UNIQUE, status TEXT, 
   attachments TEXT DEFAULT '[]', provider_ref TEXT DEFAULT '', artifact_path TEXT DEFAULT '',
   prepared_at TEXT DEFAULT '', submitted_at TEXT DEFAULT '', followup_notified TEXT DEFAULT '',
   origin TEXT DEFAULT '', created_at TEXT, updated_at TEXT, profile_id TEXT DEFAULT '');
-INSERT INTO jobs(id,title,company,url,profile_id) VALUES('mig-job-1','Accountant','MigCo','https://example.com/mig-1','');
+INSERT INTO jobs(id,title,company,url,dedupe_key,profile_id) VALUES('mig-job-1','Accountant','MigCo','https://example.com/mig-1','https://example.com/mig-1','');
 INSERT INTO matches(id,job_id,score,band,recommendation,created_at) VALUES('mig-match-1','mig-job-1',80,'Good','eligible','2026-01-01T00:00:00Z');
 INSERT INTO applications(id,job_id,status,method,recipient,subject,body,created_at,updated_at,profile_id)
   VALUES('mig-app-1','mig-job-1','Prepared','email','jobs@mig.example','s','b','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','');
@@ -4241,6 +4282,8 @@ try:
     _mig2 = _mig_sq.connect(str(_mig_path))
     _mig_uq = [[_x[2] for _x in _mig2.execute(f"PRAGMA index_info({_r[1]})")] for _r in _mig2.execute("PRAGMA index_list(applications)") if _r[2]]
     assert ["job_id", "profile_id"] in _mig_uq, _mig_uq
+    _mig_uq_jobs = [[_x[2] for _x in _mig2.execute(f"PRAGMA index_info({_r[1]})")] for _r in _mig2.execute("PRAGMA index_list(jobs)") if _r[2]]
+    assert ["dedupe_key", "profile_id"] in _mig_uq_jobs, _mig_uq_jobs  # per-account job buckets
     _mig2.close()
 finally:
     try: db._conn.close()

@@ -440,7 +440,30 @@ def _profile_relevant(profile, job):
         return True
     if not (job.get("description") or "").strip() and not (job.get("category") or "").strip():
         return True
-    return discovery.hunt_target(profile, job)
+    return discovery.profession_relevant(profile, job)
+
+
+def _auto_discard_unrelated(job_id, reason):
+    """Tombstone an OWN-bucket listing that does not relate to the active
+    profile's profession, so it leaves discovery entirely (Jobs list,
+    matches, future scans). Never touches another account's row, or a row
+    carrying this profile's application/handoff. Returns True when discarded."""
+    job = db.row("SELECT profile_id FROM jobs WHERE id=?", (job_id,))
+    if not job:
+        return False
+    _pid = db.active_profile_id()
+    if (job.get("profile_id") or "main") != _pid:
+        return False
+    _af, _aa = db.profile_scope("profile_id", "")
+    if db.row(f"SELECT id FROM applications WHERE job_id=? AND ({_af})", [job_id] + list(_aa)):
+        return False
+    if db.row(f"SELECT id FROM handoffs h WHERE h.job_id=? AND EXISTS (SELECT 1 FROM applications a WHERE a.id=h.application_id AND ({_af}))",
+              [job_id] + list(_aa)):
+        return False
+    db.execute("UPDATE jobs SET status='discarded', pipeline_state='discarded', state_reason=?, state_at=?, next_check_at='' WHERE id=?",
+               (str(reason or "")[:300], db.now_iso(), job_id))
+    db.execute(f"DELETE FROM matches WHERE job_id=? AND ({_af})", [job_id] + list(_aa))
+    return True
 
 
 def _job_fresh_skip(job):
@@ -449,22 +472,28 @@ def _job_fresh_skip(job):
     listings never come back. The incoming job dict is patched with a stored
     employer email when one exists, avoiding needless re-enrichment."""
     key = db.dedupe_key(job)
+    fp = db.job_fingerprint(job)
+    # Own bucket first: each account hunts its OWN job pool, so lifecycle
+    # lookups are scoped to the active profile's rows. Other accounts' rows
+    # are consulted only for globally-dead listings + a stored employer
+    # email (below) — never shared into this profile's bucket.
+    _pid_now = db.active_profile_id()
+    _scope = "(profile_id=? OR ((profile_id='' OR profile_id IS NULL) AND ?='main'))"
+    _sargs = [_pid_now, _pid_now]
     found = None
     if key:
-        found = db.row("""SELECT * FROM jobs WHERE dedupe_key=?""", (key,))
-    if not found:
-        fp = db.job_fingerprint(job)
-        if fp:
-            _fp_row = db.row("SELECT * FROM jobs WHERE fingerprint=? AND fingerprint<>'' LIMIT 1", (fp,))
-            # Same title+company in a different city is a different posting —
-            # do not inherit the other city's applied/closed state.
-            if _fp_row and _same_place(job.get("location") or "", _fp_row.get("location") or ""):
-                found = _fp_row
+        found = db.row(f"SELECT * FROM jobs WHERE dedupe_key=? AND {_scope}", [key] + _sargs)
+    if not found and fp:
+        _fp_row = db.row(f"SELECT * FROM jobs WHERE fingerprint=? AND fingerprint<>'' AND {_scope} LIMIT 1", [fp] + _sargs)
+        # Same title+company in a different city is a different posting —
+        # do not inherit the other city's applied/closed state.
+        if _fp_row and _same_place(job.get("location") or "", _fp_row.get("location") or ""):
+            found = _fp_row
     if not found:
         # Cross-site syndication can change the URL; reuse the existing
         # lifecycle decision for an obvious same-role/same-employer listing.
-        for old in db.rows("""SELECT * FROM jobs WHERE COALESCE(pipeline_state,'active')<>'active'
-                              ORDER BY COALESCE(last_seen_at,'') DESC LIMIT 400"""):
+        for old in db.rows(f"SELECT * FROM jobs WHERE COALESCE(pipeline_state,'active')<>'active' AND {_scope} "
+                           "ORDER BY COALESCE(last_seen_at,'') DESC LIMIT 400", _sargs):
             try:
                 if db._is_same_listing(old, job):
                     found = old
@@ -472,7 +501,30 @@ def _job_fresh_skip(job):
             except Exception:
                 continue
     if not found:
-        return "", None
+        other = None
+        if key:
+            other = db.row("SELECT * FROM jobs WHERE dedupe_key=?", (key,))
+        if not other and fp:
+            _fp2 = db.row("SELECT * FROM jobs WHERE fingerprint=? AND fingerprint<>'' LIMIT 1", (fp,))
+            if _fp2 and _same_place(job.get("location") or "", _fp2.get("location") or ""):
+                other = _fp2
+        if not other:
+            for old in db.rows("""SELECT * FROM jobs WHERE COALESCE(pipeline_state,'active')<>'active'
+                                  ORDER BY COALESCE(last_seen_at,'') DESC LIMIT 400"""):
+                try:
+                    if db._is_same_listing(old, job):
+                        other = old
+                        break
+                except Exception:
+                    continue
+        if other:
+            _se = _usable_board_email((other.get("apply_email") or "").strip())
+            if _se and not _usable_board_email((job.get("apply_email") or "").strip()):
+                job["apply_email"] = _se  # reuse the address; the ROW stays unshared
+            _ostate = (other.get("pipeline_state") or "active").strip().lower()
+            if (other.get("status") or "") == "discarded" or _ostate in ("closed", "expired", "discarded"):
+                return _ostate, other  # dead posting for everyone (e.g. user-discarded)
+        return "", other
     stored_email = _usable_board_email((found.get("apply_email") or "").strip())
     incoming_email = _usable_board_email((job.get("apply_email") or "").strip())
     if stored_email and not incoming_email:
@@ -1026,6 +1078,7 @@ class Agent:
         self._scan_gen = 0             # bumped on pause: in-flight scans compare + stop
         self._cloud_pause_reason = ""   # last cloud-executor auto-pause, logged once
         self._lease_lock = threading.Lock()
+        self._inbox_lock = threading.Lock()
         self._lease_pending = None      # latest requested lease publish state
         self._lease_pending_seq = 0
         self._lease_pub_running = False
@@ -1330,11 +1383,13 @@ class Agent:
         settings = db.get_settings(); profile = db.get_profile(); profile["cv_text"] = db.get_cv_text()
         converted = expired = still = blocked = queued = closed_no_email = 0
         threshold = int(settings.get("match_threshold") or profile.get("match_threshold") or 55)
-        apps = db.rows("""SELECT a.id, a.job_id FROM applications a
+        _af, _aa = db.profile_scope("profile_id", "a")
+        apps = db.rows(f"""SELECT a.id, a.job_id FROM applications a
                           WHERE a.method='manual' AND COALESCE(a.submitted_at,'')=''
                             AND a.status NOT IN ('Failed / expired', 'Closed')
                             AND EXISTS (SELECT 1 FROM handoffs h WHERE h.application_id=a.id
-                                        AND COALESCE(h.status,'pending')='pending')""")
+                                        AND COALESCE(h.status,'pending')='pending')
+                            AND ({_af})""", _aa)
         queue = []
         for a in apps:
             job = db.row("SELECT * FROM jobs WHERE id=?", (a["job_id"],))
@@ -2341,6 +2396,11 @@ class Agent:
                             # deliberately widen email enrichment to every
                             # fresh listing, so they keep the old reach.
                             self._pipe_inc("profile_skipped")
+                            _own = db.row("SELECT id FROM jobs WHERE dedupe_key=? AND (profile_id=? OR ((profile_id='' OR profile_id IS NULL) AND ?='main'))",
+                                          (db.dedupe_key(j), db._active_pid_fast(), db._active_pid_fast()))
+                            if _own:
+                                _auto_discard_unrelated(_own["id"],
+                                    f"auto-discarded from discovery: outside {(profile.get('full_name') or 'active profile')} target roles")
                         else:
                             _fresh.append(j)
                             # Recency buckets (24h / 7d / 30d) for reporting;
@@ -2400,7 +2460,8 @@ class Agent:
                             if _em:
                                 j["apply_email"] = _em
                                 continue
-                            _st = db.row("SELECT apply_email FROM jobs WHERE dedupe_key=?", (db.dedupe_key(j),)) or {}
+                            _st = db.row("SELECT apply_email FROM jobs WHERE dedupe_key=? ORDER BY (profile_id=? OR ((profile_id='' OR profile_id IS NULL) AND ?='main')) DESC LIMIT 1",
+                                           [db.dedupe_key(j), db._active_pid_fast(), db._active_pid_fast()]) or {}
                             _em = _usable_board_email((_st.get("apply_email") or "").strip())
                             if _em:
                                 j["apply_email"] = _em
@@ -2588,6 +2649,15 @@ class Agent:
             _ho = None
             if _cloud_mode():
                 try: _ho = self.recheck_manual_queue(auto_send=True)
+                except Exception as _e:
+                    with self._pipe_lock:
+                        self.pipeline["errors"].append(f"handoff-convert: {type(_e).__name__}: {_e}")
+            else:
+                # Local scans likewise keep the ACTIVE profile's manual queue
+                # current: stored-email handoffs convert to awaiting-approval
+                # drafts, week-old no-email handoffs close with guidance —
+                # previously only cloud runs updated handoffs at all.
+                try: _ho = self.recheck_manual_queue(auto_send=False)
                 except Exception as _e:
                     with self._pipe_lock:
                         self.pipeline["errors"].append(f"handoff-convert: {type(_e).__name__}: {_e}")
@@ -2883,11 +2953,18 @@ class Agent:
                 _prep_ok, _prep_why = _local_prepare_ok(job, res, profile)
                 if not _prep_ok:
                     self._pipe_inc("local_gate_skipped")
-                    _mark_fresh_state(job_id, "reviewed",
-                                      "local prepare gate: " + "; ".join(_prep_why[:3]), 24)
-                    db.log_activity("match",
-                                    f"Not auto-prepared (title/requirements gate): {job.get('title','')} at {job.get('company','')}",
-                                    "Local prepare gate: " + "; ".join(_prep_why[:3]))
+                    if (_prep_why and _prep_why[0] == "title does not match your target roles"
+                            and _auto_discard_unrelated(job_id, "auto-discarded from discovery: title outside target roles"
+                                                        + (" — " + "; ".join(_prep_why[:2]) if len(_prep_why) > 1 else ""))):
+                        db.log_activity("match",
+                                        f"Auto-discarded (outside target roles): {job.get('title','')} at {job.get('company','')}",
+                                        "Local profession gate: " + "; ".join(_prep_why[:3]))
+                    else:
+                        _mark_fresh_state(job_id, "reviewed",
+                                          "local prepare gate: " + "; ".join(_prep_why[:3]), 24)
+                        db.log_activity("match",
+                                        f"Not auto-prepared (title/requirements gate): {job.get('title','')} at {job.get('company','')}",
+                                        "Local prepare gate: " + "; ".join(_prep_why[:3]))
                     return res
                 if auto_approve and _is_internship(job):
                     auto_approve = False
@@ -3015,9 +3092,15 @@ class Agent:
 
     # -- inbox / follow-ups -------------------------------------------------------
     def _poll_inbox(self, settings):
+        with self._inbox_lock:
+            return self._poll_inbox_now(settings)
+
+    def _poll_inbox_now(self, settings):
         if not mailer.gmail_connected(settings) and not (
                 settings.get("imap_host") and settings.get("imap_user") and settings.get("imap_pass")):
             return ""
+        _af, _aa = db.profile_scope("profile_id", "a")
+        _actf, _acta = db.profile_scope("profile_id", "")
         # Watermark: only mail newer than the last successful poll is imported,
         # so old employer responses (and already-cleaned noise) never keep
         # reappearing as "new". First ever poll looks back just 2 days.
@@ -3037,8 +3120,8 @@ class Agent:
             # offline stretch does not flood the activity feed.
             _recent = False
             try:
-                _last = db.row("SELECT created_at FROM activity WHERE kind='inbox' "
-                               "AND title LIKE 'Inbox check failed%' ORDER BY created_at DESC LIMIT 1")
+                _last = db.row(f"SELECT created_at FROM activity WHERE kind='inbox' "
+                               f"AND title LIKE 'Inbox check failed%' AND ({_actf}) ORDER BY created_at DESC LIMIT 1", _acta)
                 if _last and _last.get("created_at"):
                     _ts = datetime.fromisoformat(str(_last["created_at"]).replace("Z", "+00:00"))
                     if _ts.tzinfo is None:
@@ -3057,7 +3140,7 @@ class Agent:
             pass
         added = 0
         _known = set()
-        for _a in db.rows("SELECT j.company, j.title FROM applications a JOIN jobs j ON j.id=a.job_id"):
+        for _a in db.rows(f"SELECT j.company, j.title FROM applications a JOIN jobs j ON j.id=a.job_id WHERE ({_af})", _aa):
             if _a.get("company"): _known.add(_a["company"])
             if _a.get("title"): _known.add(_a["title"])
         for m in msgs:
@@ -3069,10 +3152,10 @@ class Agent:
             if cat == "Other":  # Inbox Agent: AI classification when configured
                 ai_cat = llm.classify(settings, m.get("subject",""), m.get("excerpt",""))
                 if ai_cat: cat = ai_cat
-            db.execute("""INSERT INTO messages(id,application_id,external_id,sender,subject,excerpt,category,received_at,origin,created_at)
-              VALUES(?,?,?,?,?,?,?,?,?,?)""",
+            db.execute("""INSERT INTO messages(id,application_id,external_id,sender,subject,excerpt,category,received_at,origin,created_at,profile_id)
+              VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
               (db.new_id(), app_id, m["external_id"], m["sender"], m["subject"], m["excerpt"], cat, m["received_at"],
-               "cloud" if _cloud_mode() else "local", db.now_iso()))
+               "cloud" if _cloud_mode() else "local", db.now_iso(), db.active_profile_id()))
             added += 1
             if cat in ("Interview", "Offer", "Assessment"):
                 db.log_activity("inbox", f"{cat} detected", m["subject"])
@@ -3089,8 +3172,11 @@ class Agent:
         return f"; inbox: {added} new" if added else "; inbox checked"
 
     def _match_message(self, m):
+        # Active workspace only: a reply must never link to (and status-update)
+        # another account's application.
+        _af, _aa = db.profile_scope("profile_id", "a")
         subj = (m.get("subject","") + " " + m.get("sender","")).lower()
-        for a in db.rows("SELECT a.id, j.title, j.company FROM applications a JOIN jobs j ON j.id=a.job_id"):
+        for a in db.rows(f"SELECT a.id, j.title, j.company FROM applications a JOIN jobs j ON j.id=a.job_id WHERE ({_af})", _aa):
             comp = (a.get("company") or "").lower(); title = (a.get("title") or "").lower()
             if (comp and comp in subj) or (title and title in subj):
                 return a["id"]

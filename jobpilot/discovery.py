@@ -1095,6 +1095,45 @@ def hunt_target(profile, job):
     return hits >= 2
 
 
+def profession_relevant(profile, job):
+    """Profession-first relevance of a listing to the ACTIVE profile: an
+    exact target-role phrase in the title/text, or a significant target word
+    (whole token, not a 5-char stem — 'socia' must not match 'Associate')
+    in the title. Deliberately stricter than hunt_target's loose two-stem
+    text rule, which let finance postings mentioning 'support/community/
+    work' rank as a social-work graduate's top matches on additive
+    location/education defaults alone. No target titles saved -> relevant
+    (nothing to judge against)."""
+    if not isinstance(job, dict):
+        return False
+    raw = (profile or {}).get("target_titles", "") if isinstance(profile, dict) else ""
+    if not (raw or "").strip():
+        return True
+    def _norm(s):
+        return re.sub(r"\s+", " ", (s or "").strip().lower().replace("-", " ").replace("&", " and "))
+    phrases = []
+    for s in re.split(r"[,;\n]", raw):
+        _p = _norm(s)
+        if _p and _p not in phrases:
+            phrases.append(_p)
+    for ht in hunt_terms(profile):
+        _hp = _norm(ht)
+        if _hp and _hp not in phrases:
+            phrases.append(_hp)
+    title_l = _norm(job.get("title"))
+    text_l = _norm(" ".join([job.get("title") or "", job.get("description") or job.get("excerpt") or "",
+                             job.get("requirements") or "", job.get("category") or ""]))
+    for ph in phrases:
+        if ph and (ph in title_l or ph in text_l):
+            return True
+    sig = set()
+    for ph in phrases:
+        for w in ph.split():
+            if len(w) >= 3 and w not in _HUNT_GENERIC_WORDS and w not in ("and", "of", "the", "for"):
+                sig.add(w)
+    return bool(sig & set(re.findall(r"[a-z]+", title_l)))
+
+
 def hunt_relevance(profile, job):
     """Cheap pre-score relevance for prioritizing detail-page fetches: target
     title phrase matches weigh most, then profile keyword-stem overlap."""
@@ -1840,8 +1879,9 @@ def _ajiraplex_enrich(job, timeout=15):
     try:
         from . import db as _db
         if getattr(_db, "_conn", None) is not None:
-            row = _db.row("SELECT apply_email, description, closing_at FROM jobs WHERE dedupe_key=?",
-                          (_db.dedupe_key(job),))
+            _pid = _db._active_pid_fast()
+            row = _db.row("SELECT apply_email, description, closing_at FROM jobs WHERE dedupe_key=? ORDER BY (profile_id=? OR ((profile_id='' OR profile_id IS NULL) AND ?='main')) DESC LIMIT 1",
+                          (_db.dedupe_key(job), _pid, _pid))
             em = (row or {}).get("apply_email") or ""
             if em and _clean_email(em) == em and len((row or {}).get("description") or "") >= 250:
                 job["apply_email"] = em

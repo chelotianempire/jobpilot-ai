@@ -1,4 +1,4 @@
-JobPilot AI v1.1.55 - quick start
+JobPilot AI v1.1.56 - quick start
 ================================
 
 1. Double-click JobPilotAI.exe
@@ -20,6 +20,12 @@ JobPilot AI v1.1.55 - quick start
    and scoring real jobs immediately, and keeps working when you close
    the browser. Use the Start/Pause button (top bar) and the pulse icon
    (status + what's running now) anytime.
+
+v1.1.56: each account now has its own job pool — the same listing gets
+separate job rows per profile, so scans, scores and discards never touch
+another account's jobs. Unrelated jobs are auto-discarded from discovery,
+Top Matches and Jobs lead with your own profession, and switching accounts
+refreshes that account's inbox, handoffs and follow-ups.
 
 v1.1.55: a local scan now hunts only the signed-in profile's own target
 roles — no more scoring (and notification spam from) the other profile's

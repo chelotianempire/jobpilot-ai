@@ -9,7 +9,7 @@ from . import account as account_mod
 from . import blockers as blockers_mod
 from . import cloudflare as cf_mod
 from . import cloudsync as cloudsync_mod
-from . import db, documents as docs_mod, formfill, linked as linked_mod, llm, mailer, notify, places, professions as professions_mod, updater
+from . import db, discovery, documents as docs_mod, formfill, linked as linked_mod, llm, mailer, notify, places, professions as professions_mod, updater
 
 _SESSIONS = set()
 def _session_token(headers):
@@ -233,6 +233,15 @@ def dashboard():
     _handf = f"EXISTS (SELECT 1 FROM applications a WHERE a.id=h.application_id AND {_af})"
     recent_order = ("COALESCE(m.score,-1) DESC, j.discovered_at DESC"
                     if (prof.get("skills") or prof.get("full_name")) else "j.discovered_at DESC")
+    _recent = db.rows(f"SELECT j.*, m.score, m.band, m.recommendation FROM jobs j LEFT JOIN matches m ON m.job_id=j.id AND ({_mf}) WHERE COALESCE(j.status,'') NOT IN ('discarded','expired') AND ({_jf}) ORDER BY {recent_order} LIMIT 30", list(_margs) + list(_jargs))
+    if (prof.get("target_titles") or "").strip():
+        # Profession-first Top Matches: additive scores alone floated
+        # unrelated postings (HR/finance for a social-work graduate) to the
+        # top on location/education defaults — only profession-relevant
+        # listings may headline, whatever their raw score.
+        _recent = [j for j in _recent if discovery.profession_relevant(prof, j)][:6]
+    else:
+        _recent = _recent[:6]
     def n(q, a=()):
         r = db.row(q, a); return list(r.values())[0] if r else 0
     return {
@@ -262,7 +271,7 @@ def dashboard():
         "settings": _pub_settings(db.get_settings()),
         "activity": db.rows(f"SELECT * FROM activity WHERE {_actf} ORDER BY created_at DESC LIMIT 12", _actargs),
         "unread": n(f"SELECT COUNT(*) FROM activity WHERE ({_actf}) AND is_read=0", _actargs),
-        "recent_jobs": db.rows(f"SELECT j.*, m.score, m.band, m.recommendation FROM jobs j LEFT JOIN matches m ON m.job_id=j.id AND ({_mf}) WHERE COALESCE(j.status,'') NOT IN ('discarded','expired') AND ({_jf}) ORDER BY {recent_order} LIMIT 6", list(_margs) + list(_jargs)),
+        "recent_jobs": _recent,
         "closing_soon": db.rows(f"SELECT * FROM jobs WHERE ({_j0f}) AND closing_at<>'' AND closing_at>=date('now') ORDER BY closing_at LIMIT 5", _j0args),
     }
 
@@ -370,6 +379,20 @@ def _admin_summary():
                             for a in db.rows("SELECT kind,title,detail,created_at FROM activity ORDER BY created_at DESC LIMIT 20")],
         "issues": issues,
     }
+
+def _refresh_active_profile_now():
+    """After a switch/sign-in: refresh the NEW profile's inbox + follow-ups
+    immediately (background) instead of leaving its Applications/Inbox views
+    stale until the next completed scan. Both helpers are workspace-scoped."""
+    try: AGENT._poll_inbox(db.get_settings())
+    except Exception: pass
+    try: AGENT._followup_nudges()
+    except Exception: pass
+
+
+def _refresh_active_profile_async():
+    threading.Thread(target=_refresh_active_profile_now, daemon=True, name="jobpilot-switch-refresh").start()
+
 
 def _pause_for_signout():
     """Pause local background work for the outgoing profile and release the
@@ -769,7 +792,13 @@ class Handler(BaseHTTPRequestHandler):
                 issue_date,expiry_date,created_at,substr(extracted_text,1,240) AS excerpt FROM documents WHERE {_frag} ORDER BY created_at DESC""", _fargs))
         if path == "/api/jobs":
             _sql, _args = _jobs_query(q)
-            return self._ok(db.rows(_sql, _args))
+            _rows = db.rows(_sql, _args)
+            _prof = db.get_profile()
+            if (_prof.get("target_titles") or "").strip() and q.get("band", [""])[0] != "discarded":
+                # Profession-relevant listings first (score order kept within
+                # each tier); unrelated stored rows remain browsable below.
+                _rows.sort(key=lambda r: (0 if discovery.profession_relevant(_prof, r) else 1, -(r.get("score") or -1)))
+            return self._ok(_rows)
         m = re.match(r"^/api/jobs/([\w-]+)$", path)
         if m:
             job = db.row("SELECT * FROM jobs WHERE id=?", (m.group(1),))
@@ -786,17 +815,20 @@ class Handler(BaseHTTPRequestHandler):
             return self._ok(d) if (d and db.document_visible(d)) else self._err("not found", 404)
         if path == "/api/applications":
             status = q.get("status", [""])[0]
-            sql = """SELECT a.*, j.title, j.company, j.url AS job_url, j.source, m.score
-                     FROM applications a JOIN jobs j ON j.id=a.job_id LEFT JOIN matches m ON m.job_id=j.id WHERE 1=1"""
+            _mf2, _ma2 = db.profile_scope("profile_id", "m")
+            sql = f"""SELECT a.*, j.title, j.company, j.url AS job_url, j.source, m.score
+                     FROM applications a JOIN jobs j ON j.id=a.job_id LEFT JOIN matches m ON m.job_id=j.id AND ({_mf2}) WHERE 1=1"""
             _af2, _aargs2 = db.profile_scope("profile_id", "a")
             sql += f" AND ({_af2})"
-            args = list(_aargs2)
+            args = list(_ma2) + list(_aargs2)
             if status: sql += " AND a.status=?"; args.append(status)
             return self._ok(db.rows(sql + " ORDER BY a.updated_at DESC LIMIT 300", args))
         m = re.match(r"^/api/applications/([\w-]+)$", path)
         if m:
-            a = db.row("""SELECT a.*, j.title, j.company, j.url AS job_url, j.source, j.description AS job_desc, m.score
-                          FROM applications a JOIN jobs j ON j.id=a.job_id LEFT JOIN matches m ON m.job_id=j.id WHERE a.id=?""", (m.group(1),))
+            _mf3, _ma3 = db.profile_scope("profile_id", "m")
+            a = db.row(f"""SELECT a.*, j.title, j.company, j.url AS job_url, j.source, j.description AS job_desc, m.score
+                          FROM applications a JOIN jobs j ON j.id=a.job_id LEFT JOIN matches m ON m.job_id=j.id AND ({_mf3}) WHERE a.id=?""",
+                       list(_ma3) + [m.group(1)])
             if not a or not db.row_visible(a): return self._err("not found", 404)
             a["events"] = db.rows("SELECT * FROM app_events WHERE application_id=? ORDER BY created_at", (a["id"],))
             a["messages"] = db.rows("SELECT * FROM messages WHERE application_id=? ORDER BY created_at", (a["id"],))
@@ -835,20 +867,23 @@ class Handler(BaseHTTPRequestHandler):
                 ORDER BY h.created_at DESC""", _hargs))
         if path == "/api/messages":
             _mf, _margs = db.profile_scope("profile_id", "a")
+            _mpf, _mpa = db.profile_scope("profile_id", "m")
             return self._ok(db.rows(f"""SELECT m.*, j.title AS job_title, j.company AS job_company
                 FROM messages m LEFT JOIN applications a ON a.id=m.application_id
-                LEFT JOIN jobs j ON j.id=a.job_id WHERE ({_mf}) ORDER BY m.created_at DESC LIMIT 200""", _margs))
+                LEFT JOIN jobs j ON j.id=a.job_id WHERE (({_mf}) OR (m.application_id='' AND ({_mpf}))) ORDER BY m.created_at DESC LIMIT 200""",
+                list(_margs) + list(_mpa)))
         if path == "/api/export":
             _dfx, _dax = db.doc_scope()
             _jfx, _jax = db.profile_scope("profile_id", "")
             _afx, _aax = db.profile_scope("profile_id", "a")
             _a0x, _a0ax = db.profile_scope("profile_id", "")
             _actx, _actax = db.profile_scope("profile_id", "")
+            _mfx, _max = db.profile_scope("profile_id", "m")
             data = {"exported_at": db.now_iso(), "profile": db.get_profile(),
                     "documents": db.rows(f"SELECT id,filename,category,size,extraction_status,created_at FROM documents WHERE {_dfx}", _dax),
                     "jobs": db.rows(f"SELECT id,title,company,url,source,discovered_at FROM jobs WHERE {_jfx}", _jax),
                     "applications": db.rows(f"SELECT * FROM applications WHERE {_a0x}", _a0ax),
-                    "messages": db.rows(f"SELECT m.* FROM messages m LEFT JOIN applications a ON a.id=m.application_id WHERE ({_afx}) ORDER BY m.created_at DESC", _aax),
+                    "messages": db.rows(f"SELECT m.* FROM messages m LEFT JOIN applications a ON a.id=m.application_id WHERE (({_afx}) OR (m.application_id='' AND ({_mfx}))) ORDER BY m.created_at DESC", list(_aax) + list(_max)),
                     "activity": db.rows(f"SELECT * FROM activity WHERE {_actx} ORDER BY created_at DESC LIMIT 200", _actax)}
             return self._ok(data)
         # static (only files directly inside static/, no traversal)
@@ -922,6 +957,7 @@ class Handler(BaseHTTPRequestHandler):
             rescoring = False
             if (body or {}).get("rescore") is not False:
                 rescoring = _rescore_background()
+            _refresh_active_profile_async()
             return self._ok({"profiles": _profiles_for_view(self._authed()), "active_id": db.active_profile_id(),
                              "profile": db.get_profile(), "rescoring": rescoring})
         m = re.match(r"^/api/profiles/([\w-]+)$", path)
@@ -1612,6 +1648,7 @@ class Handler(BaseHTTPRequestHandler):
                     _prof = db.switch_profile(_target)
                     _switched = True
                     _rescoring = _rescore_background()
+                    _refresh_active_profile_async()
                     db.log_activity("account", f"Signed in as {(_prof or {}).get('label') or _target}",
                                     "Only this profile runs; jobs are rescoring against it." if _rescoring
                                     else "Only this profile runs.")

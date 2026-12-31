@@ -1,5 +1,43 @@
 # Changelog
 
+## v1.1.56 - Every account has its own job pool (bucket)
+
+### Fixed
+- **Job pools are per-account now.** Jobs carried a global
+  `UNIQUE(dedupe_key)`: one listing row existed per URL, owned by whoever
+  discovered it first, and every other profile scored/applied against that
+  shared row (shared pipeline state, shared Rediscover pool). Jobs now use
+  `UNIQUE(dedupe_key, profile_id)` — existing databases rebuild in place at
+  startup with all rows kept — and upsert/fresh-skip lookups are scoped to
+  the signed-in account's bucket: each profile hunts, stores, scores and
+  discards its OWN job rows for the same listing. Other accounts' rows are
+  consulted only to inherit globally-dead listings (discarded/closed/
+  expired) and a stored employer email. Search rotation and detail-text
+  caching remain shared infrastructure; fetched jobs, scores,
+  applications and pipeline state no longer are.
+- **Profession-first relevance + auto-discard.** Additive scores let
+  unrelated postings (HR/finance for a social-work graduate) top the
+  rankings on location/education defaults, via loose stem matching
+  ('socia' in 'Associate', two generic words anywhere in the text). A
+  strict `profession_relevant` check — exact target-role phrase in
+  title/text, or a significant whole target word in the title — now gates
+  the scan producer, Top Matches headlines only profession-relevant
+  listings, and the Jobs list orders relevant roles first. Unrelated
+  own-bucket listings are auto-discarded (tombstoned) when re-fetched or
+  profession-gate-rejected — never another account's row, and never a row
+  carrying your application/handoff.
+- **Applications/Handoffs/Inbox stay current per account.** Inbox reply
+  matching and the known-employer set are scoped to the active profile (a
+  reply can no longer link to or status-update another account's
+  application); the IMAP watermark is per-profile; imported messages are
+  stamped with the importing profile so unlinked replies stay visible to
+  their owner; local scans now run the manual-handoff recheck for the
+  active profile (stored-email conversions and no-email closures —
+  previously cloud-only); switching/signing in background-refreshes the
+  new profile's inbox and follow-ups immediately instead of waiting for
+  the next completed scan; Applications list/detail scores are scoped to
+  the active profile's match.
+
 ## v1.1.55 - A local scan hunts only the signed-in profile
 
 ### Fixed

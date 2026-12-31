@@ -1,5 +1,56 @@
 # Changelog
 
+## v1.1.42 - New releases are detected online and forced-upgraded on every client
+
+### Fixed
+- **Clients now detect new releases out of the box and must upgrade:** every
+  desktop client polls the official GitHub `releases/latest` feed by default
+  (a blank manifest URL now falls back to it instead of disabling online
+  detection), at startup and every 5 minutes. When a newer release exists the
+  client automatically downloads it and silently installs + restarts (data
+  kept) — the old Off/Notify/Download modes are gone and any legacy stored
+  value is coerced to forced install on read/write, so no install can stay
+  behind (first upgrade to v1.1.42 itself is still manual: run the new
+  Setup.exe once). A running scan is deferred rather than interrupted, failed
+  downloads retry on the next pass, and already-launched versions never loop.
+- **Publishing a release now actually reaches clients:** new
+  `.github/workflows/release.yml` — pushing a `v*.*.*` tag that matches
+  `jobpilot/__init__.py` builds the PyInstaller app + Inno installer on a
+  Windows runner and publishes the GitHub Release with
+  `JobPilotAI-v<version>-Setup.exe` attached (the asset clients poll and
+  forced-install). Manual workflow runs can build only (artifact upload).
+  The installer filename now derives from `AppVersion`, so CI/local builds
+  always agree.
+- **Settings → App updates** now shows the single forced mode and says blank
+  manifest = official releases feed; `check()` reports `forced`,
+  `manifest_url`, and `update_source` (local/online/git), and manifest
+  fetches use the saved GitHub token when present (avoids the anonymous
+  API rate limit). Server deployments still update by redeploying only.
+
+## v1.1.41 - Switch accounts via pause + sign-out, clearer profile labels, strict local/cloud exclusion
+
+### Fixed
+- **Selecting another profile account now pauses + signs out first:** the sidebar
+  switcher and the "Sign out & sign in as this account" button no longer swap
+  profiles silently while you are signed in. They refuse mid-scan, pause the
+  local agent, drop queued auto-sends, release the desktop executor lease, and
+  sign you out (the lock screen preselects the requested account); only after
+  you enter that profile's own password does `POST /api/unlock` activate it
+  (atomically, with a single background rescore). Signing out from Settings
+  uses the same pause-first cleanup.
+- **Local and cloud can never run together:** besides the startup check, the
+  agent supervisor now checks the GitHub cloud schedule/run at runtime and
+  auto-pauses the local agent (clearing any stale local executor lease) as soon
+  as the cloud is active; the lease heartbeat clears stale leases too, and
+  local rescores refuse while the cloud is the executor. Status labels now say
+  explicitly which executor is active and that the local agent is paused
+  because the cloud is active.
+- **No more confusing "same account login" / "● active" wording:** the sidebar
+  now says "Signed-in profile · one account at a time", profile rows show
+  "Signed in" / "Signed out" (separate from the local/cloud agent status),
+  and the lock-screen picker marks the current account as "(signed in)".
+  Requires the app password lock to be enabled to switch accounts.
+
 ## v1.1.40 - Sign-in screen subtitle follows the picked profile account
 
 ### Fixed

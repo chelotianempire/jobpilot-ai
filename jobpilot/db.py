@@ -537,8 +537,10 @@ DEFAULT_SETTINGS = {
     # Optional external tools (Settings -> Optional tools): explicit paths so
     # OCR / the form-filling browser work without environment variables.
     "tesseract_cmd": "", "form_browser_path": "", "ocr_space_key": "",
-    # App updates (Settings -> App updates): online manifest URL (optional),
-    # local installer override, and the last version that ran (upgrade proof).
+    # App updates (Settings -> App updates): online manifest URL (blank =
+    # the official GitHub releases feed), local installer override, and the
+    # last version that ran (upgrade proof). Updates are FORCED — the mode
+    # is always "install" (silent auto-upgrade); see updater.normalize_*.
     "update_manifest_url": "https://api.github.com/repos/chelotianempire/jobpilot-ai/releases/latest",
     "update_local_installer": "", "app_version_seen": "",
     "auto_update_mode": "install",
@@ -588,6 +590,12 @@ def get_settings():
     s = dict(DEFAULT_SETTINGS)
     for r in rows("SELECT k,v FROM settings"):
         s[r["k"]] = credstore.decrypt_value(DATA_DIR, r["k"], r["v"])
+    # Forced updates: a legacy stored off/notify/download mode (or a blank
+    # manifest URL) must never opt a client out of detecting + auto-upgrading
+    # to the newest release — coerce on read so old installs migrate instantly.
+    s["auto_update_mode"] = "install"
+    if not str(s.get("update_manifest_url") or "").strip():
+        s["update_manifest_url"] = DEFAULT_SETTINGS["update_manifest_url"]
     # Per-person overlay for a non-main active profile (see
     # PROFILE_SETTING_KEYS). The MAIN profile's storage IS the base settings
     # table (upgrades keep working exactly as before); secondary profiles
@@ -606,6 +614,8 @@ def set_settings(patch):
     pid = str(s.get("active_profile_id") or "main")
     for k, v in patch.items():
         if k in DEFAULT_SETTINGS:
+            if k == "auto_update_mode":
+                v = "install"  # forced updates: never store an opt-out mode
             s[k] = "" if v is None else str(v)
             # Secondary profiles keep person-specific keys in their own
             # overlay only — never overwrite the main profile's base values.

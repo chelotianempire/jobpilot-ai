@@ -602,8 +602,13 @@ def start_local_lock_heartbeat():
                         scanning = bool(AGENT.scanning)
                         # Only an actual local scan holds the lease; an
                         # idle-enabled agent heartbeats an INACTIVE lease so
-                        # scheduled cloud runs are not skipped all day.
-                        if enabled or scanning or _LOCAL_STATE.get("active"):
+                        # scheduled cloud runs are not skipped all day. When
+                        # the cloud schedule is ACTIVE it is the sole executor,
+                        # so any stale local lease is cleared immediately.
+                        if schedule_state_cached(ttl=60) == "active":
+                            if _LOCAL_STATE.get("active"):
+                                publish_local_executor_state(False, False, force=True)
+                        elif enabled or scanning or _LOCAL_STATE.get("active"):
                             publish_local_executor_state(enabled and scanning, scanning, force=False)
             except Exception:
                 pass

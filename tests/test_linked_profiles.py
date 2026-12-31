@@ -8,6 +8,7 @@ import json, os, sys, tempfile, time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+os.environ["JOBPILOT_NO_CLOUD_GUARD"] = "1"  # deterministic: this machine's real GitHub state must not govern tests
 from jobpilot import db
 tmp = Path(tempfile.mkdtemp())
 db.DATA_DIR = tmp; db.DB_PATH = tmp / "t.db"; db.VAULT_DIR = tmp / "vault"; db.GENERATED_DIR = tmp / "gen"
@@ -262,6 +263,161 @@ try:
     assert "wizProfileMode" in _js and "wizStepList" in _js, "new profiles must run the setup wizard in profile mode"
     assert "profile_id: chosenPre" in _js, "sign-in must verify against the picked profile"
     db.delete_profile(solo["id"])
+
+    # --- v1.1.41: switching accounts pauses + signs out, then unlock --------
+    from jobpilot import cloudsync
+    account.update(require_lock=True)
+    switcher = db.create_profile("Switch Person", {"full_name": "Switch Person"})
+    db.set_profile_password(switcher["id"], "switchpass123")
+    db.switch_profile("main")
+    db.set_settings({"agent_enabled": "true"})
+    AGENT.enqueue_send("queued-old-profile-app")
+    assert AGENT._send_q.qsize() == 1
+    _pub = []
+    _orig_pub = cloudsync.publish_local_executor_state
+    _orig_guard = cloudsync.guard_enabled
+    _orig_exposed = account.server_exposed
+    cloudsync.publish_local_executor_state = lambda a=False, s=False, force=False, timeout=12: _pub.append((bool(a), bool(s))) or True
+    cloudsync.guard_enabled = lambda: True
+    account.server_exposed = lambda: False
+    try:
+        class _RawHandler(api.Handler):
+            def __init__(self):
+                self.headers = {}; self.sent = []; self.buf = b""; self.status = 0
+                self.client_address = ("127.0.0.1", 0)
+                self.wfile = self
+            def send_response(self, code, message=None): self.status = code
+            def send_header(self, k, v): self.sent.append((k, v))
+            def end_headers(self): pass
+            def write(self, data): self.buf += data
+            def body(self): return json.loads(self.buf.decode("utf-8"))
+
+        h5 = _RawHandler()
+        h5._post("/api/logout", {})
+        assert h5.status == 200 and db.get_settings().get("agent_enabled") == "false", h5.status
+        assert AGENT._send_q.qsize() == 0, "sign-out must drop queued sends of the outgoing profile"
+        assert _pub and _pub[-1] == (False, False), "sign-out must release the local executor lease"
+
+        # unlock as the other profile activates it atomically (own password)
+        h5 = _RawHandler()
+        h5._post("/api/unlock", {"password": "switchpass123", "profile_id": switcher["id"]})
+        assert h5.status == 200 and h5.body().get("active_id") == switcher["id"], (h5.status, h5.buf)
+        assert h5.body().get("switched") is True and db.active_profile_id() == switcher["id"]
+        # wrong password never switches
+        db.switch_profile("main")
+        h5 = _RawHandler()
+        h5._post("/api/unlock", {"password": "wrongpass123", "profile_id": switcher["id"]})
+        assert h5.status == 401 and db.active_profile_id() == "main", h5.status
+
+        # runtime cloud supervisor: cloud active -> local agent auto-paused + lease cleared
+        _orig_wfr = cloudsync.workflow_run_state
+        cloudsync.workflow_run_state = lambda timeout=15: {
+            "reachable": True, "active": True, "schedule": "active", "running": False,
+            "reason": "The GitHub cloud schedule is ACTIVE"}
+        try:
+            assert api._rescore_background() is False, "no local rescore while cloud is the executor"
+            db.set_settings({"agent_enabled": "true"})
+            _pub.clear()
+            AGENT._sync_with_cloud_executor()
+            assert AGENT.enabled() is False, "cloud becoming active must auto-pause the local agent"
+            assert (False, False) in _pub, "cloud becoming active must clear the stale local lease"
+        finally:
+            cloudsync.workflow_run_state = _orig_wfr
+            db.set_settings({"agent_enabled": "false"})
+    finally:
+        AGENT.clear_pending_sends()
+        cloudsync.publish_local_executor_state = _orig_pub
+        cloudsync.guard_enabled = _orig_guard
+        account.server_exposed = _orig_exposed
+
+    # UI wording + pause-before-signout flow
+    _html = (_root / "static" / "index.html").read_text(encoding="utf-8")
+    _js = (_root / "static" / "app.js").read_text(encoding="utf-8")
+    assert "same account login" not in _html and "● active" not in _js, "profile labels must not conflate profile/account and executor"
+    assert 'location.hash = "signin="' in _js and 'api("/api/logout"' in _js, "selecting another account must pause+sign out before unlock"
+    assert "profile_id: chosenPre" in _js, "sign-in must verify the picked profile's password"
+
+    # --- v1.1.42: new releases are detected online and FORCED-upgraded -----
+    from jobpilot import updater
+    _u_orig = (updater.check, updater.download_installer, updater.launch_installer,
+               updater._is_windows, updater._remote_source_version, updater._best_local,
+               account.server_exposed)
+    _ucalls = {"download": 0, "launch": []}
+    updater._is_windows = lambda: True
+    account.server_exposed = lambda: False
+    updater.check = lambda s=None: {"current": "1.0.0", "latest": "9.9.9", "notes": "",
+                                    "installer_url": "https://example.com/s.exe",
+                                    "local_installer": "", "update_available": True, "error": "",
+                                    "git_update": False, "forced": True,
+                                    "manifest_url": updater.DEFAULT_MANIFEST_URL,
+                                    "update_source": "online"}
+    updater.download_installer = lambda url, version: _ucalls.__setitem__("download", _ucalls["download"] + 1) or "C:/tmp/JobPilotAI-v9.9.9-Setup.exe"
+    updater.launch_installer = lambda path, silent=False: _ucalls["launch"].append(silent) or (True, "launched")
+    try:
+        # Legacy opt-out modes can no longer stay behind: every mode forces
+        # download + silent install of the newest release.
+        for _mode in ("off", "notify", "download", "install"):
+            updater._forced_launched.clear(); updater._forced_warned.clear()
+            _r = updater.auto_check_once({"auto_update_mode": _mode})
+            assert _r["update_available"] and _ucalls["launch"] and _ucalls["launch"][-1] is True, (_mode, _r, _ucalls)
+            assert updater.normalize_update_mode(_mode) == "install"
+        # Same version already launched in this process -> never relaunched.
+        updater._forced_launched.clear(); updater._forced_warned.clear()
+        _n = len(_ucalls["launch"])
+        updater.auto_check_once({}); updater.auto_check_once({})
+        assert len(_ucalls["launch"]) == _n + 1, _ucalls
+        # A running scan is never interrupted: defer, then upgrade after it.
+        updater._forced_launched.clear(); updater._forced_warned.clear()
+        _n = len(_ucalls["launch"])
+        AGENT.scanning = True
+        try:
+            _r = updater.auto_check_once({})
+            assert _r["update_available"] and len(_ucalls["launch"]) == _n, _ucalls
+        finally:
+            AGENT.scanning = False
+        updater.auto_check_once({})
+        assert len(_ucalls["launch"]) == _n + 1, _ucalls
+
+        # Blank manifest URL falls back to the official GitHub releases feed,
+        # and check() reports the update as forced from that source.
+        assert updater.effective_manifest_url({}) == updater.DEFAULT_MANIFEST_URL
+        assert updater.effective_manifest_url({"update_manifest_url": ""}) == updater.DEFAULT_MANIFEST_URL
+        assert updater.effective_manifest_url({"update_manifest_url": "https://x.example/m.json"}) == "https://x.example/m.json"
+        updater._forced_launched.clear(); updater._forced_warned.clear()
+        updater.check = _u_orig[0]
+        updater._remote_source_version = lambda timeout=45: {}
+        updater._best_local = lambda s: (None, "")
+        _seen_url = {}
+        def _fake_open(req, timeout=0):
+            _seen_url["url"] = req.full_url
+            class _R:
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+                def read(self):
+                    return json.dumps({"tag_name": "v8.8.8", "body": "notes",
+                                       "assets": [{"name": "JobPilotAI-v8.8.8-Setup.exe",
+                                                   "browser_download_url": "https://example.com/s.exe"}]}).encode()
+            return _R()
+        _orig_open = updater.urllib.request.urlopen
+        updater.urllib.request.urlopen = _fake_open
+        try:
+            _res = updater.check({"update_manifest_url": "", "update_local_installer": "", "github_token": ""})
+            assert _seen_url["url"] == updater.DEFAULT_MANIFEST_URL, _seen_url
+            assert _res["latest"] == "8.8.8" and _res["update_available"] and _res["forced"] is True \
+                and _res["update_source"] == "online", _res
+        finally:
+            updater.urllib.request.urlopen = _orig_open
+
+        # Stored legacy values coerce on read/write: no client can opt out.
+        db.set_settings({"auto_update_mode": "off", "update_manifest_url": ""})
+        _s = db.get_settings()
+        assert _s["auto_update_mode"] == "install" and _s["update_manifest_url"] == updater.DEFAULT_MANIFEST_URL, _s
+    finally:
+        updater.check, updater.download_installer, updater.launch_installer, \
+            updater._is_windows, updater._remote_source_version, updater._best_local, \
+            account.server_exposed = _u_orig
+        updater._forced_launched.clear(); updater._forced_warned.clear()
+        AGENT.scanning = False
 
     linked.revoke_admin_token()
     assert not linked.has_admin_token() and not linked.verify_admin_token(tok)

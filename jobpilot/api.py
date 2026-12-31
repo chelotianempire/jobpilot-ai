@@ -328,11 +328,36 @@ def _admin_summary():
         "issues": issues,
     }
 
+def _pause_for_signout():
+    """Pause local background work for the outgoing profile and release the
+    desktop executor lease before signing out / switching accounts. Queued
+    auto-sends are dropped so the old profile cannot keep sending."""
+    try:
+        if AGENT.enabled():
+            AGENT.set_enabled(False)
+        else:
+            AGENT.next_scan_at = ""
+            AGENT.clear_pending_sends()
+    except Exception:
+        pass
+    try:
+        if cloudsync_mod.guard_enabled() and not account_mod.server_exposed():
+            cloudsync_mod.publish_local_executor_state(False, False, force=True, timeout=6)
+    except Exception:
+        pass
+
 def _rescore_background():
     """Rescore all jobs against the ACTIVE profile, serialized with scans:
     takes the agent's scan lock (only ONE profile run at a time — a scan or a
     rescore for the outgoing profile can never overlap the new profile's run)
-    and marks scanning=True while it runs. Returns True when started."""
+    and marks scanning=True while it runs. Returns True when started.
+    Refused while the cloud is the executor: no local run may race it."""
+    try:
+        _blocked = cloudsync_mod.local_scan_block_reason()
+    except Exception:
+        _blocked = ""
+    if _blocked:
+        return False
     if not AGENT._scan_lock.acquire(blocking=False):
         return False
     def _run():
@@ -796,6 +821,7 @@ class Handler(BaseHTTPRequestHandler):
             # the incoming profile's rescore takes the agent scan lock.
             if AGENT.scanning:
                 return self._err("a scan/rescore is running — wait for it to finish, then switch profile (only one profile runs at a time)", 409)
+            _pause_for_signout()  # pause the outgoing profile's background work first
             try:
                 prof = db.switch_profile(m.group(1))
             except Exception as e:
@@ -945,7 +971,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._err(str(e)[:600], 409)
             return self._ok({"enabled": True})
         if path == "/api/agent/pause":
-            AGENT.set_enabled(False); return self._ok({"enabled": False})
+            AGENT.set_enabled(False)
+            return self._ok({"enabled": False})
         if path == "/api/agent/scan-now":
             try:
                 _blocked = cloudsync_mod.local_scan_block_reason()
@@ -1440,8 +1467,31 @@ class Handler(BaseHTTPRequestHandler):
                 _unlock_failed(_ip)
                 return self._err("wrong password" + (f" for this profile" if _pid and _pid != "main" else ""), 401)
             _unlock_clear(_ip)
+            # Signing in AS a profile activates that profile atomically: the
+            # password check above already proved its own password (or the
+            # account password for main/legacy), so no second unauthenticated
+            # switch is needed — and the old profile's background work stops.
+            _target = _pid or db.active_profile_id()
+            _switched = False
+            _rescoring = False
+            if _target and _target != db.active_profile_id():
+                if AGENT.scanning:
+                    return self._err("a scan/rescore is running — wait for it to finish, then sign in to that profile (only one profile runs at a time)", 409)
+                _pause_for_signout()
+                try:
+                    _prof = db.switch_profile(_target)
+                    _switched = True
+                    _rescoring = _rescore_background()
+                    db.log_activity("account", f"Signed in as {(_prof or {}).get('label') or _target}",
+                                    "Only this profile runs; jobs are rescoring against it." if _rescoring
+                                    else "Only this profile runs.")
+                except ValueError as _e:
+                    return self._err(str(_e)[:300], 404)
+            _SESSIONS.discard(_session_token(self.headers))
             tok = _secrets.token_hex(24); _SESSIONS.add(tok)
-            payload = _json({"unlocked": True, "profile_id": _pid or db.active_profile_id()})
+            payload = _json({"unlocked": True, "profile_id": _target,
+                             "active_id": db.active_profile_id(),
+                             "switched": _switched, "rescoring": _rescoring})
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Set-Cookie", f"jp_session={tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000{_cookie_suffix(self.headers)}")
@@ -1449,6 +1499,10 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers(); self.wfile.write(payload)
             return
         if path == "/api/logout":
+            # Pause the outgoing profile's background work and release its
+            # local executor lease before signing out, so switching to another
+            # account can never leave two profiles (or local + cloud) running.
+            _pause_for_signout()
             _SESSIONS.discard(_session_token(self.headers))
             payload = _json({"ok": True})
             self.send_response(200)

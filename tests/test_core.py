@@ -983,31 +983,33 @@ db.set_settings({"app_version_seen": ""})
 _info2 = _upd.note_version_change()
 assert _info2 and _info2["old"] == "" and _info2["upgraded"], _info2
 assert _upd.note_version_change() is None
-# automatic modes: off=quiet, notify=announce only, download=fetch, install=silent+shutdown
+# FORCED updates (v1.1.42): legacy off/notify/download modes no longer opt a
+# client out — every mode downloads + silently installs the newest release.
 _orig_check, _orig_dl, _orig_launch = _upd.check, _upd.download_installer, _upd.launch_installer
 _calls = {"download": 0, "launch": [], "shutdown": 0}
 def _fake_dl(url, version): _calls["download"] += 1; return "C:/tmp/JobPilotAI-v9.9.9-Setup.exe"
 def _fake_launch(path, silent=False): _calls["launch"].append(silent); return True, "launched"
 _upd.check = lambda s=None: {"current": "1.0.0", "latest": "9.9.9", "notes": "", "installer_url": "https://example.com/s.exe",
-                             "local_installer": "", "update_available": True, "error": ""}
+                             "local_installer": "", "update_available": True, "error": "", "git_update": False}
 _upd.download_installer, _upd.launch_installer = _fake_dl, _fake_launch
 try:
-    assert _upd.auto_check_once({"auto_update_mode": "off"}) is None
-    assert _calls == {"download": 0, "launch": [], "shutdown": 0}
-    assert _upd.auto_check_once({"auto_update_mode": "notify"})["update_available"]
-    assert _calls["download"] == 0 and _calls["launch"] == [], _calls  # announce only
-    assert _upd.auto_check_once({"auto_update_mode": "download"})["update_available"]
-    assert _calls["download"] == 1 and _calls["launch"] == [], _calls  # fetched, not installed
+    for _mode in ("off", "notify", "download"):
+        _upd._forced_launched.clear(); _upd._forced_warned.clear()
+        _before = len(_calls["launch"])
+        assert _upd.auto_check_once({"auto_update_mode": _mode})["update_available"]
+        assert len(_calls["launch"]) == _before + 1 and _calls["launch"][-1] is True, (_mode, _calls)  # forced silent install
+    _upd._forced_launched.clear()
     _r = _upd.auto_check_once({"auto_update_mode": "install"},
                               shutdown_fn=lambda: _calls.__setitem__("shutdown", _calls["shutdown"] + 1))
-    assert _r["update_available"] and _calls["launch"] == [True], _calls  # silent install launched
+    assert _r["update_available"] and _calls["launch"][-1] is True, _calls
+    _upd._forced_launched.clear(); _upd._forced_warned.clear()
 finally:
     _upd.check, _upd.download_installer, _upd.launch_installer = _orig_check, _orig_dl, _orig_launch
-assert db.get_settings()["auto_update_mode"] == "install"  # automatic self-update on by default
+assert db.get_settings()["auto_update_mode"] == "install"  # forced self-update, no opt-out
 
 # source-checkout self-update: detect newer main commit, apply cleanly, refuse dirty,
-# 30-minute auto-check interval, and download_installer URL parsing helper.
-assert _upd.AUTO_CHECK_INTERVAL == 30 * 60
+# 5-minute auto-check interval, and download_installer URL parsing helper.
+assert _upd.AUTO_CHECK_INTERVAL == 5 * 60
 assert hasattr(_upd.urllib, "parse") and _upd.urllib.parse.urlparse("https://x/y.exe").path == "/y.exe"
 _orig_git, _orig_srcroot = _upd._git, _upd.source_checkout_root
 _git_script = {"dirty": "", "head": "a" * 40, "remote": "b" * 40, "ver": "9.9.9"}
@@ -1051,7 +1053,8 @@ _clearable = ["ai_base_url", "cloud_url", "update_manifest_url",
 db.set_settings({k: "https://example.com/x" for k in _clearable} | {"smtp_pass": "keep-me"})
 _h._post("/api/settings", {k: "" for k in _clearable} | {"smtp_pass": ""})
 _s = db.get_settings()
-assert all(_s[k] == "" for k in _clearable), {k: _s[k] for k in _clearable}
+assert all(_s[k] == "" for k in _clearable if k != "update_manifest_url"), {k: _s[k] for k in _clearable}
+assert _s["update_manifest_url"] == _upd.DEFAULT_MANIFEST_URL, _s["update_manifest_url"]  # blank = official feed (forced detection)
 assert _s["smtp_pass"] == "keep-me", _s["smtp_pass"]  # secrets stay put on plain ""
 
 # crash logging: the windowed .exe must leave a traceback in app-error.log

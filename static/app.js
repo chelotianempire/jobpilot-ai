@@ -94,7 +94,7 @@ async function refreshDashMeta(){
     }
     const sd = $("#agentStatusDot"); if(sd){ sd.className = "dot" + (d.agent_enabled ? " on" : ""); sd.style.position="absolute"; sd.style.top="5px"; sd.style.right="5px"; }
     const at = $("#agentToggleTop"); if(at){ at.classList.add("btn"); at.classList.toggle("ghost", d.agent_enabled);
-      $("#agentToggleTopLbl").textContent = d.agent_enabled ? (d.scanning ? "Agent scanning… pause" : "Pause agent") : "Start agent";
+      $("#agentToggleTopLbl").textContent = d.agent_enabled ? (d.scanning ? "Agent scanning… pause" : "Pause agent") : (d.cloud_schedule_state === "active" ? "Local paused · cloud active" : "Start agent");
       $("#agentDotTop").className = "dot" + (d.agent_enabled ? " on" : ""); }
     const cp = $("#cloudExecPill");
     if(cp){ const st = d.cloud_schedule_state || "unknown";
@@ -125,7 +125,7 @@ async function fetchAgentPanel(){
     const wPill = s => s==="running" ? '<span class="pill amber">running</span>' : s==="blocked" ? '<span class="pill red">blocked</span>' : s==="paused" ? '<span class="pill grey">paused</span>' : '<span class="pill">ready</span>';
     panel.innerHTML = `
       <div class="row-between mb"><h3>Agent status</h3>${statePill}</div>
-      <p class="hint mb">${a.enabled ? "Background agents are on — they keep working after you close this page." : "Agents are paused. Use Start agent (top bar) to resume background work."}
+      <p class="hint mb">${a.enabled ? "Local background agent is ON — it keeps working after you close this page." : ((d.cloud_schedule_state === "active") ? "Local agent is paused because the GitHub cloud schedule is ACTIVE — cloud runs are the only executor, so local and cloud never run together." : "Local agent is paused. Use Start agent (top bar) to resume local work (this pauses the cloud schedule).")}
       ${a.last_result ? "<br><b style='color:var(--text)'>Last scan:</b> "+esc(a.last_result) : ""}
       ${(a.pipeline && a.pipeline.fetched) ? "<br><b style='color:var(--text)'>Pipeline bucket:</b> "+a.pipeline.fetched+" fetched · "+a.pipeline.applications_created+" converted · "+a.pipeline.auto_approved+" auto-approved · "+a.pipeline.sent+" sent · "+a.pipeline.duplicates_skipped+" duplicates skipped" : ""}
       <br><b style='color:var(--text)'>Run limit:</b> ${(+a.run_limit_minutes>0) ? (a.run_remaining_sec!=null ? Math.ceil(a.run_remaining_sec/60)+" min left of "+a.run_limit_minutes+" min" : a.run_limit_minutes+" min") : "none (runs until paused)"}</p>
@@ -440,26 +440,41 @@ async function addPendingToVault(){
 async function loadProfiles(){
   const r = await api("/api/profiles"); state.profiles = r.profiles || []; state.activeProfileId = r.active_id;
   const sel = $("#profileSelect");
-  if(sel) sel.innerHTML = state.profiles.map(p=>`<option value="${esc(p.id)}" ${p.active?"selected":""}>${esc(p.label||p.full_name||p.id)}${p.active?" ● active":""}</option>`).join("");
+  if(sel) sel.innerHTML = state.profiles.map(p=>`<option value="${esc(p.id)}" ${p.active?"selected":""}>${esc(p.label||p.full_name||p.id)}${p.active?" (signed in)":""}</option>`).join("");
   const list = $("#profileList");
   if(list) list.innerHTML = state.profiles.length ? state.profiles.map(p=>`
     <div class="row-between" style="gap:8px;border:1px solid var(--line);border-radius:10px;padding:9px 12px">
-      <span><b>${esc(p.label||p.full_name||"Profile")}</b> ${p.active?'<span class="pill green">Active — the one running</span>':'<span class="pill grey">Standby</span>'}${p.id!=="main"&&!p.has_password?' <span class="pill amber">No own password yet</span>':""}
+      <span><b>${esc(p.label||p.full_name||"Profile")}</b> ${p.active?'<span class="pill green">Signed in</span>':'<span class="pill grey">Signed out</span>'}${p.id!=="main"&&!p.has_password?' <span class="pill amber">Uses account password</span>':""}
       <span class="muted">${p.documents||0} document(s)${p.full_name?(" · "+esc(p.full_name)):""}${p.target_titles?(" · targets: "+esc(String(p.target_titles).slice(0,80))):""}</span></span>
-      <span style="display:flex;gap:6px;flex:none">${p.active?"":`<button class="btn sm" type="button" onclick="switchProfile('${esc(p.id)}')">Switch — run this profile</button>`}${p.id!=="main"?`<button class="btn ghost sm" type="button" onclick="changeProfilePassword('${esc(p.id)}','${esc(p.label||"profile").replace(/'/g,"")}')">Its sign-in password</button>`:""}${p.id!=="main"&&!p.active?`<button class="btn danger sm" type="button" onclick="deleteProfile('${esc(p.id)}','${esc(p.label||"profile").replace(/'/g,"")}')">Delete</button>`:""}</span>
+      <span style="display:flex;gap:6px;flex:none">${p.active?"":`<button class="btn sm" type="button" onclick="switchProfile('${esc(p.id)}')">Sign out &amp; sign in as this account</button>`}${p.id!=="main"?`<button class="btn ghost sm" type="button" onclick="changeProfilePassword('${esc(p.id)}','${esc(p.label||"profile").replace(/'/g,"")}')">Its sign-in password</button>`:""}${p.id!=="main"&&!p.active?`<button class="btn danger sm" type="button" onclick="deleteProfile('${esc(p.id)}','${esc(p.label||"profile").replace(/'/g,"")}')">Delete</button>`:""}</span>
     </div>`).join("") : `<p class="hint">No profiles found.</p>`;
   const vh = $("#vaultProfileHint");
-  if(vh){ const a = state.profiles.find(p=>p.active); vh.textContent = a ? `Documents shown belong to active profile: ${a.label||a.full_name||""} (uploads go to this profile)` : ""; }
+  if(vh){ const a = state.profiles.find(p=>p.active); vh.textContent = a ? `Documents shown belong to the signed-in profile: ${a.label||a.full_name||""} (uploads go to this profile)` : ""; }
   return r;
 }
 async function switchProfile(id){
   if(!id || id === state.activeProfileId) return;
-  if(!confirm("Switch the active profile? Only ONE profile runs at a time: the agent stops work on the current profile, this profile becomes active (its fields + CV/documents), and live jobs rescore against it in the background. If this profile has no setup yet (blank essentials or no own password), its setup wizard will open.")){ loadProfiles().catch(()=>{}); return; }
+  const target = (state.profiles||[]).find(p=>p.id===id);
+  const current = (state.profiles||[]).find(p=>p.active);
+  const name = (target&&(target.label||target.full_name))||id;
+  if(!confirm(`Sign in as the "${name}" account instead?\n\nThis pauses the current profile (${(current&&(current.label||current.full_name))||"current"}), stops its local background work and signs you out. You'll then enter "${name}"'s own password to sign in. Only ONE profile runs at a time.`)){
+    if($("#profileSelect")) $("#profileSelect").value = state.activeProfileId || "main";
+    return;
+  }
   try{
-    const r = await api("/api/profiles/"+id+"/switch",{method:"POST",body:JSON.stringify({rescore:true})});
-    toast(r.rescoring ? "Profile switched — it is now the only one running; jobs are rescoring against it in the background." : "Profile switched — it is now the only one running.");
-    setTimeout(()=>location.reload(), 700);
-  }catch(e){ toast(e.message, true); loadProfiles().catch(()=>{}); }
+    const _acct = await api("/api/account").catch(()=>null);
+    if(_acct && (!_acct.has_password || !_acct.require_lock)){ toast("Enable the app password lock in Settings first — switching accounts requires the other profile's password.", true);
+      if($("#profileSelect")) $("#profileSelect").value = state.activeProfileId || "main"; return; }
+    const a = await api("/api/agent").catch(()=>({scanning:false}));
+    if(a.scanning){ toast("A local scan/rescore is still running — wait for it to finish before switching accounts.", true);
+      if($("#profileSelect")) $("#profileSelect").value = state.activeProfileId || "main"; return; }
+    /* Pause + release the local lease + sign out on the server BEFORE the
+       lock screen appears; /api/unlock then switches to the chosen profile
+       only after its own password is verified. */
+    await api("/api/logout",{method:"POST",body:"{}"});
+    location.hash = "signin=" + encodeURIComponent(id);
+    location.reload();
+  }catch(e){ toast(e.message, true); if($("#profileSelect")) $("#profileSelect").value = state.activeProfileId || "main"; }
 }
 async function createProfile(){
   const label = ($("#newProfileLabel")||{}).value || "";
@@ -1045,7 +1060,7 @@ async function loadCloudHub(){
   const a = h.agent || {};
   const csSched = $("#cloudSchedule");
   if(csSched) csSched.innerHTML = `
-    <div class="checkitem"><span class="ok">●</span><span>Scheduled scans: <b>${esc(every)}</b> (GitHub Actions cloud runs: every 30 min) — agent ${a.enabled ? "enabled" : "paused"}${a.scanning ? ", scanning now" : ""}${a.next_scan_at ? ` · next local scan ${fmtAt(a.next_scan_at)}` : ""}</span></div>
+    <div class="checkitem"><span class="ok">●</span><span>Scheduled scans: <b>${esc(every)}</b> (GitHub Actions cloud runs: every 30 min) — <b>local agent</b> ${a.enabled ? "enabled (this PC is the executor; cloud schedule auto-paused)" : (h.cloud_run && h.cloud_run.schedule_state === "active" ? "paused (cloud is the only executor)" : "paused")}${a.scanning ? ", scanning now" : ""}${a.next_scan_at ? ` · next local scan ${fmtAt(a.next_scan_at)}` : ""}</span></div>
     <div class="checkitem"><span class="ok">●</span><span>Daily cloud report at <b>${esc(sch.daily_report_time || "18:00")}</b> (Africa/Nairobi on GitHub runners) — ${sch.report_enabled ? "enabled" : "disabled"}${sch.last_report_date ? ` · last sent ${esc(sch.last_report_date)}` : ""} to <b>${esc(sch.report_email || "not set (falls back to your From address)")}</b></span></div>
     <div class="checkitem"><span class="${h.smtp_ready ? "ok" : ""}">●</span><span>Email sending: <b>${h.smtp_ready ? "configured — cloud runs can auto-send eligible matches" : "NOT configured — cloud scans prepare but cannot send until SMTP is set in Settings (auto-synced while the cloud schedule is active)"}</b></span></div>
     <div class="checkitem"><span class="ok">●</span><span>Scope: <b>${esc((h.scope||{}).apply_scope || "all")}</b>${[((h.scope||{}).restrict_city), ((h.scope||{}).restrict_country)].filter(Boolean).map(esc).join(" / ") ? ` — ${[((h.scope||{}).restrict_city), ((h.scope||{}).restrict_country)].filter(Boolean).map(esc).join(" / ")}` : ""}${(h.scope||{}).home_country ? ` · home country ${esc(h.scope.home_country)}` : ""} · Sources: ${esc(h.sources || "defaults")}</span></div>
@@ -1056,7 +1071,7 @@ async function loadCloudHub(){
   const wk = $("#cloudWorkers");
   if(wk) wk.innerHTML = (a.workers && a.workers.length) ? a.workers.map(w=>`<div class="checkitem"><span class="${w.status==="blocked"||String(w.status||"").startsWith("blocked") ? "" : "ok"}">●</span><span><b>${esc(w.name)}</b> — ${esc(w.task)}<br><span class="hint">${esc(w.engine)} · ${esc(w.status)}</span></span></div>`).join("") : '<p class="hint">No agent status available.</p>';
   const rd = $("#cloudReady");
-  if(rd) rd.innerHTML = `<span class="hint">AI configured: <b>${h.ai_configured ? "yes" : "no (local rules agents run instead)"}</b> · App version: ${esc(h.version || "-")} · Auto-updates: ${esc(h.auto_update_mode || "install")}${h.manifest_url ? ` · manifest ${esc(h.manifest_url)}` : ""}</span>`;
+  if(rd) rd.innerHTML = `<span class="hint">AI configured: <b>${h.ai_configured ? "yes" : "no (local rules agents run instead)"}</b> · App version: ${esc(h.version || "-")} · Updates: <b>forced auto-install</b>${h.manifest_url ? ` · manifest ${esc(h.manifest_url)}` : ""}</span>`;
   const pb = $("#cloudPauseBtn");
   if(pb) pb.textContent = a.enabled ? "Pause agent (this PC)" : "Resume agent (this PC)";
   const rb = $("#cloudReportBtn");
@@ -1368,7 +1383,7 @@ function renderUpdateCheck(r){
   if(!r){ out.textContent = ""; return; }
   let t = `Current v${r.current}`;
   if(r.installer_supported === false) t += ` — ${r.detail || "Server deployment: update by redeploying (git pull + docker compose up -d --build), not the Windows installer."}`;
-  else if(r.update_available) t += ` — ✓ v${r.latest} available!${r.local_installer ? " Installer: " + r.local_installer.split(/[\\/]/).pop() : " (will download during upgrade)"}`;
+  else if(r.update_available) t += ` — ✓ v${r.latest} available!${r.local_installer ? " Installer: " + r.local_installer.split(/[\\/]/).pop() : " (forced automatic upgrade: will download & install now)"}`;
   else if(r.latest) t += ` — newest found v${r.latest} (you're up to date).`;
   else t += " — no newer installer found locally.";
   if(r.error) t += " ⚠ " + r.error;
@@ -2208,7 +2223,15 @@ async function init(){
        so nobody who can merely reach this page can add a profile. */
     if(lps && (acct.profiles||[]).length){
       $("#lockProfileWrap").style.display = "";
-      lps.innerHTML = acct.profiles.map(p=>`<option value="${esc(p.id)}" ${p.active?"selected":""}>${esc(p.label)}${p.active?" ● active":""}${p.id!=="main"?(p.has_password?" — own password":" — account password"):""}</option>`).join("");
+      lps.innerHTML = acct.profiles.map(p=>`<option value="${esc(p.id)}" ${p.active?"selected":""}>${esc(p.label)}${p.active?" (signed in)":""}${p.id!=="main"?(p.has_password?" — own password":" — account password"):""}</option>`).join("");
+      /* Coming from "switch account": the server already paused + signed us
+         out; preselect the requested profile so its password is the only step. */
+      const _want = /^#signin=([^&]+)/.exec(location.hash || "");
+      if(_want){
+        const _target = decodeURIComponent(_want[1]);
+        if([...lps.options].some(o=>o.value===_target)) lps.value = _target;
+        history.replaceState(null, "", location.pathname + location.search);
+      }
     }
     let lockCreateMode = false;
     const updLockSub = ()=>{
@@ -2270,13 +2293,10 @@ async function init(){
             try{ await api("/api/profiles/"+created.id+"/switch",{method:"POST",body:JSON.stringify({rescore:true})}); }
             catch(swErr){ $("#lockErr").textContent = "Profile created and signed in, but switching to it failed: " + swErr.message + " (use the sidebar switcher after sign-in)"; return; }
           }
-        }else{
-          const chosen = lps ? lps.value : "";
-          if(chosen && chosen !== acct.active_profile_id){
-            try{ await api("/api/profiles/"+chosen+"/switch",{method:"POST",body:JSON.stringify({rescore:true})}); }
-            catch(swErr){ $("#lockErr").textContent = "Signed in, but profile switch failed: " + swErr.message + " (use the sidebar switcher after sign-in)"; return; }
-          }
         }
+        /* For sign-in (not create), /api/unlock already verified the picked
+           profile's own password and activated it on the server — no second
+           unauthenticated profile switch is possible or needed. */
         /* Reload into the CURRENT server build: a tab opened before an upgrade
            would otherwise keep running its stale in-memory JS (no new
            buttons/banner) even after signing back in. The session cookie
@@ -2306,7 +2326,7 @@ async function bootApp(){
   refreshCloudStatus();
   const ait = $("#aiTestBtn"); if(ait) ait.onclick = testAI;
   loadProfiles().catch(()=>{});
-  const psel = $("#profileSelect"); if(psel) psel.onchange = ()=>switchProfile(psel.value);
+  const psel = $("#profileSelect"); if(psel) psel.onchange = ()=>{ const id = psel.value; psel.value = state.activeProfileId || "main"; switchProfile(id); };
   const apb = $("#addProfileBtn"); if(apb) apb.onclick = createProfile;
   const lab = $("#linkAddBtn"); if(lab) lab.onclick = addLinked;
   const lrb = $("#linkRefreshAllBtn"); if(lrb) lrb.onclick = async ()=>{ try{ const r = await api("/api/linked/refresh-all",{method:"POST",body:"{}"}); linkedState.accounts = r.accounts; renderLinked(); toast("All linked machines refreshed."); }catch(e){ toast(e.message,true); } };

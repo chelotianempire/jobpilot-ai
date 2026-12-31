@@ -12,8 +12,8 @@
   <aside class="side">
     <div class="brand"><div class="logo" id="brandLogo">J</div><div><b>JobPilot AI</b><small>Local · Background agent</small></div></div>
     <div style="padding:0 18px 10px">
-      <label class="hint" for="profileSelect" style="display:block;margin-bottom:4px">Active profile — same account login, one profile runs at a time</label>
-      <select id="profileSelect" class="inp" style="width:100%" title="Switch the active person profile (its fields, CV and documents become active; jobs rescore against it)"></select>
+      <label class="hint" for="profileSelect" style="display:block;margin-bottom:4px" title="Each profile is a separate account. Choosing another pauses this profile and signs you out so you can enter that account's password. Only one profile runs at a time.">Signed-in profile <span style="opacity:.75">· one account at a time</span></label>
+      <select id="profileSelect" class="inp" style="width:100%" title="Choose another profile account to sign in as (signs you out of the current one first)"></select>
     </div>
     <nav id="nav"></nav>
   </aside>
@@ -83,7 +83,7 @@
     <section class="view" id="view-profile">
       <div class="card mb">
         <div class="row-between"><div><h3>Profiles on this account</h3>
-        <p class="hint">Each profile here is a <b>standalone account like the main one</b> — its own sign-in password, its own fields, CV, Career Vault documents <b>and its own email setup</b> (SMTP, Gmail, IMAP, signature, report address — blank until configured for that person, so nobody ever sends as somebody else). Adding one switches to it and opens its setup wizard (essentials, CV parsing, email — AI models and other shared account settings are not duplicated). Deleting a profile (from here, while signed in) removes that standalone account entirely with all its data — password, fields, email setup and Vault documents/CV are deleted, never merged into main. <b>Only one profile runs at a time:</b> switch (sidebar or below), the agent retargets to that profile and live jobs rescore against it.</p></div></div>
+        <p class="hint">Each profile here is a <b>standalone account like the main one</b> — its own sign-in password, its own fields, CV, Career Vault documents <b>and its own email setup</b> (SMTP, Gmail, IMAP, signature, report address — blank until configured for that person, so nobody ever sends as somebody else). Adding one switches to it and opens its setup wizard (essentials, CV parsing, email — AI models and other shared account settings are not duplicated). Deleting a profile (from here, while signed in) removes that standalone account entirely with all its data — password, fields, email setup and Vault documents/CV are deleted, never merged into main. <b>Only one profile runs at a time:</b> choosing another account (sidebar or below) pauses the current profile's agent, signs you out, and asks for the other profile's password before it becomes active and jobs rescore against it.</p></div></div>
         <div id="profileList" class="stack mt"></div>
         <div class="grid3 mt">
           <div class="field"><label>New profile label</label><input class="inp" id="newProfileLabel" placeholder="e.g. Amina — second profile"></div>
@@ -402,17 +402,14 @@
           <div class="mt"><button class="btn sm" type="submit">Save optional tools</button></div>
         </form>
         <form class="settings-group card" data-group="App updates" id="appUpdatesCard"><div class="row-between"><h3>App updates</h3><span class="pill grey" id="updateCurrent">v—</span></div>
-          <p class="hint mb mt">Check looks for a newer installer next to the app / in the project <span class="kbd">release\</span> folder, and — if you set a manifest URL below — online (GitHub <span class="kbd">releases/latest</span> API URL or a JSON <span class="kbd">{"version": "…", "installer_url": "…"}</span>). Upgrading replaces only program files: your data folder is kept, the app closes during install, reopens automatically, and shows an <b>“Upgrade successful ✓”</b> message. Automatic updates are ON by default; a clean source checkout also fast-forwards from <span class="kbd">origin/main</span> automatically.</p>
+          <p class="hint mb mt">Updates are <b>forced</b>: JobPilot checks for a new release at startup and every 5 minutes, and automatically downloads + silently installs it (the app closes, reopens upgraded, and shows an <b>“Upgrade successful ✓”</b> message — your data folder is always kept). Checking also looks for a newer installer next to the app / in the project <span class="kbd">release\</span> folder, and online via the manifest URL below (GitHub <span class="kbd">releases/latest</span> API or a JSON <span class="kbd">{"version": "…", "installer_url": "…"}</span>); a clean source checkout fast-forwards from <span class="kbd">origin/main</span> instead. There is no opt-out — every client always runs the newest release.</p>
           <div class="grid2">
-            <div class="field"><label>Update manifest URL (optional, online)</label><input class="inp" name="update_manifest_url" placeholder="e.g. https://api.github.com/repos/<you>/<repo>/releases/latest — blank = local only"></div>
+            <div class="field"><label>Update manifest URL (optional, online)</label><input class="inp" name="update_manifest_url" placeholder="Leave blank = official GitHub releases feed"></div>
             <div class="field"><label>Local installer path (optional override)</label><input class="inp" name="update_local_installer" placeholder="Leave blank = auto-detect release folder"></div>
           </div>
           <div class="field mt"><label>Automatic updates</label><select class="inp" name="auto_update_mode">
-            <option value="off">Off — manual Check only</option>
-            <option value="notify">Notify — check on start + daily, tell me</option>
-            <option value="download">Download — also download the installer in the background</option>
-            <option value="install" selected>Install automatically — silent install + restart (data kept)</option></select>
-          <span class="hint">Default is automatic self-update (plus source fast-forward when running from a clean checkout), checked every 30 minutes in the background; a repo with local uncommitted changes is never overwritten. For online updates to be found automatically, publish each release somewhere reachable (e.g. a GitHub Release with the Setup.exe attached) and paste its <span class="kbd">releases/latest</span> API URL (or a manifest JSON URL) above once. Silent installs work best with a code-signed build.</span></div>
+            <option value="install" selected>Forced — automatically download &amp; silently install new releases (no opt-out)</option></select>
+          <span class="hint">Publishing a release (GitHub Release with the Setup.exe attached — see <span class="kbd">.github/workflows/release.yml</span> on a version tag) upgrades every client automatically. A local repo with uncommitted changes is never overwritten; a running scan is never interrupted (the upgrade runs as soon as it finishes). Silent installs work best with a code-signed build.</span></div>
           <div class="mt" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
             <button class="btn ghost sm" type="button" id="updateCheckBtn">Check for updates</button>
             <button class="btn sm" type="button" id="updateApplyBtn" style="display:none">Upgrade now</button>
@@ -528,7 +525,7 @@
     <h2>Welcome back to JobPilot</h2>
     <p class="hint mt mb" id="lockSub">Choose the profile account you're signing in as, then enter its password.</p>
     <form id="lockForm" class="stack" style="gap:11px;text-align:left">
-      <div class="field" id="lockProfileWrap"><label>Sign in as profile (each standalone profile uses its own password — only one runs at a time)</label><select class="inp" id="lockProfile"></select></div>
+      <div class="field" id="lockProfileWrap"><label>Profile account to sign in as (each has its own password — only one runs at a time)</label><select class="inp" id="lockProfile"></select></div>
       <div id="lockCreateWrap" style="display:none">
         <div class="field"><label>New account label *</label><input class="inp" id="lockNewLabel" placeholder="e.g. Amina — second account" autocomplete="off"></div>
         <div class="field"><label>Full name</label><input class="inp" id="lockNewName" placeholder="Person's full name" autocomplete="off"></div>

@@ -100,6 +100,18 @@ def _cloud_mode():
     auto-approve + send with no human queue, and a daily report is due."""
     return os.environ.get("JOBPILOT_CLOUD", "").strip().lower() in ("1", "true", "yes")
 
+def _cloud_guard_active():
+    """True on a desktop install where local/cloud mutual exclusion applies."""
+    if _cloud_mode(): return False
+    try:
+        from . import cloudsync as _cs
+        if not _cs.guard_enabled(): return False
+        from . import account as _acct
+        if _acct.server_exposed(): return False
+    except Exception:
+        return False
+    return True
+
 from . import cleanup, db, discovery, formsubmit, generator, llm, mailer, notify, places
 from .matching import (KNOWN_SKILLS, _required_years, _skill_present, _years,
                        profile_covers_skill, score_job)
@@ -962,6 +974,7 @@ class Agent:
         self.last_result = ""
         self.scanning = False
         self.next_scan_at = ""
+        self._cloud_pause_reason = ""   # last cloud-executor auto-pause, logged once
 
     @staticmethod
     def _fresh_pipeline():
@@ -994,6 +1007,16 @@ class Agent:
     def enqueue_send(self, app_id):
         self._send_q.put(app_id)
 
+    def clear_pending_sends(self):
+        """Drop queued auto-sends on pause/sign-out so a profile that was just
+        left behind cannot keep sending after its agent is paused."""
+        while True:
+            try:
+                self._send_q.get_nowait()
+                self._send_q.task_done()
+            except queue.Empty:
+                return
+
     def _send_loop(self):
         """Email Agent worker: drains approved applications while discovery
         keeps filling the bucket — sending never blocks fetching/scoring."""
@@ -1004,6 +1027,12 @@ class Agent:
                 continue
             try:
                 with self._pipe_lock: self.pipeline["sending_now"] += 1
+                # On a desktop, pausing the agent (or signing out of a profile)
+                # must stop queued sends immediately; cloud mode has its own
+                # process/lifecycle and must still send its approved queue.
+                if not _cloud_mode() and not self.enabled():
+                    self.clear_pending_sends()
+                    continue
                 ok, detail = submit_application(app_id)
                 self._pipe_inc("sent" if ok else "send_failed")
             except Exception:
@@ -1044,6 +1073,11 @@ class Agent:
             from . import account as _acct
             from . import cloudsync as _cs
             if _acct.server_exposed() or not _cs.guard_enabled(): return
+            # Never hold a local executor lease while the cloud schedule is
+            # active: the cloud is the only executor in that state.
+            if _cs.schedule_state_cached(ttl=60) == "active":
+                _cs.publish_local_executor_state(False, False, force=True)
+                return
             _scanning = bool(self.scanning if scanning is None else scanning)
             # Lease blocks the cloud executor only while a LOCAL SCAN is
             # actually running — an idle-but-enabled agent must not starve
@@ -1082,7 +1116,43 @@ class Agent:
                 db.log_activity("agent", "Agent armed — first scan after setup",
                                 "Finish the setup wizard; scanning starts automatically when your profile is saved.")
         else:
+            self.clear_pending_sends()
             self._publish_local_executor()
+
+    def _sync_with_cloud_executor(self):
+        """Desktop mutual exclusion at runtime, not just at startup: as soon
+        as the GitHub cloud schedule/run becomes active, pause the local agent
+        and release its executor lease so local and cloud can never run
+        concurrently (even if the schedule was resumed elsewhere)."""
+        if _cloud_mode() or not _cloud_guard_active():
+            return
+        try:
+            from . import cloudsync as _cs
+            st = _cs.workflow_run_state(timeout=12)
+        except Exception:
+            return
+        if not st.get("reachable") or not st.get("active"):
+            self._cloud_pause_reason = ""
+            return
+        reason = st.get("reason") or "Cloud executor is active."
+        if self.enabled():
+            self.set_enabled(False)
+            if self._cloud_pause_reason != reason:
+                self._cloud_pause_reason = reason
+                db.log_activity("cloud", "Local agent auto-paused (cloud executor active)", reason)
+                try:
+                    notify.push("cloud", "Local agent auto-paused",
+                                "GitHub cloud runs are active; local scanning is paused to prevent duplicates.", "cloud")
+                except Exception:
+                    pass
+        # Clear any stale lease while the cloud is the executor (a live lease
+        # would skip cloud runs). Only write when one is actually held.
+        try:
+            from . import cloudsync as _cs2
+            if _cs2.local_executor_state().get("active"):
+                _cs2.publish_local_executor_state(False, False, force=True, timeout=8)
+        except Exception:
+            pass
 
     def _run_limit_exceeded(self, settings):
         try: limit = int(settings.get("run_limit_minutes") or 0)
@@ -1112,8 +1182,14 @@ class Agent:
         except Exception:
             pass
         waited = 0
+        last_cloud_check = 0.0
         while not self._stop.is_set():
             try:
+                # Runtime mutual exclusion: if the cloud schedule/run turns on
+                # while this PC is running, pause the local agent promptly.
+                if time.monotonic() - last_cloud_check >= 20:
+                    last_cloud_check = time.monotonic()
+                    self._sync_with_cloud_executor()
                 if self.enabled():
                     settings = db.get_settings()
                     if self._run_limit_exceeded(settings):

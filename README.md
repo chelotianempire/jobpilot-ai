@@ -393,32 +393,33 @@ optional desktop shortcuts, brand icon from `installer\jobpilot.ico`):
 ```powershell
 & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\JobPilotAI.iss
 ```
-**Upgrading:** Settings → **App updates** → *Check for updates*, then
-*Upgrade now*. It finds newer installers in the local `release\` folder
-(or next to the app), or online via an optional manifest URL (GitHub
-latest-release API or simple JSON — set it in the same card), downloads
-when needed, launches the installer, and closes the app; the installer
-reopens the upgraded app, which confirms **“Upgrade successful ✓
-(old → new)”** with your data untouched. (First upgrade to the version
-that introduced this module is manual: run the new Setup.exe once — it
-upgrades in place.)
-**Automatic updates:** Settings → App updates → *Automatic updates* —
-*Install* (default: silent install + restart, data kept; a clean source
-checkout fast-forwards `origin/main` and restarts), *Download* (also fetch
-the installer in the background), or *Notify* (check every 30 minutes and
-tell you). For online detection, publish each
-release somewhere reachable and set the manifest URL once (GitHub
-latest-release API URL, or JSON `{"version","installer_url","notes"}`
-on any HTTPS host) and upload the new `JobPilotAI-vX.Y.Z-Setup.exe`
-there per release. Silent installs work best with a code-signed build.
+**Upgrading — forced, automatic:** every desktop client polls the official
+GitHub latest-release feed at startup and every 5 minutes, and when a newer
+release exists it **automatically downloads, silently installs and restarts**
+(data kept; the app confirms “Upgrade successful ✓ (old → new)”). There is no
+opt-out mode — legacy Off/Notify/Download settings are coerced to forced
+install. A running scan is deferred rather than interrupted, failed downloads
+retry on the next pass, and a clean source checkout fast-forwards
+`origin/main` and restarts instead of using the installer. Manual
+Settings → **App updates** → *Check for updates* / *Upgrade now* still works
+(it finds newer installers in the local `release\` folder or next to the app,
+or online via the manifest URL in the same card; blank = the official feed).
+(First upgrade onto the version that introduced forced updates — v1.1.42 — is
+manual: run the new Setup.exe once; it upgrades in place.)
+
+**Publishing a release:** bump `__version__` (`jobpilot/__init__.py`), the
+installer `AppVersion`, and the CHANGELOG, commit, then push a matching tag
+(`git tag v1.2.3 && git push origin v1.2.3`). `.github/workflows/release.yml`
+verifies the tag, builds the app + `JobPilotAI-v<version>-Setup.exe` on a
+Windows runner, and publishes the GitHub Release with the installer attached —
+clients detect it on their next check and forced-upgrade themselves. Silent
+installs work best with a code-signed build.
 
 **This project's releases:** https://github.com/chelotianempire/jobpilot-ai/releases —
-set the manifest URL to
+the default manifest URL is
 `https://api.github.com/repos/chelotianempire/jobpilot-ai/releases/latest`
-(Settings → App updates). JobPilot checks every 30 minutes in the background,
-announces “update available”, and in *Install* mode (the default) downloads,
-installs in place and restarts automatically with an “Upgrade successful ✓”
-confirmation (data untouched).
+(Settings → App updates → *Update manifest URL*; blank uses this feed
+automatically).
 
 The build is **unsigned** until you sign it with your own code-signing
 certificate (signing cannot be done without one): `installer\sign-exe.ps1`

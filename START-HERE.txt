@@ -1,4 +1,4 @@
-JobPilot AI v1.1.40 - quick start
+JobPilot AI v1.1.42 - quick start
 ================================
 
 1. Double-click JobPilotAI.exe
@@ -20,6 +20,18 @@ JobPilot AI v1.1.40 - quick start
    and scoring real jobs immediately, and keeps working when you close
    the browser. Use the Start/Pause button (top bar) and the pulse icon
    (status + what's running now) anytime.
+
+v1.1.42 adds: updates are now forced — when a new release is published every
+client detects it automatically (startup + every 5 minutes) and upgrades itself
+(download, silent install, restart; your data is kept). No opt-out. Note the
+first step onto v1.1.42 is manual: run the new Setup.exe once.
+
+v1.1.41 adds: selecting another profile account pauses the current one and
+signs you out so you enter that account's password before it runs; no silent
+switching, and local/cloud can never run concurrently (the local agent and its
+lease are auto-paused whenever the GitHub cloud schedule is active). Profile
+labels now clearly say "Signed-in profile" / "Signed in" instead of mixing
+account and agent status.
 
 v1.1.40 adds: the sign-in screen no longer claims one identity up front —
 its subtitle follows the profile account you pick ("Signing in to the ..."

@@ -5,9 +5,16 @@ Sources (checked in order):
   1. A local installer — Settings override path, else the newest
      ``*Setup.exe`` next to the app (frozen) or in the project's
      ``release\\`` folder (source runs).
-  2. An online manifest URL from Settings — either a GitHub
-     ``releases/latest`` API response or a simple JSON document
+  2. Online, by default — the project's GitHub ``releases/latest`` API
+     (``DEFAULT_MANIFEST_URL``; a custom manifest URL from Settings
+     overrides it, a blank one falls back to the default). Also accepts a
+     simple JSON document
      ``{"version": "1.2.0", "installer_url": "https://…/Setup.exe", "notes": "…"}``.
+
+FORCED updates: when a newer release exists, desktop clients automatically
+download and silently install it (then restart) — there is no opt-out mode.
+Publishing a release (``.github/workflows/release.yml`` on a ``v*.*.*`` tag)
+therefore upgrades every running client on its next background check.
 
 The installer replaces only program files (the data folder is untouched),
 relaunches the app afterwards (Inno [Run] postinstall), and on startup
@@ -46,6 +53,24 @@ def installer_supported():
 SERVER_UPDATE_HINT = ("This is a server deployment — update it by redeploying "
                       "(git pull && docker compose up -d --build on the VPS/VPS host), "
                       "not with the Windows installer.")
+
+# Official release feed every desktop client polls by default. Publishing a
+# GitHub Release with the Setup.exe attached (release.yml, on a v*.*.* tag)
+# is what makes clients detect + forced-upgrade to that version.
+DEFAULT_MANIFEST_URL = "https://api.github.com/repos/chelotianempire/jobpilot-ai/releases/latest"
+
+
+def effective_manifest_url(settings=None):
+    """Online release feed to poll: the configured URL, or the official
+    GitHub releases feed when blank/unset (blank never disables detection)."""
+    url = ((settings or {}).get("update_manifest_url") or "").strip()
+    return url or DEFAULT_MANIFEST_URL
+
+
+def normalize_update_mode(mode=None):
+    """Updates are FORCED: legacy off/notify/download settings are coerced to
+    silent auto-install so no client can stay behind on an old release."""
+    return "install"
 
 
 def parse_version(v):
@@ -101,8 +126,14 @@ def _best_local(settings):
     return best, (_version_from_name(best.name) if best else "")
 
 
-def _fetch_manifest(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "JobPilotAI", "Accept": "application/json"})
+def _fetch_manifest(url, token=""):
+    headers = {"User-Agent": "JobPilotAI", "Accept": "application/json"}
+    token = (token or "").strip()
+    if token and "api.github.com" in url:
+        # Authenticated GitHub API calls avoid the 60 req/hr anonymous limit
+        # (background checks poll every few minutes).
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=15) as r:
         data = json.loads(r.read().decode("utf-8", "ignore"))
     if isinstance(data, dict) and ("tag_name" in data or "assets" in data):
@@ -227,10 +258,15 @@ def check(settings=None):
     res = {"current": cur, "latest": "", "notes": "", "installer_url": "",
            "local_installer": "", "update_available": False, "error": "",
            "git_update": False, "git_sha": "", "git_dirty": False,
+           "forced": False, "manifest_url": effective_manifest_url(settings),
+           "update_source": "",
            "installer_supported": installer_supported(), "server_mode": not installer_supported()}
     if not res["installer_supported"]:
         res["detail"] = SERVER_UPDATE_HINT
         return res
+    # Desktop clients always run the newest release: an available update is
+    # mandatory and applied automatically by auto_check_once.
+    res["forced"] = True
     try:
         path, ver = _best_local(settings)
         if path:
@@ -238,21 +274,23 @@ def check(settings=None):
             if ver:
                 res["latest"] = ver
                 res["update_available"] = is_newer(ver, cur)
+                if res["update_available"]:
+                    res["update_source"] = "local"
     except Exception:
         pass
-    url = ((settings or {}).get("update_manifest_url") or "").strip()
-    if url:
-        try:
-            man = _fetch_manifest(url)
-            if man["version"] and (not res["latest"] or is_newer(man["version"], res["latest"])):
-                res["latest"] = man["version"]
-                res["installer_url"] = man["installer_url"]
-                res["notes"] = man["notes"]
-                res["update_available"] = is_newer(man["version"], cur)
-            elif man["version"] and not res["latest"]:
-                res["latest"] = man["version"]
-        except Exception as e:
-            res["error"] = f"online update check failed: {type(e).__name__}: {e}"[:300]
+    url = res["manifest_url"]
+    try:
+        _tok = ((settings or {}).get("github_token") or "") if "api.github.com" in url else ""
+        man = _fetch_manifest(url, token=_tok)
+        if man["version"] and (not res["latest"] or is_newer(man["version"], res["latest"])):
+            res["latest"] = man["version"]
+            res["installer_url"] = man["installer_url"]
+            res["notes"] = man["notes"]
+            res["update_available"] = is_newer(man["version"], cur)
+            if res["update_available"]:
+                res["update_source"] = "online"
+    except Exception as e:
+        res["error"] = f"online update check failed: {type(e).__name__}: {e}"[:300]
     # Source-checkout self-update: detect a newer commit/version on origin/main
     # so the recommended python launcher gets real self-updates (not a
     # repeated installer prompt).
@@ -266,6 +304,7 @@ def check(settings=None):
                 if not res["latest"] or parse_version(src.get("latest")) >= parse_version(res["latest"]):
                     res["latest"] = src.get("latest") or res["latest"]
                 res["update_available"] = True
+                res["update_source"] = "git"
                 if not res.get("notes"):
                     res["notes"] = f"Source checkout update ({res['git_sha']}) available on main."
     except Exception:
@@ -321,89 +360,119 @@ def launch_installer(installer_path, silent=False):
 
 
 # -- automatic checks ---------------------------------------------------------
-# Modes (Settings → App updates → auto_update_mode):
-#   off      never check automatically (manual Check button still works)
-#   notify   check on startup + daily; tell the user an update is available
-#   download also download the installer in the background, ready to run
-#   install  also silently install + restart (the app closes itself)
+# FORCED updates: every background pass checks the release feed and, when a
+# newer version exists, downloads + silently installs it and restarts (data
+# kept). The legacy auto_update_mode setting (off/notify/download) no longer
+# opts a client out — see normalize_update_mode. Server deployments are the
+# only exception (they update by redeploying, never via the Windows installer).
 _auto_thread = None
 _auto_stop = threading.Event()
+_forced_launched = set()   # versions already launched by this process
+_forced_warned = set()     # (version, reason) already logged/notified once
 
 
 def auto_check_once(settings=None, shutdown_fn=None):
-    """One automatic pass. Returns the check result (or None when off).
-    Network failures are quiet here — the manual Check button shows errors."""
+    """One forced-update pass. Returns the check result (or None on servers).
+    Network failures are quiet here — the manual Check button shows errors,
+    and the next background pass retries automatically."""
     from . import db, notify
     settings = settings if settings is not None else db.get_settings()
-    mode = ((settings or {}).get("auto_update_mode") or "off").strip().lower()
-    if mode not in ("notify", "download", "install"):
-        return None
     if not installer_supported():
         return None  # servers update by redeploy — never download/launch installers
     res = check(settings)
     if not res.get("update_available"):
         return res
     latest = res.get("latest") or ""
-    db.log_activity("update", f"Update available: v{latest}",
-                    "Found by automatic check. Open Settings → App updates to install it now.")
+    if latest and latest in _forced_launched:
+        return res  # already installing this version; don't relaunch/loop
+
+    # Never interrupt a scan/rescore + send cycle mid-flight: defer to the
+    # next pass (the upgrade still happens automatically once it finishes).
     try:
-        notify.push("update", f"Update available: v{latest}",
-                    "A newer JobPilot AI is ready — open Settings → App updates to upgrade (your data is kept).",
+        from .agent import AGENT as _AG
+        if _AG.scanning:
+            _key = (latest, "scanning")
+            if _key not in _forced_warned:
+                _forced_warned.add(_key)
+                db.log_activity("update", f"Forced upgrade to v{latest} deferred",
+                                "A local scan/rescore is running — the forced upgrade runs automatically as soon as it finishes.")
+            return res
+    except Exception:
+        pass
+
+    def _warn_once(reason, title, detail):
+        _key = (latest, reason)
+        if _key in _forced_warned:
+            return
+        _forced_warned.add(_key)
+        db.log_activity("update", title, detail)
+        try:
+            notify.push("update", title, detail, "settings")
+        except Exception:
+            pass
+
+    db.log_activity("update", f"New release v{latest} — forced upgrade starting",
+                    "JobPilot updates automatically to new releases (no action needed); your data is kept.")
+    try:
+        notify.push("update", f"Upgrading to v{latest} automatically",
+                    "A newer JobPilot AI release was found — downloading and installing now (your data is kept).",
                     "settings")
     except Exception:
         pass
-    if mode in ("download", "install"):
-        # Source checkout: self-update by fast-forwarding main and restarting
-        # the python process (never the Windows installer - that would leave
-        # the source launcher stale and prompt again next start).
-        if res.get("git_update") and source_checkout_root():
-            if res.get("git_dirty"):
-                db.log_activity("update", f"Update v{latest} waiting (uncommitted local changes)",
-                                "Commit or stash local changes so JobPilot can fast-forward main automatically.")
-                try:
-                    notify.push("update", f"Update v{latest} waiting on local changes",
-                                "Commit/stash your local changes to let the source checkout self-update.",
-                                "settings")
-                except Exception:
-                    pass
-                return res
-            if mode == "install":
-                ok, detail = apply_git_update()
-                db.log_activity("update", f"Automatic upgrade to v{latest}", detail)
-                if ok and shutdown_fn:
-                    def _restart_source():
-                        time.sleep(4)
-                        try: shutdown_fn()
-                        except Exception: pass
-                        time.sleep(2)
-                        spawn_source_restart()
-                    threading.Thread(target=_restart_source, daemon=True,
-                                     name="jobpilot-source-update-restart").start()
+
+    # Source checkout: self-update by fast-forwarding main and restarting
+    # the python process (never the Windows installer - that would leave
+    # the source launcher stale and prompt again next start).
+    if res.get("git_update") and source_checkout_root():
+        if res.get("git_dirty"):
+            _warn_once("dirty", f"Forced upgrade to v{latest} waiting (uncommitted local changes)",
+                       "Commit or stash local changes so JobPilot can fast-forward main automatically.")
             return res
-        installer = res.get("local_installer") or ""
-        try:
-            if not installer and res.get("installer_url"):
-                installer = download_installer(res["installer_url"], latest)
-        except Exception as e:
-            db.log_activity("update", f"Update v{latest} download failed", f"{type(e).__name__}: {e}")
-            return res
-        if mode == "install" and installer:
-            started, detail = launch_installer(installer, silent=True)
-            db.log_activity("update", f"Automatic upgrade to v{latest}", detail)
-            if started and shutdown_fn:
+        ok, detail = apply_git_update()
+        db.log_activity("update", f"Forced upgrade to v{latest}", detail)
+        if ok:
+            _forced_launched.add(latest)
+            if shutdown_fn:
+                def _restart_source():
+                    time.sleep(4)
+                    try: shutdown_fn()
+                    except Exception: pass
+                    time.sleep(2)
+                    spawn_source_restart()
+                threading.Thread(target=_restart_source, daemon=True,
+                                 name="jobpilot-source-update-restart").start()
+        return res
+
+    installer = res.get("local_installer") or ""
+    try:
+        if not installer and res.get("installer_url"):
+            installer = download_installer(res["installer_url"], latest)
+    except Exception as e:
+        db.log_activity("update", f"Forced upgrade to v{latest} download failed (will retry)",
+                        f"{type(e).__name__}: {e}")
+        return res
+    if installer:
+        started, detail = launch_installer(installer, silent=True)
+        db.log_activity("update", f"Forced upgrade to v{latest}", detail)
+        if started:
+            _forced_launched.add(latest)
+            if shutdown_fn:
                 def _later():
                     time.sleep(4)
                     try: shutdown_fn()
                     except Exception: pass
                 threading.Thread(target=_later, daemon=True, name="jobpilot-auto-update-shutdown").start()
+    else:
+        _warn_once("no-installer", f"Forced upgrade to v{latest} has no installer",
+                   "The release feed named no Setup.exe asset — publish the installer with the GitHub Release.")
     return res
 
 
-AUTO_CHECK_INTERVAL = 30 * 60  # seconds between background update checks
+AUTO_CHECK_INTERVAL = 5 * 60  # seconds between background forced-update checks
 
 
 def start_auto_checks(shutdown_fn=None):
-    """Background thread: check shortly after startup, then every 30 minutes."""
+    """Background thread: forced-update check shortly after startup, then every 5 minutes."""
     global _auto_thread
     if _auto_thread and _auto_thread.is_alive():
         return _auto_thread

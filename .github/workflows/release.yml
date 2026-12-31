@@ -1,0 +1,118 @@
+name: Release (forced client upgrade)
+
+# Publishing a release is what upgrades every desktop client: JobPilot polls
+# https://api.github.com/repos/<repo>/releases/latest and automatically
+# (forced) downloads + silently installs the newest *Setup.exe asset,
+# then restarts upgraded. There is no opt-out mode on the client.
+#
+# To publish a release:
+#   1. Bump the version in jobpilot/__init__.py, installer/JobPilotAI.iss
+#      (#define AppVersion) and CHANGELOG.md; commit.
+#   2. Tag and push it:  git tag v1.2.3 && git push origin v1.2.3
+# The tag must match __version__ (verified below). This workflow builds the
+# single-file app, builds the Inno installer, and publishes the GitHub
+# Release with JobPilotAI-v<version>-Setup.exe attached — clients pick it up
+# on their next background check (startup / every 5 minutes).
+# Manual runs (Actions -> Release -> Run workflow) build the installer; they
+# publish too unless "publish" is unchecked (then download the artifact).
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish the GitHub Release (clients forced-upgrade to it)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write  # create the release + upload the Setup.exe asset
+
+concurrency:
+  group: jobpilot-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Resolve + verify version
+        id: ver
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $src = Get-Content jobpilot/__init__.py -Raw
+          if ($src -notmatch '__version__\s*=\s*"([^"]+)"') { throw "version not found in jobpilot/__init__.py" }
+          $ver = $Matches[1]
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $tagVer = $env:GITHUB_REF_NAME.TrimStart("v")
+            if ($tagVer -ne $ver) { throw "Tag $env:GITHUB_REF_NAME does not match __version__ $ver - bump jobpilot/__init__.py, installer AppVersion and CHANGELOG.md first" }
+          }
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          "tag=v$ver" >> $env:GITHUB_OUTPUT
+          Write-Host "Release version: $ver"
+
+      - name: Install build dependencies
+        run: python -m pip install --upgrade pip pyinstaller pymupdf python-docx cryptography Pillow playwright pytesseract
+
+      - name: Build app executable (PyInstaller)
+        run: pyinstaller JobPilotAI.spec --noconfirm
+
+      - name: Stamp installer version
+        shell: pwsh
+        env:
+          VER: ${{ steps.ver.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $iss = Get-Content installer/JobPilotAI.iss -Raw
+          $iss = $iss -replace '#define AppVersion "[^"]+"', "#define AppVersion `"$env:VER`""
+          Set-Content installer/JobPilotAI.iss -Value $iss -NoNewline
+          Select-String -Path installer/JobPilotAI.iss -Pattern "AppVersion"
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup --yes --no-progress
+
+      - name: Build installer
+        shell: pwsh
+        env:
+          VER: ${{ steps.ver.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { $iscc = "C:\Program Files\Inno Setup 6\ISCC.exe" }
+          & $iscc "/DAppVersion=$env:VER" installer\JobPilotAI.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+          Get-ChildItem release\*Setup.exe | Format-Table Name, Length
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: JobPilotAI-${{ steps.ver.outputs.version }}-Setup
+          path: release/*Setup.exe
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (clients forced-upgrade to this)
+        if: ${{ github.event_name == 'push' || inputs.publish }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $asset = (Get-ChildItem release\*Setup.exe | Select-Object -First 1).FullName
+          gh release create $env:TAG $asset --title "JobPilot AI $env:TAG" --generate-notes
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "Release already exists - replacing its installer asset"
+            gh release upload $env:TAG $asset --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+          }
+          Write-Host "Published $env:TAG - desktop clients will detect and forced-upgrade on their next check"

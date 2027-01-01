@@ -301,6 +301,44 @@ try:
 finally:
     _llmmod.configured_for, _llmmod.chat_auto = _ocfg, _ochat
 
+# Portfolio link in AI drafts (v1.1.61): the prompt asks the model to weave
+# the exact URL in creatively as evidence for the posting; the per-request
+# instruction repeats it as mandatory. A draft that drops it is re-asked from
+# the next model with an explicit note; if every model omits it, the exact
+# URL is inserted before the closing instead of discarding the AI draft.
+assert "weave that exact URL CREATIVELY" in _llmmod.GEN_SYSTEM
+assert "never claim specific portfolio items" in _llmmod.GEN_SYSTEM
+_pf_body2 = _valid_body.replace(
+    "I would welcome an interview",
+    f"Examples of my reconciliations work are collected at {_pf_url} for teams that wish to review them. I would welcome an interview")
+assert _pf_url in _pf_body2 and _pf_body2 != _valid_body
+_pf_ai_calls = []
+def _mock_chat_pf(*a, **k):
+    _pf_ai_calls.append((a, k))
+    _b = _valid_body if len(_pf_ai_calls) == 1 else _pf_body2
+    return (json.dumps({"subject": "Application for Accountant - Jane Doe", "body": _b,
+                        "cover_letter": _b}), {"model": "mock"})
+_llmmod.configured_for = lambda s, a: True
+_llmmod.chat_auto = _mock_chat_pf
+try:
+    _pf_ai_gen = _llmmod.generate_application({}, dict(profile, portfolio_url=_pf_url), job, [])
+    assert _pf_ai_gen and _pf_url in _pf_ai_gen["body"], _pf_ai_gen
+    assert len(_pf_ai_calls) == 2, _pf_ai_calls
+    assert _pf_url in _pf_ai_calls[0][0][2] and "MANDATORY" in _pf_ai_calls[0][0][2], _pf_ai_calls[0][0][2][-500:]
+    assert "omitted the mandatory portfolio link" in _pf_ai_calls[1][0][2], _pf_ai_calls[1][0][2][-500:]
+finally:
+    _llmmod.configured_for, _llmmod.chat_auto = _ocfg, _ochat
+_llmmod.configured_for = lambda s, a: True
+_llmmod.chat_auto = lambda *a, **k: (json.dumps(
+    {"subject": "Application for Accountant - Jane Doe", "body": _valid_body,
+     "cover_letter": _valid_body}), {"model": "mock"})
+try:
+    _pf_ai_gen2 = _llmmod.generate_application({}, dict(profile, portfolio_url=_pf_url), job, [])
+    assert _pf_ai_gen2 and _pf_url in _pf_ai_gen2["body"] and _pf_url in _pf_ai_gen2["cover_letter"], _pf_ai_gen2
+    assert _llmmod._pf_present(_pf_ai_gen2["body"], _pf_url)
+finally:
+    _llmmod.configured_for, _llmmod.chat_auto = _ocfg, _ochat
+
 # Relevance-led drafting (v1.1.31): a collections posting must lead with the
 # loan/delinquency experience, not the treasury summary dump; and a generic
 # AI draft that ignores it loses to the tailored local draft (guardrail).
@@ -2544,6 +2582,29 @@ db.switch_profile("main")
 assert db.get_profile().get("portfolio_url") == _pf_url  # main keeps its own URL
 db.update_profile({"portfolio_url": ""})
 db.delete_profile(_other_pf["id"])
+# v1.1.61: the backfill marker is stamped only when a URL is actually found —
+# a signature/CV that gains its Portfolio line later must still backfill
+# (the old behaviour starved the cloud bundle permanently).
+_sig_saved_pf = db.get_settings().get("email_signature") or ""
+_pf_doc_saved = [(r["id"], r["extracted_text"]) for r in
+                  db.rows("SELECT id,extracted_text FROM documents WHERE extracted_text LIKE '%portfolio%'")]
+for _did_pf, _tx_pf in _pf_doc_saved:
+    db.execute("UPDATE documents SET extracted_text='' WHERE id=?", (_did_pf,))
+try:
+    db.set_settings({"email_signature": "Best Regards,\nTester\nEmail: t@example.com"})
+    db.execute("DELETE FROM settings WHERE k='portfolio_url_backfilled'")
+    db._migrate_portfolio_url(db.connect())
+    assert str((db.row("SELECT v FROM settings WHERE k='portfolio_url_backfilled'") or {}).get("v") or "") != "1", \
+        "marker must not be stamped when no URL was found"
+    assert not str(db.get_profile().get("portfolio_url") or "").strip()
+    db.set_settings({"email_signature": "Best Regards,\nTester\nPortfolio: " + _pf_url})
+    db._migrate_portfolio_url(db.connect())
+    assert db.get_profile().get("portfolio_url") == _pf_url, db.get_profile()
+finally:
+    for _did_pf, _tx_pf in _pf_doc_saved:
+        db.execute("UPDATE documents SET extracted_text=? WHERE id=?", (_tx_pf, _did_pf))
+    db.update_profile({"portfolio_url": ""})
+    db.set_settings({"email_signature": _sig_saved_pf})
 
 # Previously sent cloud applications that failed the checklist are repaired
 # and resent once with the current CV; a repeat sweep doesn't resend them.
@@ -3831,6 +3892,26 @@ assert "3000" in _wd_src and "actions: write" in _wd_src and "JOBPILOT_ACTIONS_S
 # nonzero (red run) instead of silently discarding the whole scan.
 _cd_src = (_root / "tools" / "cloud_data.py").read_text(encoding="utf-8")
 assert "return 4" in _cd_src and "was NOT saved" in _cd_src
+# Profile uniqueness (v1.1.61): the cloud executor is main-only. The headless
+# entry activates main before any cloud action, and the CLI seed refuses to
+# pack a data dir whose active profile is another person.
+_main_src = (_root / "main.py").read_text(encoding="utf-8")
+assert '_db.switch_profile("main")' in _main_src and '_db.active_profile_id() != "main"' in _main_src, _main_src[:2000]
+import importlib.util as _ilu, sqlite3 as _sq3
+_spec_cd = _ilu.spec_from_file_location("cloud_data_tool", str(_root / "tools" / "cloud_data.py"))
+_cd_tool = _ilu.module_from_spec(_spec_cd); _spec_cd.loader.exec_module(_cd_tool)
+_seed_dir = Path(tempfile.mkdtemp())
+_sc = _sq3.connect(str(_seed_dir / "jobpilot.db"))
+_sc.execute("CREATE TABLE settings(k TEXT,v TEXT)")
+_sc.execute("INSERT INTO settings VALUES('active_profile_id','someone-else')")
+_sc.commit(); _sc.close()
+assert _cd_tool._bundle_active_profile(str(_seed_dir)) == "someone-else"
+class _SeedArgs: data = str(_seed_dir)
+assert _cd_tool.cmd_seed(_SeedArgs()) == 2
+assert not (_seed_dir / "cloud-data.key").exists()
+_sc = _sq3.connect(str(_seed_dir / "jobpilot.db"))
+_sc.execute("UPDATE settings SET v='main'"); _sc.commit(); _sc.close()
+assert _cd_tool._bundle_active_profile(str(_seed_dir)) == "main"
 assert "confirmed" in _pause_src and "schedule_state(timeout=10)" in _pause_src, _pause_src[-800:]
 _app_src2 = (_root / "static" / "app.js").read_text(encoding="utf-8")
 assert "does NOT cancel" in _app_src2 and "does NOT cancel" in _hub_src

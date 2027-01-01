@@ -1,5 +1,31 @@
 # Changelog
 
+## v1.1.61 - AI drafts weave in the portfolio link; cloud runs always execute as main
+
+### Fixed
+- **AI application drafts creatively include the portfolio link.** The
+  Generation Agent prompt no longer asks for one stock "My portfolio is
+  available at …" sentence: it must weave the exact `portfolio_url` into the
+  body (and cover letter) as evidence for THIS posting — tied to a confirmed
+  fact/requirement, phrased freshly per employer, never claiming portfolio
+  contents that are not in the confirmed facts, and copied
+  character-for-character. A per-request mandatory block repeats the exact
+  URL in the instruction itself; a draft that drops/mangles it is re-asked
+  from the next model with an explicit note, and if every model omits it the
+  best AI draft is kept with the exact URL inserted before the closing
+  instead of falling back to the stock template.
+- **Cloud runs can never execute as the wrong profile.** The headless cloud
+  entry (`main.py --headless-scan`) now activates the main profile before
+  scan/report/repair: a bundle seeded while another profile was active
+  previously ran the scheduled executor as that person (their profile mirror,
+  CV and settings). The CLI seed (`tools/cloud_data.py seed`) likewise
+  refuses to pack a data dir whose active profile is not main.
+- **Portfolio backfill no longer gives up permanently.** The one-time
+  backfill marker was stamped even when no URL was found anywhere, blocking
+  the link forever for users whose CV/signature gained a Portfolio line
+  later (this is what starved the cloud bundle). The marker is now set only
+  when a URL was found; a deliberate manual clear still sticks.
+
 ## v1.1.60 - Portfolio URL stays on its own profile
 
 ### Fixed

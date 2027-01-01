@@ -98,6 +98,13 @@ def main():
         os.environ.setdefault("JOBPILOT_CLOUD", "1")
         from jobpilot import db as _db
         _db.connect()
+        # The scheduled cloud executor is the MAIN profile only. A bundle
+        # seeded while another profile was active carries that profile as
+        # active (profile id=1 mirrors it) — switch to main first (saves the
+        # outgoing snapshot, then mirrors main into id=1) so a cloud run can
+        # never draft/send as the wrong person with the wrong CV.
+        if _db.active_profile_id() != "main":
+            _db.switch_profile("main")
         from jobpilot.agent import (AGENT, maybe_cloud_report, send_report,
                                     write_hub_status)
         _mode = (os.environ.get("JOBPILOT_RUN_MODE") or "scan").strip().lower()

@@ -127,8 +127,33 @@ def cmd_push(args):
     return 0
 
 
+def _bundle_active_profile(data_dir):
+    """active_profile_id recorded in a data dir's DB ('' when unset/absent)."""
+    import sqlite3
+    p = Path(data_dir) / "jobpilot.db"
+    if not p.exists():
+        return ""
+    try:
+        c = sqlite3.connect(f"file:{p}?mode=ro", uri=True)
+        r = c.execute("SELECT v FROM settings WHERE k='active_profile_id'").fetchone()
+        c.close()
+        return str(r[0]).strip() if r and r[0] else ""
+    except Exception:
+        return ""
+
+
 def cmd_seed(args):
     """Local one-time (or after-settings-change) seed: key + secret + pack + push."""
+    _active = _bundle_active_profile(args.data)
+    if _active and _active != "main":
+        # The bundle's profile id=1 mirror + active_profile_id decide WHO the
+        # scheduled cloud runs draft/send as. Seeding another person's active
+        # DB would make the cloud executor that person — refuse; switch to
+        # main in the app first (in-app sync_up enforces the same rule).
+        print(f"::error::active profile is '{_active}', not 'main' — switch to the main "
+              "profile in the app before seeding, so the cloud bundle is main's profile, "
+              "never another person's.", file=sys.stderr)
+        return 2
     key, created = ensure_local_key(args.data)
     print(f"cloud-data key: {'created' if created else 'reusing'} {Path(args.data) / 'cloud-data.key'} (source data: {args.data})")
     t = _run(["gh", "secret", "set", KEY_ENV, "--body", key.decode()])

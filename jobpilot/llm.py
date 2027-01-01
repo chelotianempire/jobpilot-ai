@@ -543,9 +543,20 @@ GEN_SYSTEM = ("You are JobPilot's Generation Agent. Write a job application tail
   "Structure: greeting; short applying paragraph; a fit paragraph tying facts to the stated "
   "requirements; a highlights block (bullets are fine, vary the heading); one 'Relevant "
   "skills:' line; one 'Education:' line; a brief closing offering an interview. "
-  "If the confirmed facts include portfolio_url, include one sentence in the body "
-  "giving that exact URL (e.g. 'My portfolio is available at <url>.') before the "
-  "closing, and include the same link in the cover letter. Body "
+  "If the confirmed facts include portfolio_url, weave that exact URL CREATIVELY "
+  "into the body and the cover letter — never a tacked-on identical stock sentence "
+  "('My portfolio is available at...' in every application reads automated). Present "
+  "the portfolio as evidence for THIS posting: point the employer to relevant work "
+  "where they can see proof of the duties/skills the job asks for, tying the sentence "
+  "to a confirmed fact or requirement already addressed in your letter (e.g. 'Examples "
+  "of my <relevant work> are collected at <url>', 'Samples of my <relevant work> are "
+  "at <url> should the team wish to review them', 'More of my <relevant work> can be "
+  "seen at <url>'). Invent your own wording in that shape, varied for this employer; "
+  "never claim specific portfolio items, projects or results that are not in the "
+  "confirmed facts. Copy the URL character-for-character exactly as supplied (keep "
+  "https://, never shorten, reformat, anchor-text or alter it), place it where it "
+  "strengthens the fit paragraph or just before the closing, and include the same "
+  "exact URL naturally in the cover letter too. Body "
   "150-230 words, real paragraphs, never a dumped CV. Do NOT add any sign-off/contact "
   'block (no name/email/phone signature — one is appended separately). Write the '
   'cover_letter similarly structured as a letter (it may end with Kind regards and the name). '
@@ -578,6 +589,42 @@ def _strip_signoff(body, profile=None):
     while lines and not lines[-1].strip():
         lines.pop()
     return "\n".join(lines).strip() + "\n"
+
+
+def _portfolio_url(profile):
+    _pf = str((profile or {}).get("portfolio_url") or "").strip().rstrip(".,;")
+    if _pf.lower().startswith("www."):
+        _pf = "https://" + _pf
+    return _pf
+
+
+def _pf_present(text, pf_url):
+    return not pf_url or pf_url in (text or "") or pf_url.rstrip("/") in (text or "")
+
+
+_PF_SENTENCES = (
+    "Examples of my work relevant to this role are collected at {pf}.",
+    "I have put together samples of my work at {pf} for teams that wish to see more.",
+    "More examples of my work can be seen at {pf}.",
+)
+
+
+def _ensure_portfolio(text, pf_url):
+    """Safety net only (the prompts ask the model to weave the link in itself):
+    if a drafted body/cover still lacks the exact URL, insert one natural
+    sentence before the closing so an AI draft never ships without it."""
+    if not pf_url or _pf_present(text, pf_url):
+        return text or ""
+    sentence = _PF_SENTENCES[len(text or "") % len(_PF_SENTENCES)].format(pf=pf_url)
+    body = (text or "").strip()
+    m = re.search(r"(?im)^(?:I would welcome|I would be glad|I would be pleased|"
+                  r"Thank you for your|I look forward|I am available|Kind regards|"
+                  r"Best regards|Warm regards|Yours sincerely|Sincerely)\b", body)
+    if m:
+        return (body[:m.start()].rstrip() + "\n\n" + sentence + "\n\n"
+                + body[m.start():].lstrip()).strip()
+    return (body + ("\n\n" if body else "") + sentence).strip()
+
 
 _STYLE_GUIDANCE = {
     "short": "STYLE SHORT: body 100-140 words, one-sentence intro, max 2 highlight bullets, no certifications block.",
@@ -643,7 +690,19 @@ def generate_application(settings, profile, job, attachments=(), style="standard
                    "automated to employers.")
     if extra_guidance:
         system += " " + str(extra_guidance)
+    _pf_url = _portfolio_url(profile)
+    if _pf_url:
+        # Per-request reinforcement with the exact URL in the instruction itself
+        # (not only buried in the facts payload), so the model weaves THAT link
+        # into the fit for this posting instead of dropping or mangling it.
+        system += (f" PORTFOLIO LINK — MANDATORY: the confirmed portfolio_url is {_pf_url}. "
+                   "The email body MUST contain that exact URL woven creatively into the fit "
+                   "for THIS posting (the portfolio as evidence of the relevant work), and the "
+                   "cover letter must contain it too. Copy it character-for-character — never "
+                   "shorten, reformat or omit it, and never reuse an identical portfolio "
+                   "sentence across applications.")
     _tried, _errors = [], []
+    _pf_note, _last_good = "", None
     with _GEN_LOCK:
         for _attempt in range(4):
             _temp = 0.55 if _attempt == 0 else 0.7
@@ -651,6 +710,8 @@ def generate_application(settings, profile, job, attachments=(), style="standard
                 " NOTE: a previous reply was unusable (not valid JSON, placeholder or empty). "
                 "Reply with ONLY the complete JSON object now — full sentences, no placeholders, "
                 "no prose before or after it.")
+            if _pf_note:
+                _sys += _pf_note
             try:
                 text, _entry = chat_auto(settings, "generation", _sys, user,
                                          max_tokens=1400, timeout=20, temperature=_temp,
@@ -703,8 +764,27 @@ def generate_application(settings, profile, job, attachments=(), style="standard
                     pass
             if not _meaningful(cover, 80, 15):
                 cover = body
+            if not _pf_present(body, _pf_url):
+                # Usable draft but the mandatory link was dropped/mangled: keep
+                # it as the last-good candidate and re-ask the NEXT model with
+                # an explicit note (the prompt block alone was not enough).
+                _errors.append(f"draft omitted the portfolio link ({(_entry or {}).get('model')})")
+                _last_good = {"subject": subject[:200], "body": body, "cover_letter": cover[:8000]}
+                _pf_note = (f" NOTE: a previous reply omitted the mandatory portfolio link. "
+                            f"Include the exact URL {_pf_url} woven naturally into the body "
+                            f"and the cover letter this time.")
+                continue
+            cover = _ensure_portfolio(cover, _pf_url)
             LAST_GEN_ERROR = ""
             return {"subject": subject[:200], "body": body, "cover_letter": cover[:8000]}
+    if _last_good:
+        # Every model wrote a usable draft but omitted the link: keep the best
+        # AI draft and insert the exact URL before the closing rather than
+        # discarding tailored work for the stock template.
+        _last_good["body"] = _ensure_portfolio(_last_good["body"], _pf_url)
+        _last_good["cover_letter"] = _ensure_portfolio(_last_good["cover_letter"], _pf_url)
+        LAST_GEN_ERROR = ""
+        return _last_good
     if _errors and all(("429" in _e or "rate" in _e.lower()) for _e in _errors):
         LAST_GEN_ERROR = "all configured AI models rate-limited: " + "; ".join(_errors)[:240]
     else:

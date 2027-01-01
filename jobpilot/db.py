@@ -349,7 +349,13 @@ def _migrate_portfolio_url(c):
                                   (json.dumps(data),))
             except Exception:
                 pass
-        c.execute("INSERT OR REPLACE INTO settings(k,v) VALUES('portfolio_url_backfilled','1')")
+        # Marker ONLY when a URL was actually found: stamping it on an empty
+        # result permanently blocked the backfill for users whose CV/signature
+        # gained a Portfolio line only later (the cloud bundle hit exactly
+        # this). A deliberate manual clear still sticks — the marker is set
+        # whenever a URL was once found/written.
+        if url:
+            c.execute("INSERT OR REPLACE INTO settings(k,v) VALUES('portfolio_url_backfilled','1')")
     except Exception:
         pass
 

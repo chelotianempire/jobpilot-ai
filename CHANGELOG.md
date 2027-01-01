@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.1.60 - Portfolio URL stays on its own profile
+
+### Fixed
+- **Portfolio link no longer leaks across profiles.** v1.1.59's one-time
+  backfill wrote the main profile's `portfolio_url` into the singleton
+  profile row unconditionally — but that row holds whichever profile is
+  *active*, so upgrading while another profile was active gave that
+  profile (and its snapshot) the main profile's link, and its
+  applications would have carried it. The backfill now writes the active
+  row only when main itself is active (main's snapshot always gets the
+  URL), and a one-time repair pass clears main's exact URL from any
+  non-main snapshot or non-main-active row it reached. Every other path
+  (generator, AI facts, checklist/repair, mailer, form-fill, CV
+  suggestions) already read only the active profile's own field.
+
 ## v1.1.59 - Portfolio link in every application email
 
 ### Added

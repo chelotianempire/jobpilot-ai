@@ -258,55 +258,91 @@ def _rebuild_profile_unique(c):
 
 
 def _migrate_portfolio_url(c):
-    """One-time backfill of profile.portfolio_url for installs whose CV /
-    email signature already carried a portfolio link before the field
-    existed (e.g. an updated CV swapped into Career Vault, or a signature
-    line 'Portfolio: https://…'). Sources, in order: the main person
-    snapshot, the email signature, the newest main-profile CV's extracted
-    text. Marker-guarded so a user clearing the field later sticks."""
+    """One-time backfill of profile.portfolio_url + per-profile isolation.
+
+    The portfolio link is a fact of the MAIN profile (its owner's CV /
+    signature) — it must never appear on another person profile. Sources,
+    in order: the main person snapshot, the email signature, the newest
+    main-profile CV's extracted text. Backfill is marker-guarded so a user
+    clearing the field later sticks.
+
+    Isolation (v1.1.60): profile id=1 holds whoever is ACTIVE, so the
+    backfill writes it only when main is active. v1.1.59 wrote id=1
+    unconditionally, and _sync_active_snapshot then persisted main's URL
+    into a non-main active profile's own snapshot — a one-time repair pass
+    clears that exact URL from every non-main snapshot (and from id=1
+    while a non-main profile is active); re-entering it there is always
+    possible from that profile's own My Profile screen."""
     try:
-        marker = c.execute("SELECT v FROM settings WHERE k='portfolio_url_backfilled'").fetchone()
-        if marker and str(marker[0]).strip() == "1":
-            return
+        def _norm(u):
+            u = str(u or "").strip().rstrip(".,;")
+            if u.lower().startswith("www."):
+                u = "https://" + u
+            return u.rstrip("/")
+        def _setting(k):
+            r_ = c.execute("SELECT v FROM settings WHERE k=?", (k,)).fetchone()
+            return str(r_[0]).strip() if r_ and r_[0] else ""
+        active_id = _setting("active_profile_id") or "main"
         url = ""
-        pat = r"portfolio\s*[:\-]?\s*((?:https?://|www\.)[^\s|\"'<>]+)"
         try:
-            r = c.execute("SELECT data FROM person_profiles WHERE id='main'").fetchone()
-            if r and r[0]:
-                data = json.loads(r[0])
+            r_ = c.execute("SELECT data FROM person_profiles WHERE id='main'").fetchone()
+            if r_ and r_[0]:
+                data = json.loads(r_[0])
                 if isinstance(data, dict):
-                    url = str(data.get("portfolio_url") or "").strip()
+                    url = _norm(data.get("portfolio_url"))
         except Exception:
             pass
+        pat = r"portfolio\s*[:\-]?\s*((?:https?://|www\.)[^\s|\"'<>]+)"
         if not url:
             try:
-                r = c.execute("SELECT v FROM settings WHERE k='email_signature'").fetchone()
-                if r and r[0]:
-                    m = re.search(pat, str(r[0]), re.I)
-                    if m: url = m.group(1)
+                sig = _setting("email_signature")
+                m = re.search(pat, sig, re.I) if sig else None
+                if m: url = _norm(m.group(1))
             except Exception:
                 pass
         if not url:
             try:
-                for r in c.execute("""SELECT extracted_text FROM documents
+                for r_ in c.execute("""SELECT extracted_text FROM documents
                                       WHERE category='CV / Resume'
                                         AND (profile_ref='main' OR profile_ref='' OR profile_ref IS NULL)
                                       ORDER BY created_at DESC LIMIT 5"""):
-                    m = re.search(pat, r[0] or "", re.I)
+                    m = re.search(pat, r_[0] or "", re.I)
                     if m:
-                        url = m.group(1); break
+                        url = _norm(m.group(1)); break
             except Exception:
                 pass
-        url = (url or "").strip().rstrip(".,;")
-        if url:
-            if url.lower().startswith("www."):
-                url = "https://" + url
-            c.execute("UPDATE profile SET portfolio_url=? WHERE id=1 AND COALESCE(portfolio_url,'')=''",
-                      (url,))
+        # Isolation repair (once): drop main's exact URL from other profiles.
+        if url and _setting("portfolio_url_isolation_fixed") != "1":
             try:
-                r = c.execute("SELECT data FROM person_profiles WHERE id='main'").fetchone()
-                if r:
-                    data = json.loads(r[0] or "{}")
+                for r_ in c.execute("SELECT id,data FROM person_profiles WHERE id<>'main'"):
+                    try: data = json.loads(r_[1] or "{}")
+                    except Exception: continue
+                    if isinstance(data, dict) and _norm(data.get("portfolio_url")) == url:
+                        data["portfolio_url"] = ""
+                        c.execute("UPDATE person_profiles SET data=? WHERE id=?",
+                                  (json.dumps(data), r_[0]))
+            except Exception:
+                pass
+            if active_id != "main":
+                try:
+                    r_ = c.execute("SELECT portfolio_url FROM profile WHERE id=1").fetchone()
+                    if r_ and _norm(r_[0]) == url:
+                        c.execute("UPDATE profile SET portfolio_url='' WHERE id=1")
+                except Exception:
+                    pass
+            c.execute("INSERT OR REPLACE INTO settings(k,v) VALUES('portfolio_url_isolation_fixed','1')")
+        if _setting("portfolio_url_backfilled") == "1":
+            return
+        if url:
+            # id=1 is the ACTIVE profile — main's URL lands there only when
+            # main itself is active; the main snapshot always gets it.
+            if active_id == "main":
+                c.execute("UPDATE profile SET portfolio_url=? WHERE id=1 AND COALESCE(portfolio_url,'')=''",
+                          (url,))
+            try:
+                r_ = c.execute("SELECT data FROM person_profiles WHERE id='main'").fetchone()
+                if r_:
+                    data = json.loads(r_[0] or "{}")
                     if isinstance(data, dict) and not str(data.get("portfolio_url") or "").strip():
                         data["portfolio_url"] = url
                         c.execute("UPDATE person_profiles SET data=? WHERE id='main'",

@@ -2519,6 +2519,31 @@ _ok_pf, _detail_pf = blockers_mod.apply_fix(
     db.get_settings(), db.get_profile())
 assert _ok_pf and db.get_profile().get("portfolio_url") == _pf_url, (_detail_pf, db.get_profile())
 db.update_profile({"portfolio_url": ""})
+# v1.1.60 isolation: main's portfolio URL belongs to main only. Simulate the
+# v1.1.59 leak state (other profile active, its snapshot + profile id=1 both
+# carrying main's URL, backfill marker already set) and assert the repair
+# clears the copies while main's own snapshot keeps the URL; re-running the
+# backfill must not write id=1 while the other profile is active.
+_other_pf = db.create_profile("Other Person", {"full_name": "Other Person", "portfolio_url": _pf_url})
+_main_snap = json.loads(db.row("SELECT data FROM person_profiles WHERE id='main'")["data"] or "{}")
+_main_snap["portfolio_url"] = _pf_url
+db.execute("UPDATE person_profiles SET data=? WHERE id='main'", (json.dumps(_main_snap),))
+db.execute("DELETE FROM settings WHERE k IN ('portfolio_url_backfilled','portfolio_url_isolation_fixed')")
+db.set_settings({"active_profile_id": _other_pf["id"]})
+db.execute("UPDATE profile SET portfolio_url=? WHERE id=1", (_pf_url,))
+db._migrate_portfolio_url(db.connect())
+_other_snap = json.loads(db.row("SELECT data FROM person_profiles WHERE id=?", (_other_pf["id"],))["data"] or "{}")
+assert not str(_other_snap.get("portfolio_url") or "").strip(), _other_snap
+assert not str(db.row("SELECT portfolio_url FROM profile WHERE id=1")["portfolio_url"] or "").strip()
+_main_snap2 = json.loads(db.row("SELECT data FROM person_profiles WHERE id='main'")["data"] or "{}")
+assert _main_snap2.get("portfolio_url") == _pf_url, _main_snap2
+db.execute("DELETE FROM settings WHERE k IN ('portfolio_url_backfilled','portfolio_url_isolation_fixed')")
+db._migrate_portfolio_url(db.connect())
+assert not str(db.row("SELECT portfolio_url FROM profile WHERE id=1")["portfolio_url"] or "").strip()
+db.switch_profile("main")
+assert db.get_profile().get("portfolio_url") == _pf_url  # main keeps its own URL
+db.update_profile({"portfolio_url": ""})
+db.delete_profile(_other_pf["id"])
 
 # Previously sent cloud applications that failed the checklist are repaired
 # and resent once with the current CV; a repeat sweep doesn't resend them.

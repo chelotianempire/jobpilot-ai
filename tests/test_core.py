@@ -2638,6 +2638,51 @@ _rsrow = db.row("SELECT * FROM applications WHERE id='resendtest01'")
 assert _rsrow["status"] == "Submitted" and json.loads(_rsrow["attachments"]) == ["CV_Probe.pdf"], _rsrow
 assert db.row("SELECT id FROM app_events WHERE application_id='resendtest01' AND event='Corrected resend sent'")
 assert _rs2["resent"] == 0, _rs2
+# v1.1.62: a portfolio-only checklist miss never triggers a corrected resend
+# (retroactive requirement for sends that passed when no portfolio_url was
+# configured) — employers must not get duplicate-looking second emails.
+_pfo_jid, _ = db.upsert_job({"title": "Accountant", "company": "PfOnlyProbeCo",
+                             "url": "https://probe.example/pfonlyprobe", "description": _cloud_desc,
+                             "location": "Nairobi, Kenya", "apply_email": "hr@pfonlyprobe.co.ke",
+                             "source": "ProbePfOnly", "published_at": ""})
+_pfo_job = db.row("SELECT * FROM jobs WHERE id=?", (_pfo_jid,))
+_gen_pfo = generate(db.get_profile(), _pfo_job, _att_n)  # profile pf is "" here: complete body, no link
+assert _pf_url not in _gen_pfo["body"]
+_now_pfo = db.now_iso()
+db.execute("""INSERT INTO applications(id,job_id,status,method,recipient,subject,body,cover_letter,
+              attachments,prepared_at,submitted_at,origin,created_at,updated_at)
+              VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+           ("pfonlytest01", _pfo_jid, "Submitted", "email", "hr@pfonlyprobe.co.ke",
+            _gen_pfo["subject"], _gen_pfo["body"], _gen_pfo["cover_letter"],
+            json.dumps(_att_n), _now_pfo, _now_pfo, "cloud", _now_pfo, _now_pfo))
+db.update_profile({"portfolio_url": _pf_url})
+_pfo_calls = []
+_agent_mod.mailer.smtp_missing = lambda s: []
+_agent_mod.mailer.send_email = lambda settings, prof, application, attachments: (
+    _pfo_calls.append((application, attachments)), "smtp:test:pfonly")[1]
+try:
+    _rs_pfo = _agent_mod.AGENT.correct_failed_sends()
+finally:
+    _agent_mod.mailer.smtp_missing, _agent_mod.mailer.send_email = _orig_smtp_missing, _orig_send_email
+    db.update_profile({"portfolio_url": ""})
+assert not [a for a, _f in _pfo_calls if a.get("recipient") == "hr@pfonlyprobe.co.ke"], _pfo_calls
+assert not db.row("SELECT id FROM app_events WHERE application_id='pfonlytest01' AND event='Corrected resend sent'")
+db.execute("DELETE FROM app_events WHERE application_id='pfonlytest01'")
+db.execute("DELETE FROM applications WHERE id='pfonlytest01'")
+# v1.1.62 employer matching: acronym/subset variants of the same employer match.
+assert _agent_mod._company_match("Kenya Accreditation Service (KENAS)", "KENAS")
+assert _agent_mod._company_match("KENAS", "Kenya Accreditation Service (KENAS)")
+assert _agent_mod._company_match("Acme", "Acme Holdings Limited")
+assert _agent_mod._company_match("Kaimosi Friends University College (KAFUCO)", "Kaimosi Friends University College")
+assert not _agent_mod._company_match("Acme Holdings", "Beta Holdings")
+assert not _agent_mod._company_match("", "Acme")
+assert not _agent_mod._company_match("Acme", "")
+# v1.1.62: manual form-assist refuses a position already sent (resendtest01 is
+# Submitted for ResendProbeCo/Accountant) instead of opening the form again.
+from jobpilot import formfill as _ff_mod
+_started_dup, _detail_dup = _ff_mod.start_assist(
+    db.row("SELECT * FROM jobs WHERE id=?", (_rsjid,)), {"id": "whatever"}, db.get_profile(), None)
+assert _started_dup is False and "Already applied" in _detail_dup, (_started_dup, _detail_dup)
 
 # Eligibility recheck: system-discarded failed drafts that qualify under
 # today's gates (finance-skill coverage, investment-analyst phrase) are

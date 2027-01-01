@@ -115,6 +115,21 @@ def attempt(job, profile, application, settings, cv_path=""):
         return False, "cloud form-submit is disabled in Settings", ""
     if daily_form_count() >= daily_cap(settings):
         return False, f"daily cloud form-submit cap reached ({daily_cap(settings)})", ""
+    # Defense in depth (the cloud caller checks too): never auto-submit a
+    # form for an employer+position this profile already sent, whatever
+    # channel the first submission used.
+    _dup = None
+    try:
+        from . import agent as _agent
+        _dup = _agent._find_sent_duplicate_by_company(
+            job.get("company") or "", job.get("title") or "",
+            location=job.get("location") or "",
+            exclude_app_id=(application or {}).get("id") or "")
+    except Exception:
+        _dup = None
+    if _dup:
+        return False, (f"duplicate: same employer + position already submitted "
+                       f"(application {_dup.get('id','')})"), ""
     url = (job.get("url") or "").strip()
     if not url.lower().startswith(("http://", "https://")):
         return False, "no usable posting URL", ""

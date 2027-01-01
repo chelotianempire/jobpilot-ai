@@ -1,5 +1,27 @@
 # Changelog
 
+## v1.1.62 - No duplicate employer contacts: portfolio-only resends stopped, company variants + form channels guarded
+
+### Fixed
+- **Corrected-resend sweep no longer resends for a portfolio-only miss.**
+  When `portfolio_url` was first configured, every cloud email sent before
+  that (which had passed the checklist then) suddenly "failed" the new
+  portfolio item and 22 employers got a second, duplicate-looking email.
+  The sweep now only resends for material defects in the delivered email
+  (missing CV, broken/placeholder body); a portfolio-only miss is left alone.
+- **Employer matching tolerates syndication variants.** The cross-channel
+  duplicate guard compared employer names exactly, so "Kenya Accreditation
+  Service (KENAS)" vs "KENAS" (and shortened forms like "Acme" vs "Acme
+  Holdings") slipped through and the same position was submitted twice.
+  Matching now also accepts a shared parenthetical acronym, an
+  initials match, or one name's tokens contained in the other's.
+- **Form channels are duplicate-guarded too.** Manual form-assist
+  (`start_assist`) and the cloud auto-submit (`formsubmit.attempt`, defense
+  in depth behind the caller's check) now refuse when this profile already
+  sent the same employer+position by any channel — previously only the
+  email send path was guarded, which is how a position got submitted by
+  form after an earlier form/email submission under a variant name.
+
 ## v1.1.61 - AI drafts weave in the portfolio link; cloud runs always execute as main
 
 ### Fixed

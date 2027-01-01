@@ -368,6 +368,30 @@ def start_assist(job, application, profile, cv_path=None, handoff_id=None):
     u = urlparse(url)
     if u.scheme not in ("http", "https") or not u.netloc:
         return False, "this job has no valid application URL to open"
+    # Duplicate guard (v1.1.62): never open/fill a form for a position this
+    # profile already sent (email or form) — a second submission to the same
+    # employer reads as spam. Same checks as the email send path.
+    _dup = None
+    try:
+        from . import agent as _agent
+        _dup = _agent._find_sent_duplicate_by_company(
+            (job or {}).get("company") or "", (job or {}).get("title") or "",
+            location=(job or {}).get("location") or "",
+            exclude_app_id=(application or {}).get("id") or "")
+        if not _dup:
+            _rec = _agent._usable_board_email(((job or {}).get("apply_email") or "").strip())
+            if _rec:
+                _dup = _agent._find_sent_duplicate(
+                    _rec, (job or {}).get("title") or "",
+                    location=(job or {}).get("location") or "",
+                    exclude_app_id=(application or {}).get("id") or "",
+                    exclude_job_id=(job or {}).get("id") or "")
+    except Exception:
+        _dup = None
+    if _dup:
+        return False, (f"Already applied to this position at this employer "
+                       f"(application {_dup.get('id','')}) — duplicate form assist blocked "
+                       f"so the employer is not contacted twice.")
     if remote_headless():
         return False, REMOTE_ASSIST_HINT
     if not available():

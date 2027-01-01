@@ -2162,6 +2162,13 @@ class Agent:
             non_cover = [c for c in checks if not c["ok"] and not c["item"].startswith("Cover letter")]
             if not non_cover:
                 continue  # delivered email itself was complete (cover letter isn't attached)
+            # Portfolio-only misses never justify a second email: the link
+            # requirement is retroactive for sends that passed when no
+            # portfolio_url was configured, and a duplicate-looking resend
+            # reads as spam to employers. Material defects (missing CV,
+            # broken/placeholder body) still resend below.
+            if all(c["item"].startswith("Portfolio link") for c in non_cover):
+                continue
             checked += 1
             if missing or ((not att_bytes) and has_cv_doc):
                 blocked += 1
@@ -3261,6 +3268,27 @@ def _company_key(company):
     toks = [t for t in s.split() if t not in ("ltd", "limited", "company", "co")]
     return " ".join(toks)
 
+def _company_match(a, b):
+    """Employer identity tolerant of board syndication variants the exact
+    key misses: 'Kenya Accreditation Service (KENAS)' vs 'KENAS' (KENAS was
+    emailed twice under both spellings), shortened forms ('Acme' vs 'Acme
+    Holdings'). Conservative: needs a shared acronym token, an initials
+    match, or one name's tokens wholly contained in the other's."""
+    ka, kb = _company_key(a), _company_key(b)
+    if not ka or not kb: return False
+    if ka == kb: return True
+    la, lb = ka.split(), kb.split()
+    ta, tb = set(la), set(lb)
+    def _acros(s):
+        out = set()
+        for grp in re.findall(r"\(([^)]+)\)", s or ""):
+            for tok in re.findall(r"[a-z0-9]+", grp.lower()):
+                if len(tok) >= 3: out.add(tok)
+        return out
+    if (_acros(a) & tb) or (_acros(b) & ta): return True
+    if "".join(t[0] for t in la) in tb or "".join(t[0] for t in lb) in ta: return True
+    return ta <= tb or tb <= ta
+
 def _find_sent_duplicate(recipient, title, location="", exclude_app_id="", exclude_job_id=""):
     """Return a previously SENT application for the same recipient + position
     (case/punctuation-normalised title) in the same place, ignoring the given
@@ -3301,7 +3329,7 @@ def _find_sent_duplicate_by_company(company, title, location="", exclude_app_id=
     for r in rows:
         if exclude_app_id and r.get("id") == exclude_app_id: continue
         if not db.row_visible(r): continue  # another workspace's sent application never suppresses this profile's
-        if _company_key(r.get("company") or "") != ck:
+        if not _company_match(company, r.get("company") or ""):
             continue
         if _position_key(r.get("title") or "") == key and _same_place(location, r.get("job_location") or ""):
             return r

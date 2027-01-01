@@ -210,6 +210,9 @@ def field_value(field, profile, application):
         return (profile.get("phone") or "").strip() or None
     if "linkedin" in h:
         return None  # profile has no verified LinkedIn field — never guess
+    if "portfolio" in h or "personal website" in h or "your website" in h:
+        _pf = (profile.get("portfolio_url") or "").strip()
+        return _pf or None
     if "full name" in h or "your name" in h or h.strip() == "name" or \
             (field.get("autocomplete") or "") == "name" or "applicant name" in h:
         return (profile.get("full_name") or "").strip() or None

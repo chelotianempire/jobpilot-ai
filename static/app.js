@@ -565,7 +565,7 @@ async function loadProfile(){
 }
 
 /* ---------------- Auto-complete from CV ---------------- */
-const SUGGEST_FIELDS = [["full_name","Full name"],["email","Email"],["phone","Phone"],["location","Location"],
+const SUGGEST_FIELDS = [["full_name","Full name"],["email","Email"],["phone","Phone"],["portfolio_url","Portfolio URL"],["location","Location"],
   ["languages","Languages"],["skills","Skills"],["education","Education"],["experience","Experience"]];
 function renderSuggestionReview(sug, aiUsed, current){
   const box = $("#suggestionReview"); if(!box) return;

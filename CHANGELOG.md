@@ -1,5 +1,22 @@
 # Changelog
 
+## v1.1.59 - Portfolio link in every application email
+
+### Added
+- **Portfolio URL profile field.** A new confirmed profile field
+  (`portfolio_url`, My Profile → Identity & contact) extracted from a
+  CV's "Portfolio:" header line by both the built-in parser and the AI
+  Document Agent (validated against the CV text — never invented), and
+  backfilled one-time from existing CVs/signatures on upgrade.
+- **Portfolio link guaranteed in application emails.** When set, the
+  local generator puts "My portfolio is available at …" in the email
+  body and cover letter; the AI Generation Agent is instructed to
+  include the exact URL; the pre-send checklist gains a "Portfolio
+  link appears in the email body" item and the draft repair inserts
+  the sentence when an AI draft omits it; and the mailer appends the
+  link at send time if a prepared draft still lacks it. Online-form
+  Assist also fills Portfolio/Website fields from the same fact.
+
 ## v1.1.58 - Always-visible Sign out & switch account
 
 ### Fixed

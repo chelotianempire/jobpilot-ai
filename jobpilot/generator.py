@@ -307,6 +307,14 @@ def generate(profile, job, attachments=(), style="standard"):
     _edu_blk = ""
     if edu_first:
         _edu_blk = "Education: " + (edu_first if edu_first.endswith((".", "!", "?")) else edu_first + ".")
+    # Portfolio link (confirmed profile fact): always rides just before the
+    # closing in email bodies AND cover letters (the cover reuses the core
+    # blocks minus the closing), so employers can open it without hunting
+    # through the attached CV. Blank = omitted, never invented.
+    _pf_url = str(profile.get("portfolio_url") or "").strip().rstrip(".,;")
+    if _pf_url.lower().startswith("www."):
+        _pf_url = "https://" + _pf_url
+    _portfolio_blk = f"My portfolio is available at {_pf_url}." if _pf_url else ""
     _cert_blk = ""
     if profile.get("certifications") and _cert_n:
         _cert_items = [s.strip() for s in re.split(r"[;\n]+", profile["certifications"]) if s.strip()][:_cert_n]
@@ -328,15 +336,15 @@ def generate(profile, job, attachments=(), style="standard"):
     if attachments:
         _closing += " Please find my CV attached for your consideration."
     if not (_intro_blk or _hl_blk or _skills_blk or _edu_blk or _cert_blk):
-        _core = [_apply, "Please refer to my attached CV for details of my background.", _closing]
+        _core = [_apply, "Please refer to my attached CV for details of my background.", _portfolio_blk, _closing]
     elif _variant == 1:
-        _core = [_apply, _intro_blk, _skills_blk, _hl_blk, _edu_blk, _cert_blk, _closing]
+        _core = [_apply, _intro_blk, _skills_blk, _hl_blk, _edu_blk, _cert_blk, _portfolio_blk, _closing]
     elif _variant == 2:
-        _core = [(_apply + (" " + _intro_blk if _intro_blk else "")), _hl_blk, _edu_blk, _skills_blk, _cert_blk, _closing]
+        _core = [(_apply + (" " + _intro_blk if _intro_blk else "")), _hl_blk, _edu_blk, _skills_blk, _cert_blk, _portfolio_blk, _closing]
     elif _variant == 3:
-        _core = [_apply, _hl_blk, _intro_blk, _skills_blk, _cert_blk, _edu_blk, _closing]
+        _core = [_apply, _hl_blk, _intro_blk, _skills_blk, _cert_blk, _edu_blk, _portfolio_blk, _closing]
     else:
-        _core = [_apply, _intro_blk, _hl_blk, _skills_blk, _edu_blk, _cert_blk, _closing]
+        _core = [_apply, _intro_blk, _hl_blk, _skills_blk, _edu_blk, _cert_blk, _portfolio_blk, _closing]
     blocks = [b for b in _core if b]
     if _company:
         _greetings = [f"Dear Hiring Team at {_company},", f"Dear {_company} Hiring Team,", f"Dear {_company} team,"]

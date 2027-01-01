@@ -335,6 +335,14 @@ def suggest_profile_fields(text):
         if re.match(r"(?:19|20)\d\d[-/]\d\d[-/]\d\d", cand): continue
         if re.fullmatch(r"\d{5}[- ]\d{5}", cand): continue  # postal-code shaped, not a phone
         out["phone"] = cand; break
+    # Portfolio link from the header block ("Portfolio: https://…" on CVs
+    # that carry one) — suggested like every other field, never auto-saved.
+    _pm = re.search(r"portfolio\s*[:\-]?\s*((?:https?://|www\.)[^\s|\"'<>]+)", text, re.I)
+    if _pm:
+        _pf = _pm.group(1).strip().rstrip(".,;")
+        if _pf.lower().startswith("www."):
+            _pf = "https://" + _pf
+        out["portfolio_url"] = _pf[:300]
 
     # --- section-aware parse ---------------------------------------------------
     sections = {k: [] for k in _HEADERS}

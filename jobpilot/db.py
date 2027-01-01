@@ -80,6 +80,7 @@ def init_schema(c):
     CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
     CREATE TABLE IF NOT EXISTS profile(id INTEGER PRIMARY KEY CHECK(id=1),
       full_name TEXT DEFAULT '', email TEXT DEFAULT '', phone TEXT DEFAULT '',
+      portfolio_url TEXT DEFAULT '',
       location TEXT DEFAULT '', summary TEXT DEFAULT '', skills TEXT DEFAULT '',
       education TEXT DEFAULT '', experience TEXT DEFAULT '', certifications TEXT DEFAULT '',
       availability TEXT DEFAULT '', target_titles TEXT DEFAULT '', industries TEXT DEFAULT '',
@@ -141,7 +142,8 @@ def init_schema(c):
     """)
     c.execute("INSERT OR IGNORE INTO profile(id,updated_at) VALUES(1,?)", (now_iso(),))
     # migrations for DBs created before these columns existed
-    for stmt in ("ALTER TABLE profile ADD COLUMN languages TEXT DEFAULT ''",
+    for stmt in ("ALTER TABLE profile ADD COLUMN portfolio_url TEXT DEFAULT ''",
+                 "ALTER TABLE profile ADD COLUMN languages TEXT DEFAULT ''",
                  "ALTER TABLE profile ADD COLUMN home_country TEXT DEFAULT ''",
                  "ALTER TABLE profile ADD COLUMN apply_scope TEXT DEFAULT 'all'",
                  "ALTER TABLE profile ADD COLUMN restrict_city TEXT DEFAULT ''",
@@ -206,6 +208,7 @@ def init_schema(c):
     except Exception:
         pass
     _seed_person_profiles(c)
+    _migrate_portfolio_url(c)
     _migrate_sources(c)
     _migrate_career_pages(c)
     _migrate_target_titles(c)
@@ -254,6 +257,67 @@ def _rebuild_profile_unique(c):
         c.execute(f"ALTER TABLE {tbl}_new RENAME TO {tbl}")
 
 
+def _migrate_portfolio_url(c):
+    """One-time backfill of profile.portfolio_url for installs whose CV /
+    email signature already carried a portfolio link before the field
+    existed (e.g. an updated CV swapped into Career Vault, or a signature
+    line 'Portfolio: https://…'). Sources, in order: the main person
+    snapshot, the email signature, the newest main-profile CV's extracted
+    text. Marker-guarded so a user clearing the field later sticks."""
+    try:
+        marker = c.execute("SELECT v FROM settings WHERE k='portfolio_url_backfilled'").fetchone()
+        if marker and str(marker[0]).strip() == "1":
+            return
+        url = ""
+        pat = r"portfolio\s*[:\-]?\s*((?:https?://|www\.)[^\s|\"'<>]+)"
+        try:
+            r = c.execute("SELECT data FROM person_profiles WHERE id='main'").fetchone()
+            if r and r[0]:
+                data = json.loads(r[0])
+                if isinstance(data, dict):
+                    url = str(data.get("portfolio_url") or "").strip()
+        except Exception:
+            pass
+        if not url:
+            try:
+                r = c.execute("SELECT v FROM settings WHERE k='email_signature'").fetchone()
+                if r and r[0]:
+                    m = re.search(pat, str(r[0]), re.I)
+                    if m: url = m.group(1)
+            except Exception:
+                pass
+        if not url:
+            try:
+                for r in c.execute("""SELECT extracted_text FROM documents
+                                      WHERE category='CV / Resume'
+                                        AND (profile_ref='main' OR profile_ref='' OR profile_ref IS NULL)
+                                      ORDER BY created_at DESC LIMIT 5"""):
+                    m = re.search(pat, r[0] or "", re.I)
+                    if m:
+                        url = m.group(1); break
+            except Exception:
+                pass
+        url = (url or "").strip().rstrip(".,;")
+        if url:
+            if url.lower().startswith("www."):
+                url = "https://" + url
+            c.execute("UPDATE profile SET portfolio_url=? WHERE id=1 AND COALESCE(portfolio_url,'')=''",
+                      (url,))
+            try:
+                r = c.execute("SELECT data FROM person_profiles WHERE id='main'").fetchone()
+                if r:
+                    data = json.loads(r[0] or "{}")
+                    if isinstance(data, dict) and not str(data.get("portfolio_url") or "").strip():
+                        data["portfolio_url"] = url
+                        c.execute("UPDATE person_profiles SET data=? WHERE id='main'",
+                                  (json.dumps(data),))
+            except Exception:
+                pass
+        c.execute("INSERT OR REPLACE INTO settings(k,v) VALUES('portfolio_url_backfilled','1')")
+    except Exception:
+        pass
+
+
 def _seed_person_profiles(c):
     """Ensure the legacy singleton profile (profile id=1) exists as the 'main'
     person profile, and that every pre-existing vault document belongs to it.
@@ -271,7 +335,7 @@ def _seed_person_profiles(c):
                 cols = [d[0] for d in c.execute("SELECT * FROM profile WHERE id=1 LIMIT 0").description or []]
                 rd = dict(zip(cols, r))
                 data = {f: (rd.get(f) or "") for f in
-                        ["full_name","email","phone","location","summary","skills","education",
+                        ["full_name","email","phone","portfolio_url","location","summary","skills","education",
                          "experience","certifications","languages","availability","target_titles",
                          "industries","locations_pref","remote_pref","min_salary","currency",
                          "exclusions","home_country","apply_scope","restrict_city","restrict_country",
@@ -773,7 +837,7 @@ def _migrate_secrets(c):
         pass
 
 # profile ------------------------------------------------------------------
-PROFILE_FIELDS = ["full_name","email","phone","location","summary","skills","education",
+PROFILE_FIELDS = ["full_name","email","phone","portfolio_url","location","summary","skills","education",
     "experience","certifications","languages","availability","target_titles","industries",
     "locations_pref","remote_pref","min_salary","currency","exclusions","home_country","apply_scope",
     "restrict_city","restrict_country","max_years_exp","automation_mode","match_threshold"]
@@ -817,6 +881,8 @@ def _clamp_patch(patch):
             if v not in ("all", "local", "international", "restricted"): v = "all"
         elif f in ("restrict_city", "restrict_country"):
             v = str(v or "").strip()[:160]
+        elif f == "portfolio_url":
+            v = str(v or "").strip()[:300]
         out[f] = v
     return out
 
@@ -1107,6 +1173,8 @@ def update_profile(patch):
                 if v not in ("all", "local", "international", "restricted"): v = "all"
             elif f in ("restrict_city", "restrict_country"):
                 v = str(v or "").strip()[:160]
+            elif f == "portfolio_url":
+                v = str(v or "").strip()[:300]
             cols.append(f"{f}=?"); args.append(v)
             p[f] = v
     if cols:

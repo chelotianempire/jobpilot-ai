@@ -223,6 +223,19 @@ _gb = generate(profile, {"title": "Finance Officer", "company": "Bank of Example
 assert _ga["body"] != _gb["body"], (_ga["body"][:200], _gb["body"][:200])
 assert "your company" not in generate(profile, {"title": "Clerk"}, [])["body"]
 assert "Anonymous" not in generate(profile, {"title": "Clerk", "company": "Anonymous employer"}, [])["body"]
+# Portfolio link: a confirmed portfolio_url rides in the email body AND the
+# cover letter; unset, it is omitted (never invented).
+_pf_url = "https://amos-cheloti-portfolio.pages.dev"
+_genpf = generate(dict(profile, portfolio_url=_pf_url), job, ["Jane_CV.pdf"])
+assert _pf_url in _genpf["body"] and _pf_url in _genpf["cover_letter"], _genpf
+assert _pf_url not in gen["body"]
+# The built-in CV parser extracts the header "Portfolio:" line.
+_sugpf = suggest_profile_fields(
+    "CHELOTI AMOS\nP.O BOX 57186-00200, Nairobi\nTel: +254 740791003\n"
+    "Email: chelotiamos9@gmail.com\nPortfolio: https://amos-cheloti-portfolio.pages.dev\n"
+    "LinkedIn: linkedin.com/in/amos-cheloti-52a9b919a\n\nCAREER PROFILE SUMMARY\n"
+    "Accountant with experience in treasury operations and reconciliations.")
+assert _sugpf.get("portfolio_url") == _pf_url, _sugpf
 _gp = dict(profile, skills="Excel, Payroll, Python")
 _gpay = generate(_gp, {"title": "Payroll Officer", "company": "Acme",
                        "description": "Payroll processing, payslips and statutory payroll duties."}, [])
@@ -2473,6 +2486,39 @@ _fixed, _fixes, _fchecks = _agent_mod.repair_application_draft({
 assert not _agent_mod.checklist_failures(_fchecks), (_fixes, _agent_mod.checklist_failures(_fchecks))
 assert "added proper greeting" in _fixes and "added CV attachment reference" in _fixes and "added closing paragraph" in _fixes, _fixes
 assert "supported audits" in _fixed["body"] and "Please find my CV attached" in _fixed["body"], _fixed
+# Portfolio checklist item: a profile with portfolio_url fails a body that
+# lacks the link, repair inserts it before the closing, and the mailer
+# appends it at send time when neither body nor signature carries it.
+_pfprof = dict(db.get_profile(), portfolio_url=_pf_url)
+_ck_pf = _agent_mod.application_checklist(_fapp["subject"], _fapp["body"], _fapp["cover_letter"],
+                                          _pfprof, _jobrow, _fapp["recipient"], _att_b, _att_n)
+assert any("Portfolio link" in f for f in _agent_mod.checklist_failures(_ck_pf)), _ck_pf
+_fixed_pf, _fixes_pf, _fchecks_pf = _agent_mod.repair_application_draft(
+    {"subject": _fapp["subject"], "body": _fapp["body"], "cover_letter": _fapp["cover_letter"]},
+    _pfprof, _jobrow, _fapp["recipient"], _att_b, _att_n)
+assert "added portfolio link" in _fixes_pf and _pf_url in _fixed_pf["body"], (_fixes_pf, _fixed_pf)
+assert not _agent_mod.checklist_failures(_fchecks_pf), _agent_mod.checklist_failures(_fchecks_pf)
+_msg_pf = _agent_mod.mailer.build_message(
+    {"smtp_from": "me@example.com", "email_signature": ""}, _pfprof,
+    {"recipient": "hr@probe.example", "subject": "Application for Accountant",
+     "body": "Dear Hiring Team,\n\nPlease consider me for the Accountant role.\n\nThank you for your consideration.\n"}, [])
+assert _pf_url in _msg_pf.get_content(), _msg_pf.get_content()
+_msg_pf2 = _agent_mod.mailer.build_message(
+    {"smtp_from": "me@example.com", "email_signature": ""}, _pfprof,
+    {"recipient": "hr@probe.example", "subject": "Application for Accountant",
+     "body": f"Dear Hiring Team,\n\nPlease consider me. My portfolio is available at {_pf_url}.\n"}, [])
+assert _msg_pf2.get_content().count(_pf_url) == 1, _msg_pf2.get_content()
+# Updating from the current CV: the deterministic Portfolio: line wins over
+# an AI suggestion in merge, and the blockers "fill from CV" fix applies it.
+_merged_pf = llm.merge_suggestions({"portfolio_url": _pf_url},
+                                   {"portfolio_url": "https://invented.example/"}, "")
+assert _merged_pf["portfolio_url"] == _pf_url, _merged_pf
+_ok_pf, _detail_pf = blockers_mod.apply_fix(
+    "profile-incomplete",
+    {"action": "apply_patch", "target": "profile", "patch": {"portfolio_url": _pf_url}},
+    db.get_settings(), db.get_profile())
+assert _ok_pf and db.get_profile().get("portfolio_url") == _pf_url, (_detail_pf, db.get_profile())
+db.update_profile({"portfolio_url": ""})
 
 # Previously sent cloud applications that failed the checklist are repaired
 # and resent once with the current CV; a repeat sweep doesn't resend them.

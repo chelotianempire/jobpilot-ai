@@ -4,7 +4,7 @@
 ; (pyinstaller --onefile --windowed --name JobPilotAI --add-data "static;static" --hidden-import pymupdf --hidden-import docx main.py)
 
 #define AppName "JobPilot AI"
-#define AppVersion "1.1.58"
+#define AppVersion "1.1.59"
 #define AppExe "JobPilotAI.exe"
 
 [Setup]

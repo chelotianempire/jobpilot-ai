@@ -516,7 +516,7 @@ def _parse_json_obj(text):
 
 
 def _facts(profile):
-    keys = ["full_name","email","phone","location","summary","skills","education",
+    keys = ["full_name","email","phone","portfolio_url","location","summary","skills","education",
             "experience","certifications","languages","availability"]
     return {k: (profile.get(k) or "") for k in keys if (profile.get(k) or "").strip()}
 
@@ -542,7 +542,10 @@ GEN_SYSTEM = ("You are JobPilot's Generation Agent. Write a job application tail
   "- Mention company, department, team or location specifics when the posting states them.\n"
   "Structure: greeting; short applying paragraph; a fit paragraph tying facts to the stated "
   "requirements; a highlights block (bullets are fine, vary the heading); one 'Relevant "
-  "skills:' line; one 'Education:' line; a brief closing offering an interview. Body "
+  "skills:' line; one 'Education:' line; a brief closing offering an interview. "
+  "If the confirmed facts include portfolio_url, include one sentence in the body "
+  "giving that exact URL (e.g. 'My portfolio is available at <url>.') before the "
+  "closing, and include the same link in the cover letter. Body "
   "150-230 words, real paragraphs, never a dumped CV. Do NOT add any sign-off/contact "
   'block (no name/email/phone signature — one is appended separately). Write the '
   'cover_letter similarly structured as a letter (it may end with Kind regards and the name). '
@@ -731,7 +734,8 @@ DOC_SYSTEM = ("You are JobPilot's Document Agent: an expert CV analyst. Extract 
   "certifications, languages): resolve each date range exactly as written, compute the "
   "total years of experience from those ranges (overlapping roles count once), and only "
   "then write the JSON. Reply with ONLY a JSON object with any of these keys you can "
-  "find in the text: full_name, email, phone, location, summary (rewrite the CV "
+  "find in the text: full_name, email, phone, portfolio_url (the exact Portfolio: "
+  "link from the CV header, if stated), location, summary (rewrite the CV "
   "summary/objective in 2-3 sentences from its own facts), languages, skills "
   "(comma-separated ONLY tools/competencies actually named in the CV — be exhaustive: "
   "every named tool, method and duty-skill, no generic filler), education (short, with "
@@ -762,7 +766,7 @@ def extract_profile(settings, text):
             break  # chat_auto already tried every remaining model
         if isinstance(obj, dict) and obj: break
     if not isinstance(obj, dict) or not obj: return None
-    allowed = {"full_name","email","phone","location","languages","skills","education","experience",
+    allowed = {"full_name","email","phone","portfolio_url","location","languages","skills","education","experience",
                "summary","certifications","availability","industries","target_titles"}
     # long fields (summary/experience) were previously truncated at 400 chars,
     # which lopped off later roles and most of the summary - cap generously
@@ -792,6 +796,8 @@ def extract_profile(settings, text):
         from .matching import _skill_present
         if out.get("email") and out["email"].lower() not in text.lower():
             out.pop("email", None)
+        if out.get("portfolio_url") and out["portfolio_url"].lower().rstrip(".,;") not in text.lower():
+            out.pop("portfolio_url", None)  # a portfolio link the CV never states is invented
         if out.get("phone"):
             _pd = re.sub(r"\D", "", out["phone"])
             if not _pd or _pd not in re.sub(r"\D", "", text):
@@ -985,7 +991,7 @@ def merge_suggestions(local, ai, text=""):
             out[k] = ", ".join(_parts)
         else:
             out[k] = v
-    for _cf in ("email", "phone"):
+    for _cf in ("email", "phone", "portfolio_url"):
         if (local or {}).get(_cf):
             out[_cf] = local[_cf]
     try:

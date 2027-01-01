@@ -155,7 +155,7 @@ def propose_fix(blocker_id, settings=None, profile=None):
                   "Never invent credentials, passwords, hosts for unknown providers, or personal facts. "
                   'Reply ONLY with JSON: {"summary":"...","action":"apply_patch|goto|rescan","target":"settings|profile|jobs|vault|overview","patch":{...}} '
                   "patch may only contain settings keys (smtp_host,smtp_port,smtp_from,smtp_user,smtp_tls) for email blockers "
-                  "or profile keys (full_name,email,phone,location,skills,education,experience,languages,home_country,target_titles) for profile blockers.")
+                  "or profile keys (full_name,email,phone,portfolio_url,location,skills,education,experience,languages,home_country,target_titles) for profile blockers.")
         try:
             raw = llm.chat(settings, system, json.dumps({"blocker": b, "deterministic_suggestion": det})[:5000],
                            max_tokens=500, model=llm.agent_cfg(settings, "matching")[1])
@@ -170,7 +170,7 @@ def propose_fix(blocker_id, settings=None, profile=None):
                     preset = email_preset(settings.get("smtp_from") or profile.get("email") or "")
                     if preset: patch = preset
                 if blocker_id in ("profile-incomplete", "no-cv") and action == "apply_patch":
-                    allowed = {"full_name","email","phone","location","skills","education","experience","languages","home_country","target_titles"}
+                    allowed = {"full_name","email","phone","portfolio_url","location","skills","education","experience","languages","home_country","target_titles"}
                     patch = {k: str(v)[:500] for k, v in patch.items() if k in allowed and str(v or "").strip()}
                 return {"summary": str(obj["summary"])[:600], "action": action,
                         "target": str(obj.get("target") or det["target"]), "patch": patch, "via": "ai"}
@@ -200,7 +200,7 @@ def apply_fix(blocker_id, proposal, settings=None, profile=None):
         db.log_activity("blocker", "Fix applied: email settings", ", ".join(clean.keys()))
         return True, "Email settings applied. Enter your password/app password in Settings, then send."
     if action == "apply_patch" and target == "profile":
-        allowed = {"full_name","email","phone","location","skills","education","experience","languages","home_country","target_titles"}
+        allowed = {"full_name","email","phone","portfolio_url","location","skills","education","experience","languages","home_country","target_titles"}
         clean = {k: str(v)[:500] for k, v in patch.items() if k in allowed and str(v or "").strip()}
         if not clean: return False, "nothing to apply"
         db.update_profile(clean)

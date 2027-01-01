@@ -105,6 +105,15 @@ def build_message(settings, profile, application, attachments):
     _sig = (settings.get("email_signature") or "").strip()
     if _sig and _sig.splitlines()[0].strip() not in _body:
         _body = _body.rstrip() + "\n\n" + _sig + "\n"
+    # Portfolio link guarantee at send time: when the profile carries one
+    # and neither the drafted body nor the signature already carries it
+    # (e.g. a draft prepared before the field existed), append it so the
+    # SENT email body always contains the link.
+    _pf = str((profile or {}).get("portfolio_url") or "").strip().rstrip(".,;")
+    if _pf and _pf.lower().startswith("www."):
+        _pf = "https://" + _pf
+    if _pf and _pf not in _body and _pf.rstrip("/") not in _body:
+        _body = _body.rstrip() + f"\nPortfolio: {_pf}\n"
     msg.set_content(_body)
     for fname, data in attachments:
         ctype, _ = mimetypes.guess_type(fname)

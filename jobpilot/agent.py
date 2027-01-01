@@ -3518,6 +3518,24 @@ def application_checklist(subject="", body="", cover_letter="", profile=None, jo
     else:
         add("CV/Resume attachment (none uploaded in Career Vault — optional)", True, "no CV uploaded")
 
+    # 11. Portfolio link: when the profile carries one (the CV header's
+    # Portfolio: line, extracted into portfolio_url), the email body itself
+    # must carry the exact link — employers open it from the message, and
+    # the pre-send repair inserts it when a draft (e.g. an AI draft) omits
+    # it. No portfolio configured -> nothing to require.
+    _pf_url = str(prof.get("portfolio_url") or "").strip().rstrip(".,;")
+    if not _pf_url:
+        add("Portfolio link (none configured for this profile)", True, "")
+    elif method == "email":
+        _pf_core = _pf_url.rstrip("/")
+        _pf_ok = (_pf_url in body or _pf_core in body)
+        add("Portfolio link appears in the email body", bool(_pf_ok), _pf_url)
+    else:
+        _pf_core = _pf_url.rstrip("/")
+        add("Portfolio link appears in the application (online form)",
+            bool(_pf_url in cover or _pf_core in cover or _pf_url in body or _pf_core in body),
+            _pf_url)
+
     return checks
 
 def checklist_failures(checks):
@@ -3641,6 +3659,13 @@ def repair_application_draft(gen, profile, job, recipient="", att_bytes=(), att_
             if att_bytes and att_names and not re.search(r"(?i)\b(cv|resume|curriculum vitae)\b", body):
                 body = _insert_before_closing(body, "Please find my CV attached for your consideration.")
                 repairs.append("added CV attachment reference")
+        if failing("Portfolio link appears in the email body"):
+            _pf_url = str(prof.get("portfolio_url") or "").strip().rstrip(".,;")
+            if _pf_url:
+                if _pf_url.lower().startswith("www."):
+                    _pf_url = "https://" + _pf_url
+                body = _insert_before_closing(body, f"My portfolio is available at {_pf_url}.")
+                repairs.append("added portfolio link")
         if failing("Email has a closing paragraph"):
             body = (body.rstrip() + "\n\n"
                     "I would welcome the opportunity to discuss how my background fits this role. "

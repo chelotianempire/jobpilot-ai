@@ -1,1 +1,1 @@
-{"active": true, "agent_enabled": true, "scanning": true, "updated_at": "2027-01-02T06:24:08+00:00", "expires_at": "2027-01-02T06:28:08+00:00", "source": "jobpilot-desktop", "profile_id": "main"}
+{"active": false, "agent_enabled": false, "scanning": false, "updated_at": "2027-01-02T06:24:17+00:00", "expires_at": "2027-01-02T06:28:17+00:00", "source": "jobpilot-desktop", "profile_id": "main"}

@@ -152,7 +152,7 @@ def agent_status():
         return "Local rules (add a model in Settings)"
     imap_on = bool(s.get("imap_host") and s.get("imap_user") and s.get("imap_pass"))
     workers = [
-        {"name": "Discovery Agent", "task": "Fetch live jobs (Remotive/RemoteOK/Arbeitnow + Kenyan boards + company career pages)" + (" · Beginner mode: internship/entry-level only" if str(s.get("beginner_mode") or "").strip().lower() in ("true", "1", "yes", "on") else ""), "engine": "Local + online APIs",
+        {"name": "Discovery Agent", "task": "Fetch live jobs (Remotive/RemoteOK/Arbeitnow + Kenyan boards + company career pages)" + (" · Beginner mode: internship/entry-level only" if str(s.get("beginner_mode") or "").strip().lower() in ("true", "1", "yes", "on") else "") + (" · Daily: AI source discovery + repair of broken sources" if str(s.get("auto_discover_sources") or "true").strip().lower() not in ("false", "0", "no", "off") else ""), "engine": "Local + online APIs",
          "status": "running" if AGENT.scanning else ("idle" if AGENT.enabled() else "paused")},
         {"name": "Matching Agent", "task": "Score jobs vs your profile + Local/International scope", "engine": ex("matching"),
          "status": "running" if AGENT.scanning else "idle"},

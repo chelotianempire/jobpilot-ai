@@ -1,5 +1,41 @@
 # Changelog
 
+## v1.1.65 - Cloud Hub 503 fixed; daily AI source discovery + automatic source repair
+
+### Fixed
+- **Cloud Command "Hub API failed (503)" fixed for good.** Two compounding
+  causes: (1) the Worker decoded the multi-MB hex bundle with string
+  operations (a 41 MB string, twice-copied, regex-scanned, 20M
+  `parseInt(substr(...))` calls) that intermittently blew its CPU/memory
+  budget on a cache miss — bundle decoding is now byte-level; (2) the
+  packed SQLite snapshot carried freelist pages from deleted rows, and
+  the raw-file fetch didn't retry Varnish's transient 503. Snapshots now
+  pack via `VACUUM INTO` (compact), and the Worker retries a 503 once
+  before its Contents-API fallback.
+
+### Added
+- **Daily automatic discovery of NEW job sources.** Once a day (first
+  scan, local and cloud), the configured AI models plus the curated
+  catalogue propose candidates for the active profile; every candidate
+  is live-validated and only real, working sources (≥3 listings found)
+  are auto-added, capped at 2/day. Additions write the account-global
+  settings, so they appear on every profile and travel in the cloud
+  bundle. Custom-board sources now fetch properly too (generic board /
+  career-page parsing by kind, not RSS-only).
+- **Daily automatic repair of CURRENT sources.** The same daily pass
+  probes suspect sources (from scan health: consecutive failures,
+  zero-yield streaks, per-page watchlist counters). Recovered sources
+  are healed (streaks reset); confirmed-dead ones — dead DNS, HTTP
+  404/410, TLS failures, or long failure/zero streaks (≥12h / ≥48h) —
+  are disabled (watchlist pages removed) so scans stop tripping over
+  them; transient blips stay enabled under the existing backoff. The
+  last enabled source is never disabled, and everything is reversible.
+- **Daily report now counts both:** "Auto-discovered sources: checked N
+  candidate(s) over D day(s), added M" (names/URLs listed) and "Source
+  maintenance: probed N suspect source(s) … healed X, retired Y" with
+  reasons. Toggle: Settings → Automation → *Daily source discovery &
+  repair* (on by default; off stops both passes).
+
 ## v1.1.64 - Email-rich agency boards: Employd, SSL Recruitment, Early HR
 
 ### Added

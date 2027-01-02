@@ -230,7 +230,14 @@ sent with no human queue**; everything else is counted as skipped
 so that time is Nairobi time there too) it
 emails a report (scans, sent/failed applications, employer replies) to
 *Cloud report email* (default: your sending address) and saves it under
-`data\reports\`. Local interactive runs are unaffected. The cloud report
+`data\reports\`. Local interactive runs are unaffected. Once a day
+(Settings → Automation → *Daily source discovery & repair*, on by
+default) the first scan also **maintains current sources** — probing
+suspects from scan health, healing recovered ones and retiring
+confirmed-dead ones — and **auto-discovers new sources** with the
+configured AI models + curated catalogue (live-validated, max 2/day,
+account-global so they sync to cloud). Both passes are counted in the
+daily report (checked/added and probed/healed/retired, with names). The cloud report
 covers **scheduled cloud-run work only** (runs/applications/replies are
 tagged `cloud` vs `local` at creation — local history synced in the same
 database is excluded), and cloud sending goes **only to the employer's

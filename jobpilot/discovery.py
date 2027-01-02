@@ -822,12 +822,27 @@ def record_source_health(name, fetched=0, emails=0, new=0, error=""):
         row["last_fetched"] = int(fetched or 0)
         row["last_with_email"] = int(emails or 0)
         row["last_new"] = int(new or 0)
+        _now = row["last_at"]
         if error:
             row["last_error"] = str(error)[:200]
+            if not int(row.get("failures") or 0):
+                row["fail_since"] = _now
             row["failures"] = int(row.get("failures") or 0) + 1
         else:
             row["last_error"] = ""
             row["failures"] = 0
+            row["fail_since"] = ""
+            # Zero-yield streak (fetched OK but the parser found nothing —
+            # a redesigned/blocked board looks exactly like this). The
+            # daily source maintenance uses it, with fail_since, to tell
+            # a source that died from one that is merely quiet today.
+            if int(fetched or 0) > 0:
+                row["zero_runs"] = 0
+                row["zero_since"] = ""
+            else:
+                if not int(row.get("zero_runs") or 0):
+                    row["zero_since"] = _now
+                row["zero_runs"] = int(row.get("zero_runs") or 0) + 1
         health[name] = row
         if len(health) > 30:
             keep = sorted(health, key=lambda k: health[k].get("last_at", ""))[-30:]
@@ -2382,10 +2397,18 @@ def fetch_career_pages():
         urls = urls[_off:] + urls[:_off]
     seen, last_err = {}, None
     _page_failures = {}
+    # Per-page consecutive counters (same streak model as source health)
+    # so the daily maintenance can tell a dead watchlist page from one
+    # having a bad day. Pages not attempted this scan keep their row.
+    _page_health = _hunt_state_get("career_page_health", {}) or {}
+    if not isinstance(_page_health, dict):
+        _page_health = {}
     started = time.time()
     for u in urls[:60]:  # bound requests per scan
         if time.time() - started > 240:
             break
+        _ph = _page_health.get(u) or {}
+        _ph_now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
         try:
             ats, tok, extra = _ats_target(u)
             jobs = []
@@ -2447,6 +2470,15 @@ def fetch_career_pages():
             for j in jobs:
                 if j.get("title"):
                     seen[j["url"]] = j
+            _ph["last_at"] = _ph_now
+            if jobs:
+                _ph["failures"] = 0; _ph["fail_since"] = ""
+                _ph["zero_runs"] = 0; _ph["zero_since"] = ""; _ph["last_error"] = ""
+            else:
+                if not int(_ph.get("zero_runs") or 0):
+                    _ph["zero_since"] = _ph_now
+                _ph["zero_runs"] = int(_ph.get("zero_runs") or 0) + 1
+            _page_health[u] = _ph
         except Exception as e:
             last_err = e
             try:
@@ -2454,11 +2486,21 @@ def fetch_career_pages():
             except Exception:
                 _host = u
             _page_failures[_host] = f"{type(e).__name__}: {e}"[:160]
+            _ph["last_at"] = _ph_now
+            _ph["last_error"] = f"{type(e).__name__}: {e}"[:200]
+            if not int(_ph.get("failures") or 0):
+                _ph["fail_since"] = _ph_now
+            _ph["failures"] = int(_ph.get("failures") or 0) + 1
+            _page_health[u] = _ph
     # Per-page failures are tracked (not just swallowed) so a scan can
     # report which watchlist pages failed; the whole source only fails
     # when nothing at all could be read.
     try:
         _hunt_state_set("career_page_failures", _page_failures)
+        _keep = {u.rstrip("/").lower() for u in urls}
+        _page_health = {k: v for k, v in _page_health.items()
+                        if str(k).rstrip("/").lower() in _keep}
+        _hunt_state_set("career_page_health", _page_health)
     except Exception:
         pass
     if not seen and urls and last_err is not None:
@@ -3592,9 +3634,418 @@ def _custom_fetcher(name):
     want = str(name or "").strip().lower()
     for e in _custom_sources_list():
         if str(e.get("id") or "").lower() == want:
-            _u, _l = str(e["url"]), str(e.get("name") or want)
-            return lambda u=_u, l=_l: parse_feed_jobs(_fetch_html_browser(u, timeout=25), l, default_location="")
+            _u = str(e["url"]); _l = str(e.get("name") or want)
+            _kind = str(e.get("kind") or "rss_feed").strip().lower()
+            def _fetch(u=_u, l=_l, kind=_kind):
+                html_text = _fetch_html_browser(u, timeout=25)
+                if kind == "rss_feed":
+                    return parse_feed_jobs(html_text, l, default_location="")
+                jobs = parse_generic_board_page(html_text, u, l)
+                if len(jobs) < 3:
+                    seen = {j.get("url") for j in jobs}
+                    for j in parse_career_page(html_text, u):
+                        if j.get("url") not in seen:
+                            jobs.append(j); seen.add(j.get("url"))
+                return jobs
+            return _fetch
     return None
+
+
+def _today_iso():
+    try:
+        from . import db as _db
+        return _db.now_iso()[:10]
+    except Exception:
+        return datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+
+
+def auto_discover_due(settings, today=None):
+    """Daily auto-discovery gate: enabled (default on) and not yet run
+    today. The date lives in hunt_state, which travels in the cloud
+    bundle, so synced executors share one discovery run per day."""
+    try:
+        _on = str((settings or {}).get("auto_discover_sources") or "true").strip().lower()
+        if _on in ("false", "0", "no", "off"):
+            return False
+        return (_hunt_state_get("auto_discover_date", "") or "") != (today or _today_iso())
+    except Exception:
+        return False
+
+
+def _record_auto_discover(day, result):
+    try:
+        hist = _hunt_state_get("auto_discover_history", []) or []
+        if not isinstance(hist, list):
+            hist = []
+        hist.append({"date": day, "checked": int(result.get("checked") or 0),
+                     "eligible": int(result.get("eligible") or 0),
+                     "added": [{"name": a.get("name"), "url": a.get("url"), "kind": a.get("kind")}
+                               for a in (result.get("added") or [])],
+                     "model": result.get("model") or ""})
+        _hunt_state_set("auto_discover_history", hist[-30:])
+    except Exception:
+        pass
+
+
+def auto_discover_sources(settings, profile, max_add=2, dry_run=False, candidates=None):
+    """Autonomous daily source discovery: AI (matching model) + curated
+    catalogue candidates are live-validated and only validated sources
+    with real job listings (count>=3) are auto-added, capped per day.
+    Mirrors the manual add-custom rules (job_board/career_page join the
+    career watchlist, RSS feeds become custom_sources) and writes the
+    GLOBAL settings, so additions reflect on every profile and in the
+    cloud bundle. dry_run writes nothing (no settings, no hunt state)."""
+    settings = settings or {}
+    profile = profile or {}
+    _today = _today_iso()
+    if not dry_run:
+        try:
+            _hunt_state_set("auto_discover_date", _today)
+        except Exception:
+            pass
+    _existing_urls = _existing_source_urls(settings)
+    _existing_hosts = {(urllib.parse.urlparse(u).hostname or "").lower() for u in _existing_urls}
+    _model = ""
+    if candidates is None:
+        candidates = []
+        try:
+            from . import llm as _llm
+            _ai, _model = _llm.suggest_sources(
+                settings, profile, list(FETCHERS.keys()) + sorted(_existing_urls))
+            candidates = list(_ai or [])
+        except Exception:
+            candidates = []
+        _seen = {str(c.get("url") or "").rstrip("/").lower() for c in candidates if isinstance(c, dict)}
+        candidates += builtin_source_suggestions(profile, set(_existing_urls) | _seen, limit=8)
+    _cands = []
+    for _c in candidates:
+        if not isinstance(_c, dict):
+            continue
+        _h = (urllib.parse.urlparse(str(_c.get("url") or "")).hostname or "").lower()
+        if _h and _h in _existing_hosts:
+            continue
+        _cands.append(_c)
+    _validated = validate_source_candidates(_cands[:20], _existing_urls)
+    _eligible = [c for c in _validated
+                 if c.get("valid") and int(c.get("count") or 0) >= 3][:max_add]
+    _plan = []
+    for _c in _eligible:
+        if _c.get("kind") in ("career_page", "job_board"):
+            _plan.append({"name": _c.get("name") or _c["url"], "url": _c["url"], "kind": "career_page"})
+        else:
+            import hashlib as _hl
+            _sid = "custom-rss-" + _hl.md5(str(_c["url"]).encode()).hexdigest()[:6]
+            _plan.append({"name": _c.get("name") or _sid, "url": _c["url"], "kind": "rss_feed", "id": _sid})
+    _result = {"added": [], "would_add": _plan, "checked": len(_validated),
+               "eligible": len(_eligible), "model": _model}
+    if dry_run:
+        return _result
+    if not _plan:
+        _record_auto_discover(_today, _result)
+        return _result
+    try:
+        from . import db as _db
+        if getattr(_db, "_conn", None) is None:
+            _record_auto_discover(_today, _result)
+            return _result
+        _cur = _db.get_settings()
+        _pages = [u.strip() for u in re.split(r"[\s,;]+", _cur.get("career_pages") or "") if u.strip()]
+        _page_keys = {u.rstrip("/").lower() for u in _pages}
+        try: _custom = json.loads(_cur.get("custom_sources") or "[]")
+        except Exception: _custom = []
+        if not isinstance(_custom, list): _custom = []
+        _src_ids = [s.strip() for s in (_cur.get("sources") or "").split(",") if s.strip()]
+        _added = []
+        for _p in _plan:
+            if _p["kind"] == "career_page":
+                if _p["url"].rstrip("/").lower() in _page_keys:
+                    continue
+                _pages.append(_p["url"]); _page_keys.add(_p["url"].rstrip("/").lower())
+                _added.append(_p)
+                if "careers" not in [s.lower() for s in _src_ids]:
+                    _src_ids.append("careers")
+            else:
+                if any(isinstance(e, dict) and e.get("url") == _p["url"] for e in _custom):
+                    continue
+                _custom.append(_p); _added.append(_p)
+                if _p["id"] not in _src_ids:
+                    _src_ids.append(_p["id"])
+        if _added:
+            _db.set_settings({"career_pages": "\n".join(_pages),
+                              "custom_sources": json.dumps(_custom),
+                              "sources": ",".join(_src_ids)})
+            _db.log_activity("agent", f"Auto-discovered {len(_added)} new job source(s)",
+                             ", ".join(f"{a.get('name')} ({a.get('url')})" for a in _added)[:300])
+        _result["added"] = _added
+    except Exception:
+        pass
+    _record_auto_discover(_today, _result)
+    return _result
+
+
+# --- Daily source maintenance: heal or retire broken sources -------------
+# Sources (seeded boards, AI-added feeds, career watchlist pages) break
+# silently: a domain dies, a board bot-blocks us, a redesign zeroes the
+# parser. Scans already back a failing source off (agent._source_due),
+# but nothing ever *fixed* one — the daily pass below probes the
+# suspects, heals the ones that recovered, and disables/removes the
+# confirmed-dead ones (reversible: built-in fetchers stay registered,
+# custom entries stay listed, watchlist URLs can be re-added). Every
+# action lands in source_maintenance_history -> the daily report.
+
+def _iso_age_hours(iso):
+    try:
+        t = datetime.datetime.fromisoformat(str(iso or "").replace("Z", "+00:00"))
+        if t.tzinfo is None:
+            t = t.replace(tzinfo=datetime.timezone.utc)
+        return (datetime.datetime.now(datetime.timezone.utc) - t).total_seconds() / 3600.0
+    except Exception:
+        return 0.0
+
+
+def _permanent_error_text(text):
+    """Error wording that means 'this endpoint is gone', not 'try again
+    later' (dead DNS name, HTTP 404/410, TLS certificate failure)."""
+    t = str(text or "").lower()
+    return ("getaddrinfo" in t or "name or service not known" in t
+            or "nodename nor servname" in t
+            or "temporary failure in name resolution" in t
+            or "name resolution" in t and "failed" in t
+            or "http error 404" in t or "http error 410" in t
+            or "status code 404" in t or "status code 410" in t
+            or "certificate verify failed" in t)
+
+
+def maintain_due(settings, today=None):
+    """Daily maintenance gate: same on/off toggle as auto-discovery
+    (Settings -> Automation -> 'Daily source discovery & repair'), its
+    own date in hunt_state so the two passes gate independently."""
+    try:
+        _on = str((settings or {}).get("auto_discover_sources") or "true").strip().lower()
+        if _on in ("false", "0", "no", "off"):
+            return False
+        return (_hunt_state_get("source_maintenance_date", "") or "") != (today or _today_iso())
+    except Exception:
+        return False
+
+
+def _record_maintain(day, result):
+    try:
+        hist = _hunt_state_get("source_maintenance_history", []) or []
+        if not isinstance(hist, list):
+            hist = []
+        hist.append({"date": day, "probed": int(result.get("probed") or 0),
+                     "probed_pages": int(result.get("probed_pages") or 0),
+                     "healed": list(result.get("healed") or []),
+                     "disabled": [{"name": d.get("name"), "url": d.get("url"),
+                                   "reason": d.get("reason")}
+                                  for d in (result.get("disabled") or [])],
+                     "watching": list(result.get("watching") or [])})
+        _hunt_state_set("source_maintenance_history", hist[-30:])
+    except Exception:
+        pass
+
+
+def _default_source_probe(name):
+    try:
+        fn = FETCHERS.get(str(name).strip().lower()) or _custom_fetcher(name)
+        if not fn:
+            return (False, 0, "unknown source")
+        jobs = fn() or []
+        return (len(jobs) > 0, len(jobs), "")
+    except Exception as e:
+        return (False, 0, f"{type(e).__name__}: {e}"[:200])
+
+
+def _default_page_probe(url):
+    try:
+        jobs = parse_career_page(_fetch_capped(url, timeout=15), url)
+        return (len(jobs) > 0, len(jobs), "")
+    except Exception as e:
+        return (False, 0, f"{type(e).__name__}: {e}"[:200])
+
+
+def _probe_call(probe, key, default):
+    try:
+        if isinstance(probe, dict):
+            r = probe.get(key)
+        elif callable(probe):
+            r = probe(key)
+        else:
+            r = None
+    except Exception as e:
+        return (False, 0, f"{type(e).__name__}: {e}"[:200])
+    if r is None:
+        return default(key)
+    try:
+        return (bool(r[0]), int(r[1] or 0), str(r[2] if len(r) > 2 else ""))
+    except Exception:
+        return (False, 0, "bad probe result")
+
+
+def maintain_sources(settings, dry_run=False, probe=None, page_probe=None, max_probes=8):
+    """Daily repair pass over current sources. Suspects come from scan
+    health (consecutive failures / zero-yield streaks, incl. individual
+    career-watchlist pages); each suspect is probed live once. A probe
+    that yields listings heals the source (streaks reset). A probe that
+    still fails disables the source only when the failure looks
+    permanent (dead DNS, HTTP 404/410, TLS) or the streak is long
+    (errors >=12h old, zero-yield >=48h) — transient blips stay enabled
+    under the scan backoff and are reported as 'watching'. Never
+    disables the last enabled source or the 'careers' aggregate.
+    dry_run writes nothing (no settings, no hunt state)."""
+    settings = settings or {}
+    _today = _today_iso()
+    if not dry_run:
+        try:
+            _hunt_state_set("source_maintenance_date", _today)
+        except Exception:
+            pass
+    _result = {"probed": 0, "healed": [], "disabled": [], "watching": [],
+               "probed_pages": 0, "pages_removed": [], "unprobed": 0}
+    _health = _hunt_state_get("health", {}) or {}
+    if not isinstance(_health, dict):
+        _health = {}
+    _by_lower = {str(k).lower(): v for k, v in _health.items() if isinstance(v, dict)}
+    _src_ids = [s.strip() for s in (settings.get("sources") or "").split(",") if s.strip()]
+    _suspects = []
+    for _sid in _src_ids:
+        _key = _sid.strip().lower()
+        if _key == "careers":
+            continue
+        _h = _by_lower.get(_key) or {}
+        _fails = int(_h.get("failures") or 0)
+        _zero = int(_h.get("zero_runs") or 0)
+        if _fails >= 2 or _zero >= 4:
+            _suspects.append((-( _fails + _zero), _key, _h))
+    _suspects.sort(key=lambda t: t[0])
+    _probes = _suspects[:max_probes]
+    _result["unprobed"] = len(_suspects) - len(_probes)
+    _probe_fn = probe if probe is not None else _default_source_probe
+    if _probes:
+        with ThreadPoolExecutor(max_workers=3) as _ex:
+            _outs = list(_ex.map(lambda t: _probe_call(_probe_fn, t[1], _default_source_probe),
+                                 _probes))
+    else:
+        _outs = []
+    _disable_ids = []
+    for (_neg, _key, _h), (_ok, _count, _err) in zip(_probes, _outs):
+        _result["probed"] += 1
+        if _ok and _count > 0:
+            _result["healed"].append(_key)
+            if not dry_run:
+                try:
+                    record_source_health(_key, fetched=_count)
+                except Exception:
+                    pass
+            continue
+        _fails = int(_h.get("failures") or 0)
+        _zero = int(_h.get("zero_runs") or 0)
+        _why_err = _err or str(_h.get("last_error") or "")
+        _perm = _permanent_error_text(_why_err) or _permanent_error_text(_h.get("last_error"))
+        _fail_old = _iso_age_hours(_h.get("fail_since")) >= 12.0
+        _zero_old = _iso_age_hours(_h.get("zero_since")) >= 48.0
+        if _perm or _fails >= 8 or _fail_old or (_zero >= 12 and _zero_old):
+            _disable_ids.append(_key)
+            _result["disabled"].append({
+                "name": _key, "url": "",
+                "reason": (_why_err or "still failing")[:160]})
+        else:
+            _result["watching"].append(_key)
+    # Individual career-watchlist pages (their own streak counters).
+    _page_health = _hunt_state_get("career_page_health", {}) or {}
+    if not isinstance(_page_health, dict):
+        _page_health = {}
+    _pages_now = [u.strip() for u in re.split(r"[\s,;]+", settings.get("career_pages") or "") if u.strip()]
+    _page_suspects = []
+    for _u in _pages_now:
+        _h = _page_health.get(_u) or {}
+        if not isinstance(_h, dict):
+            continue
+        _fails = int(_h.get("failures") or 0)
+        _zero = int(_h.get("zero_runs") or 0)
+        if _fails >= 3 or _zero >= 10:
+            _page_suspects.append((-( _fails + _zero), _u, _h))
+    _page_suspects.sort(key=lambda t: t[0])
+    _page_probes = _page_suspects[:6]
+    _ppage_fn = page_probe if page_probe is not None else _default_page_probe
+    if _page_probes:
+        with ThreadPoolExecutor(max_workers=3) as _ex:
+            _pouts = list(_ex.map(lambda t: _probe_call(_ppage_fn, t[1], _default_page_probe),
+                                  _page_probes))
+    else:
+        _pouts = []
+    _remove_pages = []
+    _ph_changed = False
+    for (_neg, _u, _h), (_ok, _count, _err) in zip(_page_probes, _pouts):
+        _result["probed_pages"] += 1
+        if _ok and _count > 0:
+            if not dry_run:
+                _page_health[_u] = {**_h, "failures": 0, "fail_since": "",
+                                    "zero_runs": 0, "zero_since": "", "last_error": ""}
+                _ph_changed = True
+            continue
+        _fails = int(_h.get("failures") or 0)
+        _zero = int(_h.get("zero_runs") or 0)
+        _why_err = _err or str(_h.get("last_error") or "")
+        _perm = _permanent_error_text(_why_err) or _permanent_error_text(_h.get("last_error"))
+        _fail_old = _iso_age_hours(_h.get("fail_since")) >= 24.0
+        _zero_old = _iso_age_hours(_h.get("zero_since")) >= 48.0
+        if _perm or (_fails >= 6 and _fail_old) or (_zero >= 15 and _zero_old):
+            _remove_pages.append(_u)
+            _result["pages_removed"].append(_u)
+            _result["disabled"].append({
+                "name": (urllib.parse.urlparse(_u).hostname or _u),
+                "url": _u, "reason": (_why_err or "still failing")[:160]})
+        else:
+            _result["watching"].append(_u)
+    if dry_run:
+        return _result
+    try:
+        from . import db as _db
+        if getattr(_db, "_conn", None) is None:
+            _record_maintain(_today, _result)
+            return _result
+        _cur = _db.get_settings()
+        _cur_ids = [s.strip() for s in (_cur.get("sources") or "").split(",") if s.strip()]
+        _remaining = [s for s in _cur_ids if s.lower() not in set(_disable_ids)]
+        if not _disable_ids or len(_remaining) == len(_cur_ids):
+            _disable_ids = []
+            _result["disabled"] = [d for d in _result["disabled"] if d.get("url")]
+        elif not _remaining:
+            # Never disable the last enabled source.
+            _drop = set(_disable_ids)
+            _result["disabled"] = [d for d in _result["disabled"] if d.get("url")]
+            _disable_ids = []
+        patch = {}
+        if _disable_ids:
+            patch["sources"] = ",".join(_remaining)
+        if _remove_pages:
+            _rm = {u.rstrip("/").lower() for u in _remove_pages}
+            _cur_pages = [u.strip() for u in re.split(r"[\s,;]+", _cur.get("career_pages") or "") if u.strip()]
+            _kept_pages = [u for u in _cur_pages if u.rstrip("/").lower() not in _rm]
+            if len(_kept_pages) != len(_cur_pages):
+                patch["career_pages"] = "\n".join(_kept_pages)
+        if patch:
+            _db.set_settings(patch)
+            _db.log_activity(
+                "agent",
+                "Daily source maintenance: "
+                f"healed {len(_result['healed'])}, retired {len(_result['disabled'])} broken source(s)",
+                "; ".join(f"{d.get('name')} ({d.get('reason')})" for d in _result["disabled"])[:300])
+        elif _result["healed"]:
+            _db.log_activity("agent", "Daily source maintenance: healed "
+                             + ", ".join(_result["healed"]),
+                             "streaks reset after a successful probe")
+        if _ph_changed:
+            _keep = {u.rstrip("/").lower() for u in _pages_now}
+            _hunt_state_set("career_page_health",
+                            {k: v for k, v in _page_health.items()
+                             if str(k).rstrip("/").lower() in _keep})
+    except Exception:
+        pass
+    _record_maintain(_today, _result)
+    return _result
 
 
 FETCHERS = {

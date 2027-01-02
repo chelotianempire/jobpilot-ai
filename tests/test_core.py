@@ -3906,6 +3906,19 @@ try:
 finally:
     _rc_conn.close()
 
+# Snapshot is VACUUM-compact: freelist pages from deleted rows are not packed
+_snap_src = _broot / "snap-src.db"
+_sc = _sqlite3.connect(_snap_src)
+_sc.execute("CREATE TABLE t(x TEXT)")
+_sc.executemany("INSERT INTO t VALUES(?)", [("x" * 500,) for _ in range(2000)])
+_sc.commit(); _sc.execute("DELETE FROM t WHERE rowid>10"); _sc.commit(); _sc.close()
+_snap_bytes = clouddata._db_snapshot_bytes(str(_snap_src))
+assert len(_snap_bytes) < _snap_src.stat().st_size, (len(_snap_bytes), _snap_src.stat().st_size)
+_snap_db = _broot / "snap-out.db"; _snap_db.write_bytes(_snap_bytes)
+_sc2 = _sqlite3.connect(_snap_db)
+assert _sc2.execute("SELECT COUNT(*) FROM t").fetchone()[0] == 10
+_sc2.close()
+
 # Bundle encoding is hex (GitHub push protection intermittently flags
 # base64 ciphertext substrings like VolcEngine AKLT keys -> GH013 lost runs);
 # legacy base64 tokens must still unpack.
@@ -4318,6 +4331,123 @@ assert [j["title"] for j in _ehr] == ["TELESALES AGENTS"], _ehr
 assert _agent_mod._drop_internship_sources(["myjobmag", "cazini", "campusbiz"], True) == (["myjobmag", "cazini", "campusbiz"], 0)
 assert _agent_mod._drop_internship_sources(["myjobmag", "Cazini", "internshipske"], False) == (["myjobmag"], 2)
 assert _agent_mod._drop_internship_sources([], False) == ([], 0)
+# --- Daily auto-discovery: validated additions only, dry-run writes nothing ---
+_canned_v = [
+    {"name": "Good Jobs", "url": "https://goodjobs.example/jobs", "kind": "job_board", "reason": "", "valid": True, "detail": "9 listings", "count": 9, "sample_titles": []},
+    {"name": "Thin Board", "url": "https://thin.example/jobs", "kind": "job_board", "reason": "", "valid": True, "detail": "1", "count": 1, "sample_titles": []},
+    {"name": "Dead Feed", "url": "https://dead.example/feed.xml", "kind": "rss_feed", "reason": "", "valid": False, "detail": "unreachable", "count": 0, "sample_titles": []},
+    {"name": "RSS Wire", "url": "https://rsswire.example/feed.xml", "kind": "rss_feed", "reason": "", "valid": True, "detail": "12 items", "count": 12, "sample_titles": []}]
+_fake_cands = [{"name": c["name"], "url": c["url"], "kind": c["kind"]} for c in _canned_v]
+_orig_vsc = _disc.validate_source_candidates
+_disc.validate_source_candidates = lambda cands, existing=(): _canned_v
+try:
+    _ad_dry = _disc.auto_discover_sources(db.get_settings(), db.get_profile(), candidates=_fake_cands, dry_run=True)
+    assert _ad_dry["checked"] == 4 and _ad_dry["eligible"] == 2 and not _ad_dry["added"], _ad_dry
+    assert [p["name"] for p in _ad_dry["would_add"]] == ["Good Jobs", "RSS Wire"], _ad_dry
+    _bak_pages = db.get_settings().get("career_pages") or ""
+    _bak_custom = db.get_settings().get("custom_sources") or ""
+    _bak_srcs = db.get_settings().get("sources") or ""
+    try:
+        _ad = _disc.auto_discover_sources(db.get_settings(), db.get_profile(), candidates=_fake_cands)
+        assert len(_ad["added"]) == 2, _ad
+        _now_s = db.get_settings()
+        assert "https://goodjobs.example/jobs" in (_now_s.get("career_pages") or ""), _now_s.get("career_pages")
+        assert "rsswire.example" in (_now_s.get("custom_sources") or ""), _now_s.get("custom_sources")
+        assert "careers" in (_now_s.get("sources") or "").split(",") and "custom-rss-" in (_now_s.get("sources") or "")
+        # daily gate: ran today -> not due; yesterday -> due; disabled -> not due
+        assert _disc.auto_discover_due(_now_s) is False
+        _disc._hunt_state_set("auto_discover_date", "2000-01-01")
+        assert _disc.auto_discover_due(_now_s) is True
+        assert _disc.auto_discover_due({**_now_s, "auto_discover_sources": "false"}) is False
+        # daily report carries checked/added
+        _rep = _agent_mod.build_report(since_iso="2000-01-01", cloud_only=False)
+        assert "Auto-discovered sources: checked" in _rep and "Good Jobs" in _rep and "RSS Wire" in _rep, _rep[:2000]
+    finally:
+        db.set_settings({"career_pages": _bak_pages, "custom_sources": _bak_custom, "sources": _bak_srcs})
+finally:
+    _disc.validate_source_candidates = _orig_vsc
+    _disc._hunt_state_set("auto_discover_date", "")
+    _disc._hunt_state_set("auto_discover_history", [])
+# custom sources added by discovery actually fetch in scans (kind dispatch)
+_bak_custom2 = db.get_settings().get("custom_sources") or ""
+db.set_settings({"custom_sources": json.dumps([{"id": "custom-test1", "name": "Test Board", "url": "https://board.example/jobs", "kind": "job_board"}])})
+_disc._fetch_html_browser = lambda url, timeout=15: '<a href="https://board.example/jobs/accountant-1">Accountant Job Vacancy</a>'
+try:
+    _cf = _disc._custom_fetcher("custom-test1")
+    assert _cf is not None
+    _cf_jobs = _cf()
+    assert _cf_jobs and "Accountant" in _cf_jobs[0]["title"], _cf_jobs
+finally:
+    _disc._fetch_html_browser = _orig_fhb
+    db.set_settings({"custom_sources": _bak_custom2})
+# --- Daily source maintenance: heal recovered, retire confirmed-dead ---
+_old_iso = "2000-01-01T00:00:00+00:00"
+_now_iso = db.now_iso()
+_bak_health = _disc._hunt_state_get("health", {}) or {}
+_bak_page_health = _disc._hunt_state_get("career_page_health", {}) or {}
+_bak_maint_hist = _disc._hunt_state_get("source_maintenance_history", []) or []
+# streak bookkeeping: zero-yield + failure streaks accumulate and reset
+_disc.record_source_health("streaksrc", fetched=0)
+_disc.record_source_health("streaksrc", fetched=0)
+assert (_disc._hunt_state_get("health", {}) or {}).get("streaksrc", {}).get("zero_runs") == 2
+_disc.record_source_health("streaksrc", fetched=5)
+_sr = (_disc._hunt_state_get("health", {}) or {}).get("streaksrc", {})
+assert _sr.get("zero_runs") == 0 and _sr.get("failures") == 0, _sr
+_disc.record_source_health("streaksrc", fetched=0, error="TimeoutError: slow")
+_disc.record_source_health("streaksrc", fetched=0, error="TimeoutError: slow")
+_sr = (_disc._hunt_state_get("health", {}) or {}).get("streaksrc", {})
+assert _sr.get("failures") == 2 and _sr.get("fail_since"), _sr
+_bak_srcs2 = db.get_settings().get("sources") or ""
+_bak_pages2 = db.get_settings().get("career_pages") or ""
+try:
+    db.set_settings({"sources": "goodsrc,deadsrc,zerosrc,flakysrc,watchsrc,careers",
+                     "career_pages": "https://dead.example/careers\nhttps://alive.example/careers"})
+    _disc._hunt_state_set("health", {
+        "deadsrc": {"runs": 9, "failures": 3, "fail_since": _old_iso,
+                    "last_error": "URLError: urlopen error [Errno -2] Name or service not known"},
+        "zerosrc": {"runs": 40, "failures": 0, "zero_runs": 20, "zero_since": _old_iso},
+        "flakysrc": {"runs": 8, "failures": 2, "fail_since": _now_iso,
+                     "last_error": "TimeoutError: slow"},
+        "watchsrc": {"runs": 8, "failures": 2, "fail_since": _now_iso,
+                     "last_error": "TimeoutError: slow"}})
+    _disc._hunt_state_set("career_page_health", {
+        "https://dead.example/careers": {"failures": 6, "fail_since": _old_iso,
+                                         "last_error": "HTTPError: HTTP Error 404: Not Found"}})
+    _disc._hunt_state_set("source_maintenance_date", "")
+    _disc._hunt_state_set("source_maintenance_history", [])
+    _probe_map = {"deadsrc": (False, 0, "URLError: getaddrinfo failed"),
+                  "zerosrc": (False, 0, ""),
+                  "flakysrc": (True, 7, ""),
+                  "watchsrc": (False, 0, "TimeoutError: slow")}
+    _page_map = {"https://dead.example/careers": (False, 0, "HTTPError: HTTP Error 404: Not Found")}
+    assert _disc.maintain_due(db.get_settings()) is True
+    _m_dry = _disc.maintain_sources(db.get_settings(), dry_run=True,
+                                    probe=_probe_map, page_probe=_page_map)
+    assert _m_dry["probed"] == 4 and _m_dry["healed"] == ["flakysrc"], _m_dry
+    assert {d["name"] for d in _m_dry["disabled"]} == {"deadsrc", "zerosrc", "dead.example"}, _m_dry
+    assert _m_dry["watching"] == ["watchsrc"] and _m_dry["pages_removed"] == ["https://dead.example/careers"], _m_dry
+    # dry-run wrote nothing
+    assert "deadsrc" in (db.get_settings().get("sources") or "")
+    assert _disc.maintain_due(db.get_settings()) is True
+    assert not (_disc._hunt_state_get("source_maintenance_history", []) or [])
+    _m = _disc.maintain_sources(db.get_settings(), probe=_probe_map, page_probe=_page_map)
+    assert _m["healed"] == ["flakysrc"] and _m["watching"] == ["watchsrc"], _m
+    _now_s2 = db.get_settings()
+    _ids2 = (_now_s2.get("sources") or "").split(",")
+    assert "deadsrc" not in _ids2 and "zerosrc" not in _ids2, _ids2
+    assert "flakysrc" in _ids2 and "watchsrc" in _ids2 and "goodsrc" in _ids2 and "careers" in _ids2, _ids2
+    assert "dead.example" not in (_now_s2.get("career_pages") or "") and "alive.example" in (_now_s2.get("career_pages") or "")
+    _fh = (_disc._hunt_state_get("health", {}) or {}).get("flakysrc", {})
+    assert _fh.get("failures") == 0, _fh
+    assert _disc.maintain_due(_now_s2) is False  # ran today
+    _rep2 = _agent_mod.build_report(since_iso="2000-01-01", cloud_only=False)
+    assert "Source maintenance: probed" in _rep2 and "retired deadsrc" in _rep2 and "healed flakysrc" in _rep2, _rep2[:2500]
+finally:
+    db.set_settings({"sources": _bak_srcs2, "career_pages": _bak_pages2})
+    _disc._hunt_state_set("health", _bak_health)
+    _disc._hunt_state_set("career_page_health", _bak_page_health)
+    _disc._hunt_state_set("source_maintenance_history", _bak_maint_hist)
+    _disc._hunt_state_set("source_maintenance_date", "")
 # Sources migration v9-v12: indeedke stripped, new boards added, version stamped
 import sqlite3 as _sq3_t
 _mc3 = _sq3_t.connect(":memory:")

@@ -5,6 +5,7 @@ cloudflared/
 tools/*
 !tools/*.py
 cloud-data.key
+.cloud-sync-ok
 *.enc
 __pycache__/
 *.pyc

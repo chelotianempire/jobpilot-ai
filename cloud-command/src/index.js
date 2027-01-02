@@ -22,10 +22,49 @@ function b64urlToBytes(input) {
   return out;
 }
 
-function hexToBytes(s) {
-  const out = new Uint8Array(s.length / 2);
-  for (let i = 0; i < out.length; i++) out[i] = parseInt(s.substr(i * 2, 2), 16);
-  return out;
+// Byte-level hex/base64url decoding for the (multi-MB) bundle token.
+// The previous string path materialised the 41 MB hex file as a JS
+// string (twice over with the whitespace-strip copy) and regex-scanned
+// all of it, plus 20M parseInt(substr(...)) calls — on a cache miss
+// that intermittently blew the Worker's CPU/memory budget and the edge
+// answered a bare 503 ("Hub API failed (503)" in the dashboard).
+function _hexVal(c) {
+  return c >= 48 && c <= 57 ? c - 48 : c >= 97 && c <= 102 ? c - 87 : c >= 65 && c <= 70 ? c - 55 : -1;
+}
+function _b64Val(c) {
+  return c >= 65 && c <= 90 ? c - 65 : c >= 97 && c <= 122 ? c - 71
+    : c >= 48 && c <= 57 ? c + 4 : (c === 43 || c === 45) ? 62 : (c === 47 || c === 95) ? 63 : -1;
+}
+function _hexTextToBytes(input) {
+  const out = new Uint8Array((input.length >> 1) + 1);
+  let n = 0, hi = -1;
+  for (let i = 0; i < input.length; i++) {
+    const c = input[i];
+    if (c === 9 || c === 10 || c === 13 || c === 32) continue;
+    const v = _hexVal(c);
+    if (v < 0) throw new Error("Invalid hex bundle encoding");
+    if (hi < 0) hi = v;
+    else { out[n++] = (hi << 4) | v; hi = -1; }
+  }
+  return out.subarray(0, n);
+}
+function _b64TextToBytes(input) {
+  const out = new Uint8Array(((input.length >> 2) + 1) * 3);
+  let n = 0, acc = 0, accBits = 0;
+  for (let i = 0; i < input.length; i++) {
+    const c = input[i];
+    if (c === 61) break; // '=' padding
+    if (c === 9 || c === 10 || c === 13 || c === 32) continue;
+    const v = _b64Val(c);
+    if (v < 0) throw new Error("Invalid base64 bundle encoding");
+    acc = (acc << 6) | v;
+    accBits += 6;
+    if (accBits >= 8) {
+      accBits -= 8;
+      out[n++] = (acc >> accBits) & 0xff;
+    }
+  }
+  return out.subarray(0, n);
 }
 
 export async function fernetDecrypt(tokenBytes, keyString) {
@@ -33,19 +72,27 @@ export async function fernetDecrypt(tokenBytes, keyString) {
   // cryptography.fernet.encrypt() returns a base64url token; older/raw
   // callers may hand us the decoded bytes directly. Current bundles are
   // hex-encoded (avoids GitHub push-protection false positives on the
-  // base64 ciphertext); legacy base64 tokens still work (they contain
-  // uppercase/padding, so they never look like pure lowercase hex).
+  // base64 ciphertext); legacy base64 tokens still work (they always
+  // start with 'g' from the 0x80 version byte, never a hex char pair).
   let data;
   if (input[0] === 0x80) {
     data = input;
   } else {
-    let text = new TextDecoder().decode(input).replace(/\s+/g, "");
-    // Hex bundles: hex-decode back to the base64url token text first, then
-    // base64url-decode that to the raw Fernet bytes (both steps needed).
-    if (/^[0-9a-f]+$/.test(text) && text.length % 2 === 0) {
-      text = new TextDecoder().decode(hexToBytes(text));
+    // Hex bundles: first significant bytes are all hex digits (a legacy
+    // base64 Fernet token always starts 'g', never a hex char). Scan a
+    // bounded prefix only — digit parity/validity is enforced by the
+    // byte decoder + HMAC below, and whitespace anywhere is skipped.
+    let isHex = input.length >= 64, _sig = 0;
+    if (isHex) {
+      for (let i = 0; i < input.length && _sig < 64; i++) {
+        const c = input[i];
+        if (c === 9 || c === 10 || c === 13 || c === 32) continue;
+        if (_hexVal(c) < 0) { isHex = false; break; }
+        _sig++;
+      }
+      if (_sig < 64) isHex = false;
     }
-    data = b64urlToBytes(text);
+    data = _b64TextToBytes(isHex ? _hexTextToBytes(input) : input);
   }
   const key = b64urlToBytes(keyString);
   if (key.length !== 32) throw new Error("JOBPILOT_DATA_KEY is not a valid Fernet key");
@@ -231,7 +278,12 @@ async function getHubSnapshot(env, token) {
   // reached", Varnish) for big files — fall back to the Contents API raw
   // media type, which serves the same bytes through api.github.com.
   async function fetchBundleFile(name) {
-    const rawRes = await fetch(`${rawBase}/${name}`);
+    let rawRes = await fetch(`${rawBase}/${name}`);
+    if (rawRes.status === 503) {
+      // Varnish "Backend.max_conn reached" is transient — one retry
+      // before falling back to the Contents API below.
+      try { rawRes = await fetch(`${rawBase}/${name}`); } catch { /* keep first */ }
+    }
     if (rawRes.ok) return rawRes;
     try {
       const apiRes = await ghFetch(env, `/repos/${owner}/${repo}/contents/${name}?ref=${sha}`, token,

@@ -2326,6 +2326,24 @@ class Agent:
                 if not (profile.get("skills") or profile.get("target_titles") or profile.get("cv_text")):
                     with self._pipe_lock:
                         self.pipeline["errors"].append("profile/CV is empty (no matches will be eligible) — seed cloud data from this PC")
+            # Daily source maintenance first (probe suspect current
+            # sources: heal recovered ones, retire confirmed-dead ones),
+            # then daily auto-discovery of new job sources (AI + catalogue,
+            # live-validated, capped). Both write global settings so
+            # changes reflect on every profile and in the cloud bundle,
+            # and the updated source list applies from this very scan.
+            try:
+                if discovery.maintain_due(settings):
+                    discovery.maintain_sources(settings)
+                    settings = db.get_settings()
+            except Exception:
+                pass
+            try:
+                if discovery.auto_discover_due(settings):
+                    discovery.auto_discover_sources(settings, profile)
+                    settings = db.get_settings()
+            except Exception:
+                pass
             names = [s for s in (settings.get("sources") or "").split(",") if s.strip()]
             # Search mode changes the sources searched, not just scoring:
             #   Restricted/Local -> local boards only (skip global remote boards)
@@ -2409,7 +2427,7 @@ class Agent:
                 _key = name.strip().lower()
                 _fetched = _emails = _new = _raw_fetched = 0
                 try:
-                    fn = discovery.FETCHERS.get(_key)
+                    fn = discovery.FETCHERS.get(_key) or discovery._custom_fetcher(_key)
                     if not fn: return
                     if not _source_due(_key):
                         self._pipe_inc("source_deferred")
@@ -4527,6 +4545,44 @@ def build_report(since_iso="", cloud_only=None):
                 lines.append(f"  - {_sname}: fetched={_h.get('last_fetched', 0)} "
                              f"with-email={_h.get('last_with_email', 0)} new={_h.get('last_new', 0)}"
                              + (f" error={_h.get('last_error')}" if _h.get("last_error") else ""))
+    except Exception:
+        pass
+    # Daily auto-discovered sources in the window (checked/added counts).
+    try:
+        _adh = discovery._hunt_state_get("auto_discover_history", []) or []
+        _win = [e for e in _adh if isinstance(e, dict)
+                and str(e.get("date") or "") >= (since or "")[:10]]
+        if _win:
+            _checked = sum(int(e.get("checked") or 0) for e in _win)
+            _added_all = [a for e in _win for a in (e.get("added") or []) if isinstance(a, dict)]
+            lines.append("")
+            lines.append(f"Auto-discovered sources: checked {_checked} candidate(s) "
+                         f"over {len(_win)} day(s), added {len(_added_all)}:")
+            for _a in _added_all:
+                lines.append(f"  - {_a.get('name','')} ({_a.get('kind','')}) {_a.get('url','')}")
+            if not _added_all:
+                lines.append("  - none passed live validation in this window")
+    except Exception:
+        pass
+    # Daily source maintenance in the window (probed/healed/retired).
+    try:
+        _mh = discovery._hunt_state_get("source_maintenance_history", []) or []
+        _mwin = [e for e in _mh if isinstance(e, dict)
+                 and str(e.get("date") or "") >= (since or "")[:10]]
+        if _mwin:
+            _probed = sum(int(e.get("probed") or 0) + int(e.get("probed_pages") or 0) for e in _mwin)
+            _healed = [h for e in _mwin for h in (e.get("healed") or [])]
+            _retired = [d for e in _mwin for d in (e.get("disabled") or []) if isinstance(d, dict)]
+            lines.append("")
+            lines.append(f"Source maintenance: probed {_probed} suspect source(s) "
+                         f"over {len(_mwin)} day(s), healed {len(_healed)}, retired {len(_retired)}:")
+            for _hname in _healed:
+                lines.append(f"  - healed {_hname}")
+            for _d in _retired:
+                lines.append(f"  - retired {_d.get('name','')} ({_d.get('reason','')})"
+                             + (f" {_d.get('url','')}" if _d.get("url") else ""))
+            if not _healed and not _retired:
+                lines.append("  - no source needed repair in this window")
     except Exception:
         pass
     lines.append("")

@@ -715,6 +715,7 @@ DEFAULT_SETTINGS = {
     # jobpilot/professions.py). Created from a CV with AI, or manually.
     "custom_profession_templates": "[]",
     # AI-discovered RSS job feeds added by the user: [{id, name, url, kind}]
+    "auto_discover_sources": "true",
     "custom_sources": "[]", "sources": "remotive,remoteok,arbeitnow,myjobmag,brightermonday,jobwebkenya,careerpoint,jobsinkenya,careers,corporate_staffing,ajiraplex,fuzu,linkedin,reliefweb,jobicy,himalayas,wwr,vacancyco,workke,jobooro,careerjet,pigiame,jobinkenya,atomcareer,joballer,internshipske,campusbiz,cazini,employd,sslrecruitment,earlyhr",
     "career_pages": "\n".join(DEFAULT_CAREER_PAGES),
     # ReliefWeb jobs API: pre-approved appname (Settings -> Automation).

@@ -46,23 +46,32 @@ def ensure_local_key(data_dir):
 
 
 def _db_snapshot_bytes(db_path):
-    """Consistent SQLite snapshot via the backup API (safe while app runs)."""
+    """Consistent SQLite snapshot via the backup API (safe while app runs),
+    written with VACUUM INTO so freelist pages from deleted rows are not
+    packed into every cloud bundle — bundle size drives the Cloudflare
+    command-hub Worker's decrypt cost on every cache miss (a bloated DB
+    intermittently 503s at the edge)."""
     src = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
-        buf = io.BytesIO()
         dst = sqlite3.connect(":memory:")
         try:
             src.backup(dst)
             snap = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
             snap.close()
-            dst2 = sqlite3.connect(snap.name)
             try:
-                dst.backup(dst2); dst2.commit()
+                try:
+                    os.unlink(snap.name)  # VACUUM INTO needs a fresh target
+                    dst.execute("VACUUM INTO ?", (snap.name,))
+                except Exception:
+                    dst2 = sqlite3.connect(snap.name)
+                    try:
+                        dst.backup(dst2); dst2.commit()
+                    finally:
+                        dst2.close()
+                return Path(snap.name).read_bytes()
             finally:
-                dst2.close()
-            data = Path(snap.name).read_bytes()
-            os.unlink(snap.name)
-            return data
+                try: os.unlink(snap.name)
+                except OSError: pass
         finally:
             dst.close()
     finally:

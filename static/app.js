@@ -1365,6 +1365,7 @@ async function loadSettings(){
   const fas = document.querySelector('[name="form_autosubmit_enabled"]'); if(fas) fas.checked = s.form_autosubmit_enabled === "true";
   const bm = document.querySelector('[name="beginner_mode"]'); if(bm) bm.checked = s.beginner_mode === "true";
   syncBeginnerModeLabel();
+  const ads = document.querySelector('[name="auto_discover_sources"]'); if(ads) ads.checked = s.auto_discover_sources !== "false";
   $$(".cf-tunnel-share").forEach(c=>{ c.checked = s.cloud_tunnel_share_profiles === "true"; c.disabled = !!(state.activeProfileId && state.activeProfileId !== "main"); });
   if(state.activeProfileId && state.activeProfileId !== "main"){
     /* Shared machine settings (AI models etc.) are main-managed: visible but
@@ -1584,6 +1585,7 @@ async function saveSettingsForm(form){
   const acs = form.querySelector('[name="auto_cloud_sync"]'); if(acs) body.auto_cloud_sync = acs.checked ? "true" : "false";
   const fas = form.querySelector('[name="form_autosubmit_enabled"]'); if(fas) body.form_autosubmit_enabled = fas.checked ? "true" : "false";
   const bm = form.querySelector('[name="beginner_mode"]'); if(bm) body.beginner_mode = bm.checked ? "true" : "false";
+  const ads = form.querySelector('[name="auto_discover_sources"]'); if(ads) body.auto_discover_sources = ads.checked ? "true" : "false";
   const btn = form.querySelector('button[type="submit"]');
   const old = btn ? btn.innerHTML : "";
   if(btn){ btn.disabled = true; btn.innerHTML = '<span class="spin"></span> Saving…'; }

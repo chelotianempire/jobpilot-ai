@@ -664,6 +664,13 @@ def _migrate_sources(c):
                 if extra not in cur:
                     cur.append(extra)
             version = 11
+        if version < 12 and any(x in cur for x in ("myjobmag", "brightermonday", "careerpoint")):
+            # Email-rich Nairobi agency boards (apply-by-email on the
+            # advert): Employd, SSL Recruitment, Early HR Consultants.
+            for extra in ("employd", "sslrecruitment", "earlyhr"):
+                if extra not in cur:
+                    cur.append(extra)
+            version = 12
         if version:
             c.execute("INSERT OR REPLACE INTO settings(k,v) VALUES('sources_version',?)", (str(version),))
         seen = []
@@ -708,7 +715,7 @@ DEFAULT_SETTINGS = {
     # jobpilot/professions.py). Created from a CV with AI, or manually.
     "custom_profession_templates": "[]",
     # AI-discovered RSS job feeds added by the user: [{id, name, url, kind}]
-    "custom_sources": "[]", "sources": "remotive,remoteok,arbeitnow,myjobmag,brightermonday,jobwebkenya,careerpoint,jobsinkenya,careers,corporate_staffing,ajiraplex,fuzu,linkedin,reliefweb,jobicy,himalayas,wwr,vacancyco,workke,jobooro,careerjet,pigiame,jobinkenya,atomcareer,joballer,internshipske,campusbiz,cazini",
+    "custom_sources": "[]", "sources": "remotive,remoteok,arbeitnow,myjobmag,brightermonday,jobwebkenya,careerpoint,jobsinkenya,careers,corporate_staffing,ajiraplex,fuzu,linkedin,reliefweb,jobicy,himalayas,wwr,vacancyco,workke,jobooro,careerjet,pigiame,jobinkenya,atomcareer,joballer,internshipske,campusbiz,cazini,employd,sslrecruitment,earlyhr",
     "career_pages": "\n".join(DEFAULT_CAREER_PAGES),
     # ReliefWeb jobs API: pre-approved appname (Settings -> Automation).
     # Blank = unapproved default; the fetcher parks the source quietly.

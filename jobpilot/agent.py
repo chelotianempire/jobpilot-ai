@@ -65,7 +65,8 @@ _LOCAL_BOARDS = {"myjobmag", "brightermonday", "jobwebkenya", "careerpoint", "jo
                  "careers", "corporate_staffing", "ajiraplex", "fuzu", "vacancyco",
                  "workke", "jobooro", "careerjet", "indeedke",
                  "pigiame", "jobinkenya", "atomcareer", "joballer",
-                 "internshipske", "campusbiz", "cazini"}
+                 "internshipske", "campusbiz", "cazini",
+                 "employd", "sslrecruitment", "earlyhr"}
 _DETAIL_CACHE_TTL = timedelta(hours=24)
 # Page-chrome signatures from older full-page detail enrichment; fresh clean
 # descriptions may replace these even when shorter.
@@ -411,7 +412,8 @@ def _drop_internship_sources(names, beginner_on):
 _FAST_SOURCES = {"careerpoint", "corporate_staffing", "jobsinkenya", "myjobmag",
                  "brightermonday", "vacancyco", "workke", "jobooro", "careerjet",
                  "indeedke", "careers",
-                 "pigiame", "jobinkenya", "atomcareer", "joballer"}
+                 "pigiame", "jobinkenya", "atomcareer", "joballer",
+                 "employd", "sslrecruitment", "earlyhr"}
 _SLOW_SOURCES = {"remotive", "remoteok", "arbeitnow", "linkedin", "reliefweb",
                  "jobicy", "himalayas", "wwr",
                  # Internship boards refresh daily/weekly, not per-scan.

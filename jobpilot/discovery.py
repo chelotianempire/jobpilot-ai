@@ -910,6 +910,7 @@ KENYAN_SOURCE_KEYS = {"myjobmag", "brightermonday", "jobwebkenya", "careerpoint"
                       "vacancyco", "workke", "jobooro", "careerjet", "indeedke",
                       "pigiame", "jobinkenya", "atomcareer", "joballer",
                       "internshipske", "campusbiz", "cazini",
+                      "employd", "sslrecruitment", "earlyhr",
                       "careers"}
 
 
@@ -3312,6 +3313,95 @@ def fetch_cazini_internships():
         _fetch_html_browser("https://jobs.cazini.co.ke/jobs/internships", timeout=25))
 
 
+# --- Email-rich agency boards (apply-by-email on the listing itself) ---
+def parse_employd_jobs(html_text, base_url="https://employd.co.ke/job-openings"):
+    """Employd Staffing job-openings page: every role is an <h3> heading
+    followed by its full advert text and an apply email (jobs@/hro@) on
+    the same page — no per-job URLs, so jobs carry ?job=<slug> links
+    (distinct dedupe keys; the server serves the same page)."""
+    jobs, seen = [], set()
+    for seg in re.split(r"<h3[^>]*>", html_text or "", flags=re.S | re.I)[1:]:
+        m = re.match(r"(.*?)</h3>", seg, re.S | re.I)
+        if not m:
+            continue
+        title = re.sub(r"\s+", " ", strip_html(m.group(1))).strip(" .-")[:140]
+        if len(title) < 8:
+            continue
+        body = seg[m.end():]
+        text = re.sub(r"\s+", " ", strip_html(body)).strip()
+        if len(text) < 40:
+            continue  # nav/footer stub, not an advert
+        emails = []
+        for e in re.findall(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", text):
+            if e.lower() not in [x.lower() for x in emails] and "example" not in e.lower():
+                emails.append(e)
+        for e in re.findall(r"mailto:([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+)", body):
+            if e.lower() not in [x.lower() for x in emails] and "example" not in e.lower():
+                emails.append(e)
+        email = next((e for e in emails if e.lower().startswith("jobs@")),
+                     emails[0] if emails else "")
+        slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")[:60] or "job"
+        url = base_url + "?job=" + slug
+        if url in seen:
+            continue
+        seen.add(url)
+        location = "Kenya"
+        for town in _KENYA_TOWNS:
+            if town in text.lower():
+                location = town.title()
+                break
+        jobs.append({"title": title, "company": "Employd Staffing Solutions",
+                     "description": text[:12000], "requirements": "",
+                     "location": location, "arrangement": "", "salary": "",
+                     "url": url, "apply_email": email, "apply_url": "",
+                     "source": "Employd", "published_at": ""})
+        if len(jobs) >= 60:
+            break
+    return jobs
+
+
+def fetch_employd():
+    return parse_employd_jobs(
+        _fetch_html_browser("https://employd.co.ke/job-openings", timeout=20))
+
+
+def fetch_sslrecruitment():
+    """SSL Recruitment (Nairobi agency): /jobs/<slug>/ adverts whose
+    detail pages all carry the apply-by-email address (info@) —
+    detail enrichment attaches it during the scan."""
+    jobs = parse_generic_board_page(
+        _fetch_html_browser("https://sslrecruitment.com/jobs/", timeout=20),
+        "https://sslrecruitment.com/", "SSL Recruitment")
+    out, seen = [], set()
+    for j in jobs:
+        if not re.search(r"/jobs/[^/]+/?$",
+                         urllib.parse.urlparse(j.get("url") or "").path):
+            continue
+        if j["url"] in seen:
+            continue
+        seen.add(j["url"])
+        out.append(j)
+    return out
+
+
+def fetch_earlyhr():
+    """Early HR Consultants (Nairobi agency): /jobs/<slug> adverts;
+    most detail pages carry an apply-by-email address (hr@earlyhr...),
+    attached by detail enrichment during the scan."""
+    jobs = parse_generic_board_page(
+        _fetch_html_browser("https://earlyhrconsultants.com/", timeout=20),
+        "https://earlyhrconsultants.com/", "Early HR Consultants")
+    out, seen = [], set()
+    for j in jobs:
+        if not urllib.parse.urlparse(j.get("url") or "").path.startswith("/jobs/"):
+            continue
+        if j["url"] in seen:
+            continue
+        seen.add(j["url"])
+        out.append(j)
+    return out
+
+
 def find_apply_url(html_text, base_url=""):
     """Actual application URL from a detail page: an href signalling
     application wins, else an 'Apply now'-style link text. '' when none."""
@@ -3344,6 +3434,7 @@ _SEEDED_HOSTS = {
     "ke.indeed.com", "pigiame.co.ke", "jobinkenya.co.ke",
     "atomcareer.co.ke", "joballer.com",
     "internships.co.ke", "campusbiz.co.ke", "cazini.co.ke",
+    "employd.co.ke", "sslrecruitment.com", "earlyhrconsultants.com",
 }
 
 EXTRA_SOURCE_CATALOG = [
@@ -3520,6 +3611,8 @@ FETCHERS = {
     "atomcareer": fetch_atomcareer, "joballer": fetch_joballer,
     "internshipske": fetch_internshipske, "campusbiz": fetch_campusbiz,
     "cazini": fetch_cazini_internships,
+    "employd": fetch_employd, "sslrecruitment": fetch_sslrecruitment,
+    "earlyhr": fetch_earlyhr,
 }
 
 

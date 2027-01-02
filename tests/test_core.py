@@ -3128,10 +3128,11 @@ assert all(x in _msrc.split(",") for x in ("careerpoint", "jobsinkenya", "corpor
                                              "vacancyco", "workke", "jobooro",
                                              "careerjet", "pigiame", "jobinkenya",
                                              "atomcareer", "joballer", "internshipske",
-                                             "campusbiz", "cazini")), _msrc
+                                             "campusbiz", "cazini", "employd",
+                                             "sslrecruitment", "earlyhr")), _msrc
 assert "serpapi" not in _msrc.split(",") and "adzuna" not in _msrc.split(","), _msrc
 assert "indeedke" not in _msrc.split(","), _msrc  # v9 strips the dead-DNS source
-assert _mc.execute("SELECT v FROM settings WHERE k='sources_version'").fetchone()[0] == "11"
+assert _mc.execute("SELECT v FROM settings WHERE k='sources_version'").fetchone()[0] == "12"
 # Seeded employer watchlist: fills an empty career_pages once, never overwrites user edits
 _mc.execute("CREATE TABLE IF NOT EXISTS settings2(k TEXT PRIMARY KEY, v TEXT)")
 _cp = _mc.execute("SELECT v FROM settings WHERE k='career_pages'").fetchone()
@@ -4134,6 +4135,8 @@ assert {"pigiame", "jobinkenya", "atomcareer", "joballer"} <= set(_disc.FETCHERS
 assert "indeedke" not in db.DEFAULT_SETTINGS["sources"]  # retired: ke.indeed.com DNS is dead
 assert {"internshipske", "campusbiz", "cazini"} <= set(_disc.FETCHERS), sorted(_disc.FETCHERS)
 assert {"internshipske", "campusbiz", "cazini"} <= set(db.DEFAULT_SETTINGS["sources"].split(","))
+assert {"employd", "sslrecruitment", "earlyhr"} <= set(_disc.FETCHERS), sorted(_disc.FETCHERS)
+assert {"employd", "sslrecruitment", "earlyhr"} <= set(db.DEFAULT_SETTINGS["sources"].split(","))
 # Sources are account-global: never per-profile overlay keys (one list
 # serves every profile + the cloud schedule).
 assert "sources" not in db.PROFILE_SETTING_KEYS and "sources" not in db._PROFILE_PREF_KEYS
@@ -4141,7 +4144,7 @@ assert "custom_sources" not in db.PROFILE_SETTING_KEYS and "career_pages" not in
 for _bk in ("myjobmag", "brightermonday", "jobwebkenya", "careerpoint", "jobsinkenya",
             "corporate_staffing", "ajiraplex", "fuzu", "vacancyco", "workke",
             "jobooro", "careerjet", "pigiame", "jobinkenya", "atomcareer", "joballer",
-            "internshipske", "campusbiz", "cazini"):
+            "internshipske", "campusbiz", "cazini", "employd", "sslrecruitment", "earlyhr"):
     assert _bk in db.DEFAULT_SETTINGS["sources"].split(",") and _bk in _disc.KENYAN_SOURCE_KEYS, _bk
     assert _bk in _agent_mod._LOCAL_BOARDS, _bk
 _cp_all = "\n".join(db.DEFAULT_CAREER_PAGES)
@@ -4286,11 +4289,36 @@ _cz = _disc.parse_cazini_jobs(
 assert len(_cz) == 1 and _cz[0]["title"] == "Legal Services Attachment", _cz
 assert _cz[0]["company"].startswith("Communications Authority") and _cz[0]["location"] == "Nairobi", _cz
 assert _cz[0]["published_at"], _cz
+# --- Email-rich agency boards: Employd / SSL Recruitment / Early HR ---
+_emp = _disc.parse_employd_jobs(
+    '<h3>Account Assistant</h3><p>Account assistant role in Nairobi, reconciliations and invoicing duties. '
+    'Qualified candidates share CVs to jobs@employd.co.ke with the subject line.</p>'
+    '<a href="mailto:hro@employd.co.ke">Apply</a>'
+    '<h3>Site Engineer</h3><p>Site engineer role in Mombasa, civil works supervision experience required for projects.</p>')
+assert [j["title"] for j in _emp] == ["Account Assistant", "Site Engineer"], _emp
+assert _emp[0]["apply_email"] == "jobs@employd.co.ke" and _emp[0]["location"] == "Nairobi", _emp
+assert _emp[0]["url"] != _emp[1]["url"] and _emp[1]["location"] == "Mombasa", _emp
+_ssl_html = ('<a href="https://sslrecruitment.com/jobs/accounts-assistant-local/">ACCOUNTS ASSISTANT \u2013 LOCAL</a>'
+             '<a href="https://sslrecruitment.com/local-recruitment-jobs-in-kenya/">Local Recruitment Jobs</a>')
+_disc._fetch_html_browser = lambda url, timeout=15: _ssl_html
+try:
+    _ssl = _disc.fetch_sslrecruitment()
+finally:
+    _disc._fetch_html_browser = _orig_fhb
+assert [j["title"] for j in _ssl] == ["ACCOUNTS ASSISTANT \u2013 LOCAL"], _ssl
+_ehr_html = ('<a href="https://earlyhrconsultants.com/jobs/telesales-agents-in-nairobi">TELESALES AGENTS</a>'
+             '<a href="https://earlyhrconsultants.com/about/">About Us</a>')
+_disc._fetch_html_browser = lambda url, timeout=15: _ehr_html
+try:
+    _ehr = _disc.fetch_earlyhr()
+finally:
+    _disc._fetch_html_browser = _orig_fhb
+assert [j["title"] for j in _ehr] == ["TELESALES AGENTS"], _ehr
 # Internship boards hunt only when the active profile's Beginner mode is on
 assert _agent_mod._drop_internship_sources(["myjobmag", "cazini", "campusbiz"], True) == (["myjobmag", "cazini", "campusbiz"], 0)
 assert _agent_mod._drop_internship_sources(["myjobmag", "Cazini", "internshipske"], False) == (["myjobmag"], 2)
 assert _agent_mod._drop_internship_sources([], False) == ([], 0)
-# Sources migration v9-v11: indeedke stripped, new boards added, version stamped
+# Sources migration v9-v12: indeedke stripped, new boards added, version stamped
 import sqlite3 as _sq3_t
 _mc3 = _sq3_t.connect(":memory:")
 _mc3.execute("CREATE TABLE settings(k TEXT PRIMARY KEY, v TEXT)")
@@ -4299,8 +4327,9 @@ _mc3.execute("INSERT INTO settings VALUES('sources_version','8')")
 db._migrate_sources(_mc3)
 _msrc9 = _mc3.execute("SELECT v FROM settings WHERE k='sources'").fetchone()[0]
 assert "indeedke" not in _msrc9.split(",") and {"pigiame", "jobinkenya", "atomcareer", "joballer",
-                                                "internshipske", "campusbiz", "cazini"} <= set(_msrc9.split(",")), _msrc9
-assert _mc3.execute("SELECT v FROM settings WHERE k='sources_version'").fetchone()[0] == "11"
+                                                "internshipske", "campusbiz", "cazini",
+                                                "employd", "sslrecruitment", "earlyhr"} <= set(_msrc9.split(",")), _msrc9
+assert _mc3.execute("SELECT v FROM settings WHERE k='sources_version'").fetchone()[0] == "12"
 _mc3.close()
 # _detail_enrich returns the actual application URL and caches it.
 _orig_browser_au = _disc._fetch_html_browser

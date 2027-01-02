@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.1.64 - Email-rich agency boards: Employd, SSL Recruitment, Early HR
+
+### Added
+- **Three Nairobi agency boards whose adverts carry apply-by-email
+  addresses** (researched and live-probed for detail-page email rates;
+  existing boards audited first — CareerPoint 100% / Jobs in Kenya 55% /
+  Ajiraplex 50% email-bearing vs the new title-only boards at 0%):
+  **Employd Staffing** (all ~29 live roles on one page, every advert
+  with a direct apply email — parsed with description + email attached),
+  **SSL Recruitment** (15 adverts, 5/5 sampled details carry the agency
+  apply address) and **Early HR Consultants** (12 adverts, 4/5 sampled
+  details carry one). The two aggregator-style boards attach their
+  emails through the scan's detail enrichment. Sources migration v12
+  seeds all three into existing installs (account-global, incl. cloud).
+
 ## v1.1.63 - Sources: transient failures no longer cry wolf, Indeed KE retired, 7 new boards (4 local + 3 internship), sources now account-global
 
 ### Fixed

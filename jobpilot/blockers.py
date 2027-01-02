@@ -24,6 +24,51 @@ def email_preset(email):
                     "smtp_user": email, "smtp_tls": tls}
     return None
 
+# Mirror of discovery.TRANSIENT_HTTP_CODES — duplicated here so blockers
+# stays import-light; keep the two in step.
+_TRANSIENT_HTTP = (401, 403, 404, 407, 408, 409, 410, 425, 429, 500, 502, 503, 504)
+_TRANSIENT_TYPES = {"URLError", "TimeoutError", "ConnectionError"}
+
+def _transient_only_errors(detail):
+    """True when every error token in a scan detail's errors segment is a
+    network/rate-limit failure (DNS, timeout, HTTP 403/429/5xx...). Those
+    are already health-tracked and backed off per source by the scan, so
+    they must not raise the recurring source-errors blocker — genuine
+    fetcher bugs (any other exception type) still do."""
+    detail = detail or ""
+    if "errors:" not in detail:
+        return False
+    seg = detail.split("errors:", 1)[1]
+    toks = re.findall(r": ([A-Za-z]+(?:Error|Exception)):(?: HTTP Error (\d+))?", seg)
+    if not toks:
+        return False
+    for typ, code in toks:
+        if typ == "HTTPError":
+            if code and int(code) not in _TRANSIENT_HTTP:
+                return False
+            continue
+        if typ not in _TRANSIENT_TYPES:
+            return False
+    return True
+
+def _failing_sources(detail, settings=None):
+    """Source names named by '<source>: <Error>:' tokens in a scan
+    detail's errors segment, restricted to known/enabled sources."""
+    settings = settings or {}
+    try:
+        from . import discovery as _disc
+        known = set(_disc.FETCHERS)
+    except Exception:
+        known = set()
+    known |= {s.strip().lower() for s in (settings.get("sources") or "").split(",") if s.strip()}
+    seg = (detail or "").split("errors:", 1)[1] if "errors:" in (detail or "") else (detail or "")
+    found = []
+    for m in re.finditer(r"(?<![\w-])([a-z0-9][a-z0-9_-]*): [A-Za-z]+(?:Error|Exception):", seg):
+        nm = m.group(1).lower()
+        if nm in known and nm not in found:
+            found.append(nm)
+    return found
+
 def compute(settings=None, profile=None):
     settings = settings or db.get_settings(); profile = profile or db.get_profile()
     out = []
@@ -67,9 +112,16 @@ def compute(settings=None, profile=None):
                         "view": "settings", "fix": "diagnose"})
     last_run = db.row(f"SELECT detail FROM agent_runs WHERE ({_runf}) ORDER BY started_at DESC LIMIT 1", _runargs) or {}
     if last_run.get("detail") and "errors:" in (last_run.get("detail") or ""):
-        out.append({"id": "source-errors", "severity": "warning",
-                    "title": "A job source had errors on the last scan",
-                    "detail": (last_run.get("detail") or "")[:260], "view": "jobs", "fix": "rescan"})
+        _sdetail = last_run.get("detail") or ""
+        _failed = _failing_sources(_sdetail, settings)
+        _enabled = {s.strip().lower() for s in (settings.get("sources") or "").split(",") if s.strip()}
+        # Silent when every named failure is transient (health-tracked +
+        # backed off by the scan), or when the named sources have since
+        # been disabled (stale detail from before the removal).
+        if not _transient_only_errors(_sdetail) and not (_failed and not (set(_failed) & _enabled)):
+            out.append({"id": "source-errors", "severity": "warning",
+                        "title": "A job source had errors on the last scan",
+                        "detail": _sdetail[:260], "view": "jobs", "fix": "rescan"})
     inbox_fail = db.row(f"SELECT detail, created_at FROM activity WHERE kind='inbox' AND title LIKE '%failed%' AND ({_actf}) ORDER BY created_at DESC LIMIT 1", _actargs)
     if inbox_fail:
         # Only flag if no later scan completed its inbox check — a fixed/
@@ -112,7 +164,7 @@ def compute(settings=None, profile=None):
                     "view": "vault", "fix": "profile_from_cv"})
     return out
 
-def _deterministic_fix(blocker_id, settings, profile):
+def _deterministic_fix(blocker_id, settings, profile, detail=""):
     if blocker_id == "email-not-configured":
         email = (settings.get("smtp_from") or profile.get("email") or "").strip()
         patch = email_preset(email) if "@" in email else None
@@ -132,6 +184,20 @@ def _deterministic_fix(blocker_id, settings, profile):
         return {"summary": "Upload a text-based CV (PDF/DOCX/TXT) in Career Vault or My Profile → Auto-complete, then review the extracted fields.",
                 "action": "goto", "target": "vault", "patch": {}}
     if blocker_id == "source-errors":
+        # Prefer disabling the named failing source(s): a rescan cannot
+        # fix a dead DNS name or a permanently blocked endpoint, and
+        # re-running just re-raises the same warning every scan.
+        _failed = _failing_sources(detail, settings)
+        _cur_raw = (settings.get("sources") or "")
+        if not _cur_raw:
+            try: _cur_raw = db.get_settings().get("sources") or ""
+            except Exception: _cur_raw = ""
+        _cur = [s.strip() for s in _cur_raw.split(",") if s.strip()]
+        _remaining = [s for s in _cur if s.lower() not in _failed]
+        if _failed and _remaining and len(_remaining) < len(_cur):
+            return {"summary": f"Disable failing source(s) {', '.join(_failed)} (Settings keeps the full list — re-add any time) so scans stop tripping over them. Their failures stay tracked in source health.",
+                    "action": "apply_patch", "target": "settings",
+                    "patch": {"sources": ",".join(_remaining)}}
         return {"summary": "Re-run a scan now — transient source errors often clear on retry.",
                 "action": "rescan", "target": "jobs", "patch": {}}
     if blocker_id == "remote-no-password":
@@ -149,13 +215,14 @@ def propose_fix(blocker_id, settings=None, profile=None):
     blockers = {b["id"]: b for b in compute(settings, profile)}
     b = blockers.get(blocker_id)
     if not b: return None
-    det = _deterministic_fix(blocker_id, settings, profile)
+    det = _deterministic_fix(blocker_id, settings, profile, b.get("detail") or "")
     if llm.configured_for(settings, "matching"):
         system = ("You are JobPilot's problem-solving agent. Propose ONE concrete fix for the blocker. "
                   "Never invent credentials, passwords, hosts for unknown providers, or personal facts. "
                   'Reply ONLY with JSON: {"summary":"...","action":"apply_patch|goto|rescan","target":"settings|profile|jobs|vault|overview","patch":{...}} '
-                  "patch may only contain settings keys (smtp_host,smtp_port,smtp_from,smtp_user,smtp_tls) for email blockers "
-                  "or profile keys (full_name,email,phone,portfolio_url,location,skills,education,experience,languages,home_country,target_titles) for profile blockers.")
+                  "patch may only contain settings keys (smtp_host,smtp_port,smtp_from,smtp_user,smtp_tls) for email blockers, "
+                  "profile keys (full_name,email,phone,portfolio_url,location,skills,education,experience,languages,home_country,target_titles) for profile blockers, "
+                  "or the remaining sources list (sources) for source blockers.")
         try:
             raw = llm.chat(settings, system, json.dumps({"blocker": b, "deterministic_suggestion": det})[:5000],
                            max_tokens=500, model=llm.agent_cfg(settings, "matching")[1])
@@ -172,6 +239,12 @@ def propose_fix(blocker_id, settings=None, profile=None):
                 if blocker_id in ("profile-incomplete", "no-cv") and action == "apply_patch":
                     allowed = {"full_name","email","phone","portfolio_url","location","skills","education","experience","languages","home_country","target_titles"}
                     patch = {k: str(v)[:500] for k, v in patch.items() if k in allowed and str(v or "").strip()}
+                if blocker_id == "source-errors":
+                    # The AI never picks which sources to drop: keep its
+                    # explanation, but the action/patch are deterministic
+                    # (disable exactly the sources named in the error).
+                    return {"summary": str(obj["summary"])[:600], "action": det["action"],
+                            "target": det["target"], "patch": det["patch"], "via": "ai"}
                 return {"summary": str(obj["summary"])[:600], "action": action,
                         "target": str(obj.get("target") or det["target"]), "patch": patch, "via": "ai"}
         except Exception:
@@ -189,6 +262,23 @@ def apply_fix(blocker_id, proposal, settings=None, profile=None):
         AGENT.scan_async("blocker fix: rescan")
         return True, "Rescan started — watch the status panel."
     if action == "apply_patch" and target == "settings":
+        if blocker_id == "source-errors":
+            # Recompute the removal deterministically — never trust a
+            # proposed sources list verbatim (it must be exactly the
+            # current list minus the sources named in the blocker).
+            _b = next((x for x in compute(settings, profile) if x["id"] == "source-errors"), None)
+            _failed = _failing_sources((_b or {}).get("detail") or "", settings)
+            _cur_raw = (settings.get("sources") or "")
+            if not _cur_raw:
+                try: _cur_raw = db.get_settings().get("sources") or ""
+                except Exception: _cur_raw = ""
+            _cur = [s.strip() for s in _cur_raw.split(",") if s.strip()]
+            _remaining = [s for s in _cur if s.lower() not in _failed]
+            if not _failed or not _remaining or len(_remaining) == len(_cur):
+                return False, "Couldn't identify a failing source to disable — remove it in Settings → Job sources, then re-run a scan."
+            db.set_settings({"sources": ",".join(_remaining)})
+            db.log_activity("blocker", "Fix applied: disabled failing job source(s)", ", ".join(_failed))
+            return True, f"Disabled {', '.join(_failed)} — scans will no longer trip over it. Re-run a scan to confirm; re-add it in Settings → Job sources any time."
         allowed = {"smtp_host","smtp_port","smtp_from","smtp_user","smtp_tls"}
         clean = {k: str(v) for k, v in patch.items() if k in allowed}
         if not clean: return False, "nothing to apply"

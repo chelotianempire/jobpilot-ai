@@ -837,6 +837,26 @@ def record_source_health(name, fetched=0, emails=0, new=0, error=""):
         pass
 
 
+# HTTP codes that mean "source unavailable this run" (bot-blocked,
+# rate-limited, gone, or server trouble) rather than a fetcher bug.
+TRANSIENT_HTTP_CODES = (401, 403, 404, 407, 408, 409, 410, 425, 429,
+                        500, 502, 503, 504)
+
+
+def is_transient_source_error(exc):
+    """True for network/rate-limit failures of a single source (DNS
+    lookup, timeouts, connection resets, HTTP 403/429/5xx...). The scan
+    records these in source health instead of the run's error channel,
+    and _source_due backs the source off after repeated failures —
+    a dead DNS name or a LinkedIn 429 must not fail every scan's
+    blocker centre. Genuine fetcher bugs raise other types."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in TRANSIENT_HTTP_CODES
+    if isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError)):
+        return True
+    return False
+
+
 def _slug_term(s):
     return re.sub(r"[^a-z0-9]+", "-", (s or "").lower().replace("&", " and ")).strip("-")
 
@@ -888,6 +908,8 @@ def search_target(profile=None):
 KENYAN_SOURCE_KEYS = {"myjobmag", "brightermonday", "jobwebkenya", "careerpoint",
                       "jobsinkenya", "corporate_staffing", "ajiraplex", "fuzu",
                       "vacancyco", "workke", "jobooro", "careerjet", "indeedke",
+                      "pigiame", "jobinkenya", "atomcareer", "joballer",
+                      "internshipske", "campusbiz", "cazini",
                       "careers"}
 
 
@@ -3050,6 +3072,11 @@ def fetch_careerjet():
 
 
 def fetch_indeedke():
+    # Retired by default (sources migration v9): ke.indeed.com no longer
+    # resolves at all (authoritative DNS returns SOA only, no A/CNAME)
+    # and www.indeed.com bot-blocks urllib clients (403 / JS challenge),
+    # so this fetcher stays registered only for a manual re-add if the
+    # regional host ever returns. Failures are transient-classified.
     _terms = _rotate_persistent(hunt_terms(current_profile()), "indeedke", 1)
     if not _terms:
         return []
@@ -3058,6 +3085,231 @@ def fetch_indeedke():
          + urllib.parse.quote(term.replace("-", " ")) + "&l=Kenya")
     return parse_generic_board_page(_fetch_html_browser(u, timeout=20),
                                     "https://ke.indeed.com/", "Indeed KE")
+
+
+def parse_pigiame_jobs(html_text, base_url="https://www.pigiame.co.ke/"):
+    """PigiaMe listings: /listings/<slug>-<id> anchors whose link text is
+    the posting title (the generic page parser misses these because the
+    href carries no 'job' keyword)."""
+    jobs, seen = [], set()
+    for href, txt in _anchors(html_text):
+        url = urllib.parse.urljoin(base_url, href)
+        if not re.search(r"/listings/[a-z0-9-]+-\d+/?$",
+                         urllib.parse.urlparse(url).path):
+            continue
+        title = txt.strip(" .-")[:140]
+        if len(title) < 8 or url in seen:
+            continue
+        seen.add(url)
+        jobs.append({"title": title, "company": "PigiaMe", "description": "",
+                     "requirements": "", "location": "Kenya", "arrangement": "",
+                     "salary": "", "url": url, "apply_email": "", "apply_url": "",
+                     "source": "PigiaMe", "published_at": ""})
+        if len(jobs) >= 60:
+            break
+    return jobs
+
+
+def fetch_pigiame():
+    return parse_pigiame_jobs(_fetch_html_browser("https://www.pigiame.co.ke/jobs",
+                                                  timeout=20))
+
+
+def fetch_jobinkenya():
+    """JobInKenya (WordPress): per-location RSS feeds carry clean titles,
+    links and dates for the newest postings — the main /feed/ is blog
+    posts, so fetch the top location feeds instead."""
+    seen, last_err = {}, None
+    for town in ("nairobi", "mombasa", "kisumu"):
+        try:
+            feed = _fetch_html_browser(
+                f"https://jobinkenya.co.ke/jobs/location/{town}/feed/", timeout=20)
+            for j in parse_feed_jobs(feed, "JobInKenya", default_location="Kenya"):
+                if j.get("url"):
+                    seen[j["url"]] = j
+        except Exception as e:
+            last_err = e
+    if not seen and last_err is not None:
+        raise last_err
+    return list(seen.values())
+
+
+def fetch_atomcareer():
+    """AtomCareer homepage cards link to /jobs/<category>/<slug>; the
+    generic parser also returns category/company nav anchors, so keep
+    only true posting links and strip the trailing external-link arrow."""
+    jobs = parse_generic_board_page(
+        _fetch_html_browser("https://www.atomcareer.co.ke/", timeout=20),
+        "https://www.atomcareer.co.ke/", "AtomCareer")
+    out, seen = [], set()
+    for j in jobs:
+        if not re.search(r"/jobs/[^/]+/[^/]+",
+                         urllib.parse.urlparse(j.get("url") or "").path):
+            continue
+        t = (j.get("title") or "").strip(" \u2197").strip()[:140]
+        if len(t) < 8 or j["url"] in seen:
+            continue
+        seen.add(j["url"])
+        out.append({**j, "title": t})
+    return out
+
+
+def fetch_joballer():
+    """Joballer groups the newest Kenyan postings by employer under
+    /<employer>-vacancies/<slug>; keep only posting links (the bare
+    employer index pages are nav) and de-duplicate repeated cards."""
+    jobs = parse_generic_board_page(
+        _fetch_html_browser("https://joballer.com/jobs", timeout=25),
+        "https://joballer.com/", "Joballer")
+    out, seen_titles = [], set()
+    for j in jobs:
+        if not re.search(r"/[a-z0-9-]+-vacancies/[^/]+$",
+                         urllib.parse.urlparse(j.get("url") or "").path):
+            continue
+        t = (j.get("title") or "").strip()[:140]
+        if len(t) < 8 or t.casefold() in seen_titles:
+            continue
+        seen_titles.add(t.casefold())
+        out.append({**j, "title": t})
+    return out
+
+
+def fetch_internshipske():
+    """Internships.co.ke homepage cards: /job/<slug>-at-<employer>/
+    anchors with clean titles (the /job-type/ and /job-location-type/
+    taxonomy links are nav). Employer recovered from the slug."""
+    jobs = parse_generic_board_page(
+        _fetch_html_browser("https://internships.co.ke/", timeout=20),
+        "https://internships.co.ke/", "Internships Kenya")
+    out, seen = [], set()
+    for j in jobs:
+        path = urllib.parse.urlparse(j.get("url") or "").path
+        if not re.search(r"/job/[^/]+/?$", path):
+            continue
+        if j["url"] in seen:
+            continue
+        seen.add(j["url"])
+        slug = path.strip("/").rsplit("/", 1)[-1]
+        company = j.get("company") or ""
+        if "-at-" in slug:
+            _c = slug.rsplit("-at-", 1)[1].replace("-", " ").strip()
+            if _c:
+                company = _c.title()
+        out.append({**j, "company": company or "Internships Kenya"})
+    return out
+
+
+def parse_campusbiz_jobs(html_text, base_url="https://campusbiz.co.ke/"):
+    """CampusBiz vacancy cards: /careers/vacancy/<id>-<slug>/ anchors
+    whose text is '<type> <title> at <company> <company blurb...>'."""
+    _types = ("Industrial Attachment", "Graduate Trainee", "Trainee Program",
+              "Entry-Level Job", "Entry Level Job", "Internship", "Attachment",
+              "Fellowship", "Apprenticeship", "Studentship", "Volunteer")
+    jobs, seen = [], set()
+    for href, txt in _anchors(html_text):
+        url = urllib.parse.urljoin(base_url, href)
+        if not re.search(r"/careers/vacancy/\d+[^/]*/?$",
+                         urllib.parse.urlparse(url).path):
+            continue
+        t = re.sub(r"\s+", " ", txt or "").strip()
+        for _pre in _types:
+            if t.lower().startswith(_pre.lower() + " "):
+                t = t[len(_pre):].strip()
+                break
+        if " at " in t:
+            t = t.split(" at ", 1)[0].strip()
+        t = t.strip(" .-")[:140]
+        if len(t) < 8 or url in seen:
+            continue
+        seen.add(url)
+        jobs.append({"title": t, "company": "CampusBiz", "description": "",
+                     "requirements": "", "location": "Kenya", "arrangement": "",
+                     "salary": "", "url": url, "apply_email": "", "apply_url": "",
+                     "source": "CampusBiz", "published_at": ""})
+        if len(jobs) >= 60:
+            break
+    return jobs
+
+
+def fetch_campusbiz():
+    """CampusBiz entry-level categories (internships / graduate
+    trainee / attachments) — merged, one bad category never kills it."""
+    seen, last_err = {}, None
+    for _cat in ("internships", "graduate-trainee", "attachment-opportunities"):
+        try:
+            page = _fetch_html_browser(
+                f"https://campusbiz.co.ke/careers/jobs-in-kenya/{_cat}/", timeout=25)
+            for j in parse_campusbiz_jobs(page):
+                seen[j["url"]] = j
+        except Exception as e:
+            last_err = e
+    if not seen and last_err is not None:
+        raise last_err
+    return list(seen.values())
+
+
+def parse_cazini_jobs(html_text, base_url="https://jobs.cazini.co.ke/"):
+    """Cazini internship cards: /jobs/<slug> anchors whose text is
+    '<initial> <title> at <company> · <location> · internship Posted ...'.
+    The avatar initial, company/location segments and relative posted
+    age are unwound here; nav slugs (/jobs/latest etc.) are skipped."""
+    _skip = {"latest", "internships", "graduate-trainee", "attachments",
+             "attachment", "entry-level", "fellowships", "jobs"}
+    jobs, seen = [], set()
+    _today = datetime.date.today()
+    for href, txt in _anchors(html_text):
+        url = urllib.parse.urljoin(base_url, href)
+        _m = re.search(r"/jobs/([^/]+)$", urllib.parse.urlparse(url).path)
+        if not _m:
+            continue
+        slug = _m.group(1).lower()
+        if slug in _skip or "-" not in slug:
+            continue
+        raw = re.sub(r"\s+", " ", txt or "").strip()
+        _parts = raw.split(" ", 1)
+        if len(_parts) == 2 and len(_parts[0]) == 1 and _parts[0].isupper():
+            raw = _parts[1]  # avatar initial glued to the card text
+        title, _, rest = raw.partition(" at ")
+        title = title.strip(" .-")[:140]
+        if len(title) < 8 or url in seen:
+            continue
+        segs = [s.strip() for s in rest.split("\u00b7") if s.strip()]
+        company = segs[0][:80] if segs else ""
+        location = "Kenya"
+        for _seg in segs[1:]:
+            _low = _seg.lower()
+            if _low.startswith(("internship", "posted", "full", "part", "graduate")):
+                continue
+            for _town in _KENYA_TOWNS:
+                if _town in _low:
+                    location = _town.title()
+                    break
+            break
+        pub = ""
+        _pm = re.search(r"Posted\s+(\d+)\s+(minute|hour|day|week)s?\s+ago", raw, re.I)
+        if _pm:
+            _n, _u = int(_pm.group(1)), _pm.group(2).lower()
+            _days = (_n if _u == "day" else _n // 24 if _u == "hour"
+                     else _n * 7 if _u == "week" else 0)
+            pub = (_today - datetime.timedelta(days=_days)).isoformat()
+        elif re.search(r"posted\s+yesterday", raw, re.I):
+            pub = (_today - datetime.timedelta(days=1)).isoformat()
+        elif re.search(r"posted\s+today", raw, re.I):
+            pub = _today.isoformat()
+        seen.add(url)
+        jobs.append({"title": title, "company": company or "Cazini",
+                     "description": "", "requirements": "", "location": location,
+                     "arrangement": "", "salary": "", "url": url,
+                     "apply_email": "", "apply_url": "",
+                     "source": "Cazini Internships", "published_at": pub})
+        if len(jobs) >= 60:
+            break
+    return jobs
+
+
+def fetch_cazini_internships():
+    return parse_cazini_jobs(
+        _fetch_html_browser("https://jobs.cazini.co.ke/jobs/internships", timeout=25))
 
 
 def find_apply_url(html_text, base_url=""):
@@ -3089,7 +3341,9 @@ _SEEDED_HOSTS = {
     "fuzu.com", "linkedin.com", "reliefweb.int", "jobicy.com",
     "himalayas.app", "weworkremotely.com", "vacancy.co.ke", "work.ke",
     "jobooro.com", "careerjet.co.ke", "careerjet.com", "indeed.com",
-    "ke.indeed.com",
+    "ke.indeed.com", "pigiame.co.ke", "jobinkenya.co.ke",
+    "atomcareer.co.ke", "joballer.com",
+    "internships.co.ke", "campusbiz.co.ke", "cazini.co.ke",
 }
 
 EXTRA_SOURCE_CATALOG = [
@@ -3119,8 +3373,6 @@ EXTRA_SOURCE_CATALOG = [
      "countries": ["south africa"], "keywords": ["south africa"]},
     {"name": "BizCommunity Jobs", "url": "https://www.bizcommunity.com/Jobs", "kind": "job_board",
      "countries": ["south africa"], "keywords": ["south africa", "marketing", "media"]},
-    {"name": "PigiaMe Kenya", "url": "https://www.pigiame.co.ke/jobs", "kind": "job_board",
-     "countries": ["kenya"], "keywords": ["kenya", "nairobi"]},
     {"name": "Ghana Jobs (Jobberman Ghana)", "url": "https://www.jobberman.com.gh/jobs", "kind": "job_board",
      "countries": ["ghana"], "keywords": ["ghana", "accra"]},
 ]
@@ -3264,6 +3516,10 @@ FETCHERS = {
     "jobicy": fetch_jobicy, "himalayas": fetch_himalayas, "wwr": fetch_wwr,
     "vacancyco": fetch_vacancyco, "workke": fetch_workke, "jobooro": fetch_jobooro,
     "careerjet": fetch_careerjet, "indeedke": fetch_indeedke,
+    "pigiame": fetch_pigiame, "jobinkenya": fetch_jobinkenya,
+    "atomcareer": fetch_atomcareer, "joballer": fetch_joballer,
+    "internshipske": fetch_internshipske, "campusbiz": fetch_campusbiz,
+    "cazini": fetch_cazini_internships,
 }
 
 

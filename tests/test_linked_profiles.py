@@ -262,24 +262,28 @@ try:
     except Exception: pass
 
     # --- settings ownership: personal prefs per profile, shared infra main-only
+    _src_before = db.get_settings()["sources"]
     db.set_settings({"beginner_mode": "true", "agent_interval": "777", "sources": "remotive",
                      "ai_model": "main-model-x"})
     _own = db.create_profile("Owner Person", {"full_name": "Owner Person"})
     db.switch_profile(_own["id"])
     _os = db.get_settings()
     assert _os["beginner_mode"] == "false" and _os["agent_interval"] == "300" \
-        and _os["sources"] != "remotive", _os  # own defaults, not main's current prefs
+        and _os["sources"] == "remotive", _os  # sources are account-global: main's list applies to every profile
     assert _os["ai_model"] == "main-model-x"  # shared infra remains visible/used
     db.set_settings({"beginner_mode": "true", "agent_interval": "999",
                      "ai_model": "hacked-model", "ai_models_pool": "[]"})
     _os = db.get_settings()
     assert _os["beginner_mode"] == "true" and _os["agent_interval"] == "999" \
         and _os["ai_model"] == "main-model-x", _os  # own prefs stick; shared keys ignored
+    db.set_settings({"sources": "myjobmag,linkedin"})  # sources edits are global too, from any profile
+    assert db.get_settings()["sources"] == "myjobmag,linkedin", db.get_settings()["sources"]
     db.switch_profile("main")
     _os = db.get_settings()
     assert _os["beginner_mode"] == "true" and _os["agent_interval"] == "777" \
-        and _os["ai_model"] == "main-model-x", _os  # main's prefs untouched by hers
-    db.set_settings({"beginner_mode": "false", "agent_interval": "300", "ai_model": ""})
+        and _os["ai_model"] == "main-model-x" and _os["sources"] == "myjobmag,linkedin", _os  # main's prefs untouched by hers; sources shared
+    db.set_settings({"beginner_mode": "false", "agent_interval": "300", "ai_model": "",
+                     "sources": _src_before})
     db.delete_profile(_own["id"])
 
     # --- admin inspector token: hash-only storage + verification -------------

@@ -641,6 +641,29 @@ def _migrate_sources(c):
                 if extra not in cur:
                     cur.append(extra)
             version = 8
+        if version < 9:
+            # Indeed KE retired: ke.indeed.com no longer resolves at all
+            # (authoritative DNS returns SOA only — no A/CNAME record)
+            # and www.indeed.com bot-blocks urllib clients, so strip the
+            # dead source from every migrated list. The fetcher stays
+            # registered, so a deliberate manual re-add still works.
+            cur = [x for x in cur if x != "indeedke"]
+            version = 9
+        if version < 10 and any(x in cur for x in ("myjobmag", "brightermonday", "careerpoint")):
+            # More local Kenyan boards (live-validated public pages/feeds):
+            # PigiaMe classifieds, JobInKenya location RSS, AtomCareer
+            # and Joballer aggregator listings.
+            for extra in ("pigiame", "jobinkenya", "atomcareer", "joballer"):
+                if extra not in cur:
+                    cur.append(extra)
+            version = 10
+        if version < 11 and any(x in cur for x in ("myjobmag", "brightermonday", "careerpoint")):
+            # Dedicated internship/graduate boards for Beginner mode:
+            # Internships.co.ke, CampusBiz and Cazini internships.
+            for extra in ("internshipske", "campusbiz", "cazini"):
+                if extra not in cur:
+                    cur.append(extra)
+            version = 11
         if version:
             c.execute("INSERT OR REPLACE INTO settings(k,v) VALUES('sources_version',?)", (str(version),))
         seen = []
@@ -685,7 +708,7 @@ DEFAULT_SETTINGS = {
     # jobpilot/professions.py). Created from a CV with AI, or manually.
     "custom_profession_templates": "[]",
     # AI-discovered RSS job feeds added by the user: [{id, name, url, kind}]
-    "custom_sources": "[]", "sources": "remotive,remoteok,arbeitnow,myjobmag,brightermonday,jobwebkenya,careerpoint,jobsinkenya,careers,corporate_staffing,ajiraplex,fuzu,linkedin,reliefweb,jobicy,himalayas,wwr,vacancyco,workke,jobooro,careerjet,indeedke",
+    "custom_sources": "[]", "sources": "remotive,remoteok,arbeitnow,myjobmag,brightermonday,jobwebkenya,careerpoint,jobsinkenya,careers,corporate_staffing,ajiraplex,fuzu,linkedin,reliefweb,jobicy,himalayas,wwr,vacancyco,workke,jobooro,careerjet,pigiame,jobinkenya,atomcareer,joballer,internshipske,campusbiz,cazini",
     "career_pages": "\n".join(DEFAULT_CAREER_PAGES),
     # ReliefWeb jobs API: pre-approved appname (Settings -> Automation).
     # Blank = unapproved default; the fetcher parks the source quietly.
@@ -762,15 +785,18 @@ PROFILE_SETTING_KEYS = ["smtp_host", "smtp_port", "smtp_from", "smtp_user", "smt
                         # (seeded from defaults at creation, then independent).
                         "beginner_mode", "agent_interval", "run_limit_minutes", "notifications",
                         "skills_coverage_pct", "form_autosubmit_enabled", "form_daily_cap",
-                        "daily_report_time", "cloud_report_enabled",
-                        "sources", "custom_sources", "career_pages"]
+                        "daily_report_time", "cloud_report_enabled"]
+# NOTE: sources / custom_sources / career_pages are deliberately NOT
+# per-profile keys — job sources are account-global: one list (migrated
+# centrally by _migrate_sources) serves every profile and the cloud
+# schedule, and edits from any profile apply to all of them. Stale
+# overlay copies from older versions are simply ignored.
 
 # Preference keys seeded from DEFAULT_SETTINGS for a new profile (then the
 # profile's own independent values); identity keys start blank instead.
 _PROFILE_PREF_KEYS = {"beginner_mode", "agent_interval", "run_limit_minutes", "notifications", "imap_watermark",
                       "skills_coverage_pct", "form_autosubmit_enabled", "form_daily_cap",
-                      "daily_report_time", "cloud_report_enabled",
-                      "sources", "custom_sources", "career_pages"}
+                      "daily_report_time", "cloud_report_enabled"}
 # Machine-wide shared settings managed ONLY from the main profile (for
 # non-main consoles set_settings ignores them): AI models and the like.
 _SHARED_MAIN_ONLY_KEYS = {"ai_base_url", "ai_api_key", "ai_model", "ai_models_pool",

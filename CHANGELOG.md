@@ -1,5 +1,53 @@
 # Changelog
 
+## v1.1.63 - Sources: transient failures no longer cry wolf, Indeed KE retired, 7 new boards (4 local + 3 internship), sources now account-global
+
+### Fixed
+- **Dead/rate-limited sources stop failing every scan.** DNS failures
+  (indeedke's `getaddrinfo failed`), timeouts (jobooro) and HTTP
+  403/429 (LinkedIn) were recorded as scan errors, so the blockers
+  centre warned "A job source had errors on the last scan" forever and
+  its only suggested fix was a rescan — which cannot resurrect a dead
+  DNS name. Transient network/rate-limit failures are now classified
+  (`discovery.is_transient_source_error`), recorded in source health
+  (which already backs a failing source off to every 4th due scan) and
+  reported as "N source(s) unavailable" in the scan detail instead of
+  the error channel. The blocker also stays silent when every named
+  failure is transient or the named source has since been disabled;
+  genuine fetcher bugs still raise it.
+- **The source-errors blocker fix now actually fixes something.** When a
+  scan errors on a named source, "AI suggest fix" proposes disabling
+  exactly that source (the removal list is recomputed deterministically
+  at apply time — the AI only words the explanation, it never picks
+  which sources to drop). Disabling clears the warning immediately.
+- **Indeed KE retired.** `ke.indeed.com` no longer resolves at all
+  (authoritative DNS returns SOA only, no A/CNAME) and
+  `www.indeed.com` bot-blocks this app's HTTP client, so the source
+  could never fetch anywhere. Migration v9 strips it from existing
+  installs; the fetcher stays registered for a manual re-add.
+- **Sources are account-global.** `sources`, `custom_sources` and
+  `career_pages` are no longer per-profile settings: one centrally
+  migrated list serves every profile and the cloud schedule, and edits
+  from any profile apply to all. (Stale per-profile copies in older
+  databases are simply ignored.) Beginner mode stays per-profile, so
+  internship hunting follows each person's own toggle.
+
+### Added
+- **Four more local Kenyan boards** (live-validated through the app's
+  own fetcher + parsers): PigiaMe classifieds, JobInKenya location RSS
+  feeds, AtomCareer listings, and Joballer employer-grouped vacancies.
+  Kenyajob.com and Jooble Kenya were probed and rejected (403 to this
+  client); Kazi.ke is JS-only with no server-rendered listings.
+- **Three dedicated internship boards for Beginner mode**:
+  Internships.co.ke, CampusBiz (internship / graduate-trainee /
+  attachment categories) and Cazini internships (268 live
+  internships/attachments/trainee programmes). These hunt **only**
+  when the active profile's Beginner mode is on — with it off they are
+  not fetched at all (noted in the scan detail). Existing installs
+  pick all seven boards up via sources migrations v9–v11; the cloud
+  schedule applies the same migration to its synced database on the
+  next run.
+
 ## v1.1.62 - No duplicate employer contacts: portfolio-only resends stopped, company variants + form channels guarded
 
 ### Fixed

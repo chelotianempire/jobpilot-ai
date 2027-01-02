@@ -63,7 +63,9 @@ class _DetailGate:
 _DETAIL_GATE = _DetailGate(8)  # global cap on detail-page fetches across sources
 _LOCAL_BOARDS = {"myjobmag", "brightermonday", "jobwebkenya", "careerpoint", "jobsinkenya",
                  "careers", "corporate_staffing", "ajiraplex", "fuzu", "vacancyco",
-                 "workke", "jobooro", "careerjet", "indeedke"}
+                 "workke", "jobooro", "careerjet", "indeedke",
+                 "pigiame", "jobinkenya", "atomcareer", "joballer",
+                 "internshipske", "campusbiz", "cazini"}
 _DETAIL_CACHE_TTL = timedelta(hours=24)
 # Page-chrome signatures from older full-page detail enrichment; fresh clean
 # descriptions may replace these even when shorter.
@@ -390,11 +392,30 @@ def _generic_enrichment_front(need, batch, cap=25):
 # Two-lane cadence: email-rich fast-lane boards run EVERY scan (new ads
 # roll off their latest-N windows quickly); slow-lane sources run every
 # second due scan so the shared detail-enrichment budget stays focused.
+# Dedicated internship/graduate/attachment boards: hunted ONLY when the
+# active profile's Beginner mode is on (beginner_mode is per-profile, so
+# internship hunting follows each person's own toggle even though the
+# sources list itself is account-global).
+_INTERNSHIP_SOURCES = {"internshipske", "campusbiz", "cazini"}
+
+
+def _drop_internship_sources(names, beginner_on):
+    """Return (kept_names, dropped_count): internship boards are removed
+    from the scan unless Beginner mode is on for this profile."""
+    if beginner_on:
+        return list(names), 0
+    kept = [s for s in names if s.strip().lower() not in _INTERNSHIP_SOURCES]
+    return kept, len(names) - len(kept)
+
+
 _FAST_SOURCES = {"careerpoint", "corporate_staffing", "jobsinkenya", "myjobmag",
                  "brightermonday", "vacancyco", "workke", "jobooro", "careerjet",
-                 "indeedke", "careers"}
+                 "indeedke", "careers",
+                 "pigiame", "jobinkenya", "atomcareer", "joballer"}
 _SLOW_SOURCES = {"remotive", "remoteok", "arbeitnow", "linkedin", "reliefweb",
-                 "jobicy", "himalayas", "wwr"}
+                 "jobicy", "himalayas", "wwr",
+                 # Internship boards refresh daily/weekly, not per-scan.
+                 "internshipske", "campusbiz", "cazini"}
 
 
 def _source_due(name):
@@ -1094,6 +1115,7 @@ class Agent:
                 "career_page_failures": 0,
                  "fresh_skipped_seen": 0, "fresh_skipped_no_email": 0, "fresh_skipped_applied": 0,
                  "fresh_skipped_closed": 0, "fresh_skipped_expired": 0, "source_deferred": 0,
+                 "source_unavailable": 0,
                  "ai_review_skipped": 0, "handoffs_closed": 0,
                  "backlog_tried": 0, "backlog_created": 0, "fallback_draft": 0,
                  "awaiting_checked": 0, "awaiting_approved": 0, "awaiting_discarded": 0,
@@ -2323,6 +2345,12 @@ class Agent:
                     _skip_note = (f"; skipped {len(names) - len(_kept)} local source(s) "
                                   f"in International mode")
                     names = _kept
+            # Internship boards hunt only in Beginner mode (per-profile):
+            # with it off they are not fetched at all this scan.
+            names, _intern_dropped = _drop_internship_sources(names, _beginner_on)
+            if _intern_dropped:
+                _skip_note += (f"; skipped {_intern_dropped} internship source(s) "
+                               f"(Beginner mode off)")
             # --- conversion workers (match -> maybe prepare/approve) ---
             def worker():
                 while True:
@@ -2629,7 +2657,13 @@ class Agent:
                 except Exception as e:
                     discovery.record_source_health(_key, fetched=_raw_fetched, emails=_emails, new=_new,
                                                    error=f"{type(e).__name__}: {e}")
-                    with self._pipe_lock: self.pipeline["errors"].append(f"{name}: {type(e).__name__}: {e}")
+                    if discovery.is_transient_source_error(e):
+                        # DNS / timeout / HTTP 403/429/5xx: the source is
+                        # unavailable this run (health-tracked + backed
+                        # off by _source_due), not a scan error.
+                        self._pipe_inc("source_unavailable")
+                    else:
+                        with self._pipe_lock: self.pipeline["errors"].append(f"{name}: {type(e).__name__}: {e}")
             producers = [threading.Thread(target=produce, args=(n,), daemon=True, name=f"fetch-{n}") for n in names]
             for t in producers: t.start()
             for t in producers: t.join()
@@ -2749,6 +2783,7 @@ class Agent:
                                                        "fresh_skipped_applied","fresh_skipped_closed",
                                                        "fresh_skipped_expired")) else "")
                        + (f"; {snap.get('source_deferred',0)} low-yield source(s) deferred" if snap.get("source_deferred") else "")
+                       + (f"; {snap.get('source_unavailable',0)} source(s) unavailable (network/rate-limit/timeout — tracked in source health)" if snap.get("source_unavailable") else "")
                        + (f"; fresh buckets: {snap.get('fresh_24h',0)} ≤24h, {snap.get('fresh_7d',0)} ≤7d, {snap.get('fresh_30d',0)} ≤30d, {snap.get('fresh_undated',0)} undated/open-deadline"
                           if any(snap.get(k) for k in ("fresh_24h", "fresh_7d", "fresh_30d", "fresh_undated")) else "")
                        + (f"; {snap.get('career_page_failures',0)} career page(s) failed to load (tracked in source health)" if snap.get("career_page_failures") else "")

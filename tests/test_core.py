@@ -630,6 +630,53 @@ assert prop["action"] == "apply_patch" and prop["patch"]["smtp_host"] == "smtp-m
 ok3, detail3 = blockers_mod.apply_fix("email-not-configured", prop, {"smtp_from": "me@outlook.com"})
 assert ok3 and db.get_settings()["smtp_host"] == "smtp-mail.outlook.com", (ok3, detail3)
 
+# --- transient source failures: soft at scan level, silent blocker ---
+# Network/rate-limit failures (dead DNS, LinkedIn 429, timeouts) are
+# health-tracked + backed off per source; they must not fail every scan
+# with a recurring blocker. Genuine fetcher bugs still raise it, and the
+# proposed fix disables exactly the named failing source(s).
+import urllib.error as _ue_t
+from jobpilot import discovery as _disc_t
+assert _disc_t.is_transient_source_error(_ue_t.URLError("getaddrinfo failed"))
+assert _disc_t.is_transient_source_error(_ue_t.HTTPError("u", 429, "Too Many Requests", {}, None))
+assert _disc_t.is_transient_source_error(_ue_t.HTTPError("u", 403, "Forbidden", {}, None))
+assert _disc_t.is_transient_source_error(_ue_t.HTTPError("u", 503, "Unavailable", {}, None))
+assert _disc_t.is_transient_source_error(TimeoutError("timed out"))
+assert not _disc_t.is_transient_source_error(_ue_t.HTTPError("u", 400, "Bad Request", {}, None))
+assert not _disc_t.is_transient_source_error(ValueError("bad parse"))
+assert blockers_mod._transient_only_errors(
+    "agent started: 2 fetched; errors: indeedke: URLError: <urlopen error [Errno 11001] getaddrinfo failed>; "
+    "linkedin: HTTPError: HTTP Error 429: Too Many Requests; jobooro: URLError: <urlopen error timed out>; skipped 6 global")
+assert not blockers_mod._transient_only_errors("agent started: errors: linkedin: ValueError: bad parse")
+assert not blockers_mod._transient_only_errors("agent started: errors: myjobmag: HTTPError: HTTP Error 400: Bad Request")
+assert blockers_mod._failing_sources(
+    "x; errors: linkedin: ValueError: bad parse; indeedke: URLError: y",
+    {"sources": "myjobmag,linkedin"}) == ["linkedin", "indeedke"]
+_presrc_b = db.get_settings().get("sources") or ""
+try:
+    db.execute("INSERT INTO agent_runs(id,started_at,status,mode,profile_id,detail) VALUES(?,?,?,?,?,?)",
+               ("testrun-transient", "2999-01-01T00:00:00", "done", "local", db.active_profile_id(),
+                "agent started for T: 2 fetched; errors: indeedke: URLError: <urlopen error [Errno 11001] getaddrinfo failed>; "
+                "linkedin: HTTPError: HTTP Error 429: Too Many Requests"))
+    _bids = [b["id"] for b in blockers_mod.compute(db.get_settings(), db.get_profile())]
+    assert "source-errors" not in _bids, _bids
+    db.execute("INSERT INTO agent_runs(id,started_at,status,mode,profile_id,detail) VALUES(?,?,?,?,?,?)",
+               ("testrun-hard", "2999-01-01T00:01:00", "done", "local", db.active_profile_id(),
+                "agent started for T: 0 fetched; errors: linkedin: ValueError: bad parse"))
+    _bids = [b["id"] for b in blockers_mod.compute(db.get_settings(), db.get_profile())]
+    assert "source-errors" in _bids, _bids
+    _sstore = {**db.get_settings(), "sources": "myjobmag,linkedin,indeedke"}
+    _prop2 = blockers_mod.propose_fix("source-errors", _sstore, db.get_profile())
+    assert _prop2["action"] == "apply_patch" and _prop2["patch"]["sources"] == "myjobmag,indeedke", _prop2
+    _okd, _dd = blockers_mod.apply_fix("source-errors", _prop2, _sstore, db.get_profile())
+    assert _okd, _dd
+    assert db.get_settings()["sources"] == "myjobmag,indeedke", db.get_settings()["sources"]
+    _bids = [b["id"] for b in blockers_mod.compute(db.get_settings(), db.get_profile())]
+    assert "source-errors" not in _bids, _bids  # stale detail, source now disabled
+finally:
+    db.execute("DELETE FROM agent_runs WHERE id IN ('testrun-transient','testrun-hard')")
+    db.set_settings({"sources": _presrc_b})
+
 # notifications record without needing a desktop
 db.set_settings({"notifications": "false"})
 from jobpilot import notify as notify_mod
@@ -3079,9 +3126,12 @@ assert all(x in _msrc.split(",") for x in ("careerpoint", "jobsinkenya", "corpor
                                              "ajiraplex", "fuzu", "linkedin", "reliefweb",
                                              "jobicy", "himalayas", "wwr",
                                              "vacancyco", "workke", "jobooro",
-                                             "careerjet", "indeedke")), _msrc
+                                             "careerjet", "pigiame", "jobinkenya",
+                                             "atomcareer", "joballer", "internshipske",
+                                             "campusbiz", "cazini")), _msrc
 assert "serpapi" not in _msrc.split(",") and "adzuna" not in _msrc.split(","), _msrc
-assert _mc.execute("SELECT v FROM settings WHERE k='sources_version'").fetchone()[0] == "8"
+assert "indeedke" not in _msrc.split(","), _msrc  # v9 strips the dead-DNS source
+assert _mc.execute("SELECT v FROM settings WHERE k='sources_version'").fetchone()[0] == "11"
 # Seeded employer watchlist: fills an empty career_pages once, never overwrites user edits
 _mc.execute("CREATE TABLE IF NOT EXISTS settings2(k TEXT PRIMARY KEY, v TEXT)")
 _cp = _mc.execute("SELECT v FROM settings WHERE k='career_pages'").fetchone()
@@ -4080,9 +4130,18 @@ finally:
 
 # --- Expanded Kenyan sources (2026-12-27): parsers, apply-URL, Kenya gate ---
 assert {"vacancyco", "workke", "jobooro", "careerjet", "indeedke"} <= set(_disc.FETCHERS), sorted(_disc.FETCHERS)
+assert {"pigiame", "jobinkenya", "atomcareer", "joballer"} <= set(_disc.FETCHERS), sorted(_disc.FETCHERS)
+assert "indeedke" not in db.DEFAULT_SETTINGS["sources"]  # retired: ke.indeed.com DNS is dead
+assert {"internshipske", "campusbiz", "cazini"} <= set(_disc.FETCHERS), sorted(_disc.FETCHERS)
+assert {"internshipske", "campusbiz", "cazini"} <= set(db.DEFAULT_SETTINGS["sources"].split(","))
+# Sources are account-global: never per-profile overlay keys (one list
+# serves every profile + the cloud schedule).
+assert "sources" not in db.PROFILE_SETTING_KEYS and "sources" not in db._PROFILE_PREF_KEYS
+assert "custom_sources" not in db.PROFILE_SETTING_KEYS and "career_pages" not in db.PROFILE_SETTING_KEYS
 for _bk in ("myjobmag", "brightermonday", "jobwebkenya", "careerpoint", "jobsinkenya",
             "corporate_staffing", "ajiraplex", "fuzu", "vacancyco", "workke",
-            "jobooro", "careerjet", "indeedke"):
+            "jobooro", "careerjet", "pigiame", "jobinkenya", "atomcareer", "joballer",
+            "internshipske", "campusbiz", "cazini"):
     assert _bk in db.DEFAULT_SETTINGS["sources"].split(",") and _bk in _disc.KENYAN_SOURCE_KEYS, _bk
     assert _bk in _agent_mod._LOCAL_BOARDS, _bk
 _cp_all = "\n".join(db.DEFAULT_CAREER_PAGES)
@@ -4140,8 +4199,8 @@ _rk = lambda d: _agent_mod._published_rank({"published_at": d})
 assert _rk(_now.isoformat()) == 0 and _rk((_now - _dtmod.timedelta(days=3)).date().isoformat()) == 1
 assert _rk((_now - _dtmod.timedelta(days=10)).date().isoformat()) == 2
 assert _rk((_now - _dtmod.timedelta(days=40)).date().isoformat()) == 3 and _rk("") == 4
-assert {"fresh_24h", "fresh_7d", "fresh_30d", "fresh_undated", "career_page_failures"} \
-    <= set(_agent_mod.Agent._fresh_pipeline())
+assert {"fresh_24h", "fresh_7d", "fresh_30d", "fresh_undated", "career_page_failures",
+        "source_unavailable"} <= set(_agent_mod.Agent._fresh_pipeline())
 # Kenya gate: positively outside-Kenya listings from Kenyan sources are
 # excluded (incl. worldwide-remote accepting Kenyan applicants); unplaced
 # and Kenyan-evidenced listings stay.
@@ -4158,6 +4217,91 @@ assert _disc.job_matches_search({"home_country": "Kenya", "apply_scope": "local"
                                 {"location": "Worldwide", "arrangement": "Remote", "title": "Accountant"}) is False
 assert _disc.job_matches_search({"home_country": "Kenya", "apply_scope": "local"},
                                 {"location": "Nairobi, Kenya", "title": "Accountant"}) is True
+# --- More local Kenyan boards: PigiaMe / JobInKenya / AtomCareer / Joballer ---
+_pg = _disc.parse_pigiame_jobs(
+    '<a href="https://www.pigiame.co.ke/listings/junior-accountant-6884838">JUNIOR ACCOUNTANT</a>'
+    '<a href="https://www.pigiame.co.ke/jobs">Jobs in Kenya</a>'
+    '<a href="/listings/operations-manager-123">OPERATIONS MANAGER</a>')
+assert [j["title"] for j in _pg] == ["JUNIOR ACCOUNTANT", "OPERATIONS MANAGER"], _pg
+assert all(j["source"] == "PigiaMe" and j["location"] == "Kenya" for j in _pg), _pg
+_orig_fhb = _disc._fetch_html_browser
+_atom_html = ('<a href="https://www.atomcareer.co.ke/jobs/finance-accounting/legal-officer-acme">Legal Officer\u2197</a>'
+              '<a href="https://www.atomcareer.co.ke/jobs-categories">Categories</a>'
+              '<a href="https://www.atomcareer.co.ke/companies/acme">Acme</a>'
+              '<a href="https://www.atomcareer.co.ke/jobs-categories/finance-accounting">Finance &amp; Accounting Jobs</a>')
+_disc._fetch_html_browser = lambda url, timeout=15: _atom_html
+try:
+    _atom = _disc.fetch_atomcareer()
+finally:
+    _disc._fetch_html_browser = _orig_fhb
+assert [j["title"] for j in _atom] == ["Legal Officer"] and _atom[0]["source"] == "AtomCareer", _atom
+_jb_html = ('<a href="https://joballer.com/kca-university-vacancies/lecturer-in-books">Lecturer In Books</a>'
+            '<a href="https://joballer.com/kca-university-vacancies">KCA University</a>'
+            '<a href="https://joballer.com/kca-university-vacancies/lecturer-in-books-2">Lecturer In Books</a>')
+_disc._fetch_html_browser = lambda url, timeout=15: _jb_html
+try:
+    _jb = _disc.fetch_joballer()
+finally:
+    _disc._fetch_html_browser = _orig_fhb
+assert [j["title"] for j in _jb] == ["Lecturer In Books"], _jb
+_rss_jik = ("<rss><channel>"
+            "<item><title>Finance Trainee</title><link>https://jobinkenya.co.ke/job/finance-trainee-at-acme/</link>"
+            "<description>Finance Trainee role in Nairobi, Kenya.</description>"
+            "<pubDate>Fri, 02 Jan 2027 10:00:00 +0300</pubDate></item>"
+            "<item><title>Lecturer</title><link>https://jobinkenya.co.ke/job/lecturer-at-gretsa/</link>"
+            "<description>Lecturer position.</description><pubDate>Fri, 02 Jan 2027 09:00:00 +0300</pubDate></item>"
+            "</channel></rss>")
+def _jik_fetch(url, timeout=15):
+    if "nairobi" in url: return _rss_jik
+    if "mombasa" in url: raise _ue_t.URLError("timed out")
+    return "<rss><channel></channel></rss>"
+_disc._fetch_html_browser = _jik_fetch
+try:
+    _jik = _disc.fetch_jobinkenya()
+finally:
+    _disc._fetch_html_browser = _orig_fhb
+assert [j["title"] for j in _jik] == ["Finance Trainee", "Lecturer"], _jik
+assert all(j["published_at"] for j in _jik), _jik
+# Internships.co.ke: /job/<slug>-at-<employer>/ cards only, employer from slug
+_ike_html = ('<a href="https://internships.co.ke/job/finance-intern-at-acme-ltd/">Finance Intern</a>'
+             '<a href="https://internships.co.ke/job-type/internship/">Internships</a>'
+             '<a href="https://internships.co.ke/job-location-type/on-site/">On-site 78 Jobs</a>')
+_disc._fetch_html_browser = lambda url, timeout=15: _ike_html
+try:
+    _ike = _disc.fetch_internshipske()
+finally:
+    _disc._fetch_html_browser = _orig_fhb
+assert [j["title"] for j in _ike] == ["Finance Intern"] and _ike[0]["company"] == "Acme Ltd", _ike
+# CampusBiz: '<type> <title> at <company> ...' vacancy cards, type prefix dropped
+_cb = _disc.parse_campusbiz_jobs(
+    '<a href="https://campusbiz.co.ke/careers/vacancy/1008137-kuehnenagel-road-logistics-internship-nrb/">'
+    'Internship Road Logistics / Customs Internship at Kuehne+Nagel Kuehne+Nagel, a global logistics company</a>'
+    '<a href="https://campusbiz.co.ke/careers/jobs-in-kenya/internships/">Internships</a>')
+assert [j["title"] for j in _cb] == ["Road Logistics / Customs Internship"], _cb
+# Cazini internships: avatar initial dropped, company/location split, relative date parsed
+_cz = _disc.parse_cazini_jobs(
+    '<a href="https://jobs.cazini.co.ke/jobs/legal-services-attachment-ca-nairobi">'
+    'C Legal Services Attachment at Communications Authority of Kenya (CA) \u00b7 Nairobi \u00b7 internship Posted 21 hours ago</a>'
+    '<a href="https://jobs.cazini.co.ke/jobs/latest">Latest jobs</a>')
+assert len(_cz) == 1 and _cz[0]["title"] == "Legal Services Attachment", _cz
+assert _cz[0]["company"].startswith("Communications Authority") and _cz[0]["location"] == "Nairobi", _cz
+assert _cz[0]["published_at"], _cz
+# Internship boards hunt only when the active profile's Beginner mode is on
+assert _agent_mod._drop_internship_sources(["myjobmag", "cazini", "campusbiz"], True) == (["myjobmag", "cazini", "campusbiz"], 0)
+assert _agent_mod._drop_internship_sources(["myjobmag", "Cazini", "internshipske"], False) == (["myjobmag"], 2)
+assert _agent_mod._drop_internship_sources([], False) == ([], 0)
+# Sources migration v9-v11: indeedke stripped, new boards added, version stamped
+import sqlite3 as _sq3_t
+_mc3 = _sq3_t.connect(":memory:")
+_mc3.execute("CREATE TABLE settings(k TEXT PRIMARY KEY, v TEXT)")
+_mc3.execute("INSERT INTO settings VALUES('sources','myjobmag,brightermonday,careerpoint,linkedin,indeedke')")
+_mc3.execute("INSERT INTO settings VALUES('sources_version','8')")
+db._migrate_sources(_mc3)
+_msrc9 = _mc3.execute("SELECT v FROM settings WHERE k='sources'").fetchone()[0]
+assert "indeedke" not in _msrc9.split(",") and {"pigiame", "jobinkenya", "atomcareer", "joballer",
+                                                "internshipske", "campusbiz", "cazini"} <= set(_msrc9.split(",")), _msrc9
+assert _mc3.execute("SELECT v FROM settings WHERE k='sources_version'").fetchone()[0] == "11"
+_mc3.close()
 # _detail_enrich returns the actual application URL and caches it.
 _orig_browser_au = _disc._fetch_html_browser
 _au_html = ("<html><body><main><p>Accountant role at Acme in Nairobi, reconciliations and "
